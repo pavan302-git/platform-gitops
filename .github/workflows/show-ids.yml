@@ -1,0 +1,14 @@
+# Prints the ids that aws/foundation.yaml asks for. It signs in to nothing and has no rights.
+name: show-ids
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  show-ids:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          echo "OwnerId: $GITHUB_REPOSITORY_OWNER_ID"
+          echo "PlatformGitopsId: $GITHUB_REPOSITORY_ID"
+          echo "NotesApiId: see step 1 in README.md"

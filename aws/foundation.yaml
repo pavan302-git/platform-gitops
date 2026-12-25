@@ -1,0 +1,179 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  The permanent foundation of notes-api: sign-in from GitHub without keys, the image registry and
+  the budget alert. Created and updated by a human in the AWS console, never by GitHub. See README.md.
+
+Parameters:
+  # The workflow show-ids prints the ids. Only digits, so that no wildcard can get into the trust below.
+  OwnerId:
+    Type: String
+    Description: The id of the GitHub account pavan302-git
+    AllowedPattern: "^[1-9][0-9]*$"
+    ConstraintDescription: must be a number
+  NotesApiId:
+    Type: String
+    Description: The id of the GitHub repository notes-api
+    AllowedPattern: "^[1-9][0-9]*$"
+    ConstraintDescription: must be a number
+  PlatformGitopsId:
+    Type: String
+    Description: The id of the GitHub repository platform-gitops
+    AllowedPattern: "^[1-9][0-9]*$"
+    ConstraintDescription: must be a number
+  AlertEmail:
+    Type: String
+    Description: Where AWS sends the budget alerts. Never write it in a file.
+    NoEcho: true # AWS shows it as ****, also to the role "check"
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    ConstraintDescription: must be an email address
+
+Resources:
+  # Lets AWS verify the identity tokens that GitHub gives to its workflows. On its own it gives no rights.
+  GitHubProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+      Tags:
+        - { Key: project, Value: notes-api }
+        - { Key: layer, Value: permanent }
+
+  # For workflows on main of notes-api: upload images, nothing else.
+  PublishRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: notes-api-publish
+      MaxSessionDuration: 3600 # 1 hour
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Federated: !Ref GitHubProvider }
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals: # exact, wildcards have no meaning here
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub "repo:pavan302-git@${OwnerId}/notes-api@${NotesApiId}:ref:refs/heads/main"
+      Policies:
+        - PolicyName: publish
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # AWS can only allow this one for all resources. It gives a password for the registry,
+              # and what that password can do is decided by the statement below.
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              # The list from AWS for uploading an image. BatchGetImage reads the description of an
+              # image, to see what is already there. Downloading the image itself is not possible.
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                Resource: !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${Registry}"
+      Tags:
+        - { Key: project, Value: notes-api }
+        - { Key: layer, Value: permanent }
+
+  # For workflows on main of platform-gitops: read what scripts/check-foundation.js needs.
+  CheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: notes-api-check
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Federated: !Ref GitHubProvider }
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub "repo:pavan302-git@${OwnerId}/platform-gitops@${PlatformGitopsId}:ref:refs/heads/main"
+      Policies:
+        - PolicyName: check
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # The end of a stack's address is an id that AWS chooses, so the * is only for that id.
+              - Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*"
+              - Effect: Allow
+                Action:
+                  - ecr:DescribeRepositories
+                  - ecr:GetLifecyclePolicy
+                Resource: !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${Registry}"
+              - Effect: Allow
+                Action: budgets:ViewBudget
+                Resource: !Sub "arn:aws:budgets::${AWS::AccountId}:budget/${Budget}"
+      Tags:
+        - { Key: project, Value: notes-api }
+        - { Key: layer, Value: permanent }
+
+  Registry:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: notes-api
+      ImageTagMutability: IMMUTABLE # a tag can never be overwritten
+      EmptyOnDelete: true # otherwise images would block deleting the stack
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [{
+              "rulePriority": 1,
+              "description": "Keep only the newest 10 images",
+              "selection": { "tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 10 },
+              "action": { "type": "expire" }
+            }]
+          }
+      Tags:
+        - { Key: project, Value: notes-api }
+        - { Key: layer, Value: permanent }
+
+  # Only warns. It has no fixed name: AWS replaces a budget to change its email address, and the new
+  # one is created before the old one is removed, which would fail with the same name.
+  Budget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: 10, Unit: USD }
+        CostTypes:
+          IncludeCredit: false # free credits would hide a forgotten cluster until they run out
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 50
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+      ResourceTags:
+        - { Key: project, Value: notes-api }
+        - { Key: layer, Value: permanent }
+
+Outputs:
+  BudgetName:
+    Description: The name that AWS gave the budget. The workflow check-foundation needs it.
+    Value: !Ref Budget

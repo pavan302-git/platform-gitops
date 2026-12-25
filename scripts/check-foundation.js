@@ -1,0 +1,95 @@
+// Confirms that the foundation in AWS is as aws/foundation.yaml describes it. It only reads.
+// The workflow check-foundation runs it, signed in with the role notes-api-check.
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const STACK = 'notes-api-foundation';
+const REGISTRY = 'notes-api';
+
+// Runs one AWS command and returns its answer. An error has the AWS error code, if AWS gave one.
+export function createAws(run = spawnSync) {
+  return (...args) => {
+    const options = ['--region', 'us-east-1', '--output', 'json', '--cli-connect-timeout', '10', '--cli-read-timeout', '30'];
+    const { status, stdout, stderr, error } = run('aws', [...args, ...options], { encoding: 'utf8', timeout: 120_000 });
+    if (status === 0) return JSON.parse(stdout);
+    const code = /An error occurred \((\w+)\)/.exec(stderr ?? '')?.[1];
+    throw Object.assign(new Error(`could not check: ${error?.message ?? stderr.trim()}`), { code });
+  };
+}
+
+function expect(condition, problem) {
+  if (!condition) throw new Error(problem);
+}
+
+// Every check runs, also after a failed one. Any error is a problem: "could not check" is never a pass.
+export function checkFoundation(account, aws) {
+  let budgetName;
+  const budget = () => {
+    expect(budgetName, 'could not check: the stack did not give the name of the budget');
+    return ['--account-id', account, '--budget-name', budgetName];
+  };
+
+  const checks = {
+    'The stack is complete'() {
+      const [stack] = aws('cloudformation', 'describe-stacks', '--stack-name', STACK).Stacks;
+      budgetName = stack.Outputs?.find(({ OutputKey }) => OutputKey === 'BudgetName')?.OutputValue;
+      expect(['CREATE_COMPLETE', 'UPDATE_COMPLETE'].includes(stack.StackStatus), `its status is ${stack.StackStatus}`);
+    },
+
+    'Tags cannot be overwritten'() {
+      const [registry] = aws('ecr', 'describe-repositories', '--repository-names', REGISTRY).repositories;
+      expect(registry.imageTagMutability === 'IMMUTABLE', `the setting is ${registry.imageTagMutability}`);
+    },
+
+    'Only the newest 10 images are kept'() {
+      const { lifecyclePolicyText } = aws('ecr', 'get-lifecycle-policy', '--repository-name', REGISTRY);
+      const { rules } = JSON.parse(lifecyclePolicyText);
+      const { tagStatus, countType, countNumber } = rules[0].selection;
+      expect(rules.length === 1 && tagStatus === 'any' && countType === 'imageCountMoreThan' && countNumber === 10,
+        `the rules are ${lifecyclePolicyText}`);
+    },
+
+    'The budget is 10 dollars per month, before credits'() {
+      const { TimeUnit, BudgetLimit, CostTypes } = aws('budgets', 'describe-budget', ...budget()).Budget;
+      expect(TimeUnit === 'MONTHLY' && Number(BudgetLimit.Amount) === 10 && BudgetLimit.Unit === 'USD',
+        'it is not 10 dollars per month');
+      expect(CostTypes?.IncludeCredit === false, 'it counts credits, which hide the real costs');
+    },
+
+    'The budget has its three alerts'() {
+      const { Notifications } = aws('budgets', 'describe-notifications-for-budget', ...budget());
+      for (const [type, threshold] of [['ACTUAL', 50], ['ACTUAL', 100], ['FORECASTED', 100]]) {
+        const exists = Notifications.some((alert) => alert.NotificationType === type && alert.Threshold === threshold &&
+          alert.ThresholdType === 'PERCENTAGE' && alert.ComparisonOperator === 'GREATER_THAN');
+        expect(exists, `the alert ${type} ${threshold}% is missing`);
+      }
+    },
+
+    // A dry run never creates anything. AWS only answers whether it would be allowed.
+    'This role may not create a network'() {
+      try {
+        aws('ec2', 'create-vpc', '--cidr-block', '10.0.0.0/16', '--dry-run');
+      } catch (error) {
+        if (error.code === 'UnauthorizedOperation') return;
+        if (error.code !== 'DryRunOperation') throw error;
+      }
+      throw new Error('AWS would allow it, so this role has too many rights');
+    },
+  };
+
+  return Object.entries(checks).map(([name, check]) => {
+    try {
+      check();
+      return { name };
+    } catch (error) {
+      return { name, problem: error.message };
+    }
+  });
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const results = checkFoundation(process.env.AWS_ACCOUNT_ID, createAws());
+  for (const { name, problem } of results) console.log(problem ? `FAILED: ${name}: ${problem}` : `ok: ${name}`);
+  if (results.some(({ problem }) => problem)) process.exit(1);
+  console.log('FOUNDATION CHECK PASSED');
+}

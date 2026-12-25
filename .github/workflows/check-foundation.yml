@@ -1,0 +1,16 @@
+# Start this by hand, on main. The work is in check-foundation-job.yml.
+# Why two files: GitHub prints variables in the log, but masks secrets. Passing the account number
+# to another workflow as a secret is the way to have it masked from the first line on.
+name: check-foundation
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    permissions:
+      contents: read
+      id-token: write # only this job: it signs in to AWS with a GitHub identity token
+    uses: ./.github/workflows/check-foundation-job.yml
+    secrets:
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}

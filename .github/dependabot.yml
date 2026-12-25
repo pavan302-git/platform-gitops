@@ -1,0 +1,28 @@
+# Weekly pull requests with updates. A human merges them.
+# A stolen release is usually found within days, so everything waits 14 days.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+  - package-ecosystem: docker
+    directories: [/.github/tools, /.github/tools/cfn-lint]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+  - package-ecosystem: pip
+    directory: /.github/tools/cfn-lint
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14

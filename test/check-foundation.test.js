@@ -1,0 +1,93 @@
+// Runs scripts/check-foundation.js against a pretend AWS.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { checkFoundation, createAws } from '../scripts/check-foundation.js';
+
+const refusal = (code) => Object.assign(new Error(`could not check: ${code}`), { code });
+const alert = (NotificationType, Threshold) =>
+  ({ NotificationType, Threshold, ThresholdType: 'PERCENTAGE', ComparisonOperator: 'GREATER_THAN' });
+
+// What AWS answers when everything is right. An error is thrown.
+const goodAnswers = () => ({
+  'describe-stacks': {
+    Stacks: [{ StackStatus: 'CREATE_COMPLETE', Outputs: [{ OutputKey: 'BudgetName', OutputValue: 'BUDGET' }] }],
+  },
+  'describe-repositories': { repositories: [{ imageTagMutability: 'IMMUTABLE' }] },
+  'get-lifecycle-policy': {
+    lifecyclePolicyText: JSON.stringify({
+      rules: [{
+        rulePriority: 1,
+        selection: { tagStatus: 'any', countType: 'imageCountMoreThan', countNumber: 10 },
+        action: { type: 'expire' },
+      }],
+    }),
+  },
+  'describe-budget': {
+    Budget: { TimeUnit: 'MONTHLY', BudgetLimit: { Amount: '10.0', Unit: 'USD' }, CostTypes: { IncludeCredit: false } },
+  },
+  'describe-notifications-for-budget': {
+    Notifications: [alert('FORECASTED', 100), alert('ACTUAL', 50), alert('ACTUAL', 100)],
+  },
+  'create-vpc': refusal('UnauthorizedOperation'),
+});
+
+function failures(change = () => {}) {
+  const answers = goodAnswers();
+  change(answers);
+  const aws = (service, command) => {
+    if (answers[command] instanceof Error) throw answers[command];
+    return answers[command];
+  };
+  return checkFoundation('ACCOUNT', aws).filter(({ problem }) => problem).map(({ name, problem }) => `${name}: ${problem}`);
+}
+
+test('passes when everything is right', () => {
+  assert.equal(checkFoundation('ACCOUNT', () => ({})).length, 6);
+  assert.deepEqual(failures(), []);
+  assert.deepEqual(failures((a) => { a['describe-stacks'].Stacks[0].StackStatus = 'UPDATE_COMPLETE'; }), []);
+});
+
+const wrong = {
+  'the stack is not complete': [/stack.*UPDATE_ROLLBACK_COMPLETE/,
+    (a) => { a['describe-stacks'].Stacks[0].StackStatus = 'UPDATE_ROLLBACK_COMPLETE'; }],
+  'tags can be overwritten': [/tags/i, (a) => { a['describe-repositories'].repositories[0].imageTagMutability = 'MUTABLE'; }],
+  'some tags can be overwritten': [/tags/i,
+    (a) => { a['describe-repositories'].repositories[0].imageTagMutability = 'IMMUTABLE_WITH_EXCLUSION'; }],
+  'another image limit': [/10 images/,
+    (a) => { a['get-lifecycle-policy'].lifecyclePolicyText = a['get-lifecycle-policy'].lifecyclePolicyText.replace('10}', '99}'); }],
+  'the budget counts credits': [/credits/, (a) => { a['describe-budget'].Budget.CostTypes.IncludeCredit = true; }],
+  'the budget says nothing about credits': [/credits/, (a) => { delete a['describe-budget'].Budget.CostTypes; }],
+  'another amount': [/10 dollars/, (a) => { a['describe-budget'].Budget.BudgetLimit.Amount = '100.0'; }],
+  'a missing alert': [/ACTUAL 50/, (a) => { a['describe-notifications-for-budget'].Notifications.splice(1, 1); }],
+  'the role may create a network': [/too many rights/, (a) => { a['create-vpc'] = refusal('DryRunOperation'); }],
+  'AWS accepts the network': [/too many rights/, (a) => { a['create-vpc'] = {}; }],
+};
+for (const [name, [expected, change]] of Object.entries(wrong)) {
+  test(`fails: ${name}`, () => {
+    const found = failures(change);
+    assert.equal(found.length, 1);
+    assert.match(found[0], expected);
+  });
+}
+
+test('"could not check" is never a pass, and the other checks still run', () => {
+  for (const command of Object.keys(goodAnswers())) {
+    const found = failures((a) => { a[command] = refusal('RequestTimeout'); });
+    // Without the stack, the name of the budget is unknown, so its two checks fail too.
+    assert.equal(found.length, command === 'describe-stacks' ? 3 : 1, command);
+    assert.match(found[0], /could not check/);
+    assert.notEqual(failures((a) => { a[command] = {}; }).length, 0, `${command}: an empty answer`);
+  }
+});
+
+test('the AWS command line: an answer, a refusal, a missing program', () => {
+  const answers = [
+    { status: 0, stdout: '{"a":1}' },
+    { status: 254, stderr: '\nAn error occurred (UnauthorizedOperation) when calling the CreateVpc operation: No.\n' },
+    { status: null, error: new Error('spawnSync aws ENOENT'), stderr: null },
+  ];
+  const aws = createAws(() => answers.shift());
+  assert.deepEqual(aws('x'), { a: 1 });
+  assert.throws(() => aws('x'), { code: 'UnauthorizedOperation', message: /could not check: An error/ });
+  assert.throws(() => aws('x'), { code: undefined, message: /could not check: spawnSync aws ENOENT/ });
+});
