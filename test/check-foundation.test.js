@@ -47,6 +47,23 @@ test('passes when everything is right', () => {
   assert.deepEqual(failures((a) => { a['describe-stacks'].Stacks[0].StackStatus = 'UPDATE_COMPLETE'; }), []);
 });
 
+test('asks AWS only for this, and never for the email address of the alerts', () => {
+  const asked = [];
+  checkFoundation('ACCOUNT', (service, command) => {
+    asked.push(`${service} ${command}`);
+    return goodAnswers()[command];
+  });
+  // The role can read the address, with describe-subscribers-for-notification. It must not get into a log.
+  assert.deepEqual(asked, [
+    'cloudformation describe-stacks',
+    'ecr describe-repositories',
+    'ecr get-lifecycle-policy',
+    'budgets describe-budget',
+    'budgets describe-notifications-for-budget',
+    'ec2 create-vpc',
+  ]);
+});
+
 const wrong = {
   'the stack is not complete': [/stack.*UPDATE_ROLLBACK_COMPLETE/,
     (a) => { a['describe-stacks'].Stacks[0].StackStatus = 'UPDATE_ROLLBACK_COMPLETE'; }],

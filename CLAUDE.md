@@ -4,7 +4,7 @@ Where `notes-api` runs. For now: the permanent foundation in AWS, one CloudForma
 
 ## Map
 - `aws/foundation.yaml`: everything that exists permanently in AWS
-- `test/foundation.test.js`: who may sign in, what each role may do, which resources are allowed. `test/cloudformation.js` reads the template for it.
+- `test/foundation.test.js`: who may sign in, what each role may do, which resources are allowed. `test/cloudformation.js` reads the template for it, and refuses what it does not understand. `test/cloudformation.test.js` checks that.
 - `test/workflows.test.js`: the rights of the workflows. `test/private-data.test.js`: no email address, account number or AWS key.
 - `scripts/check-foundation.js`: compares AWS with the template, only by reading. `test/check-foundation.test.js` runs it against a pretend AWS.
 - `scripts/verify.sh`: the tests, the linters for the template and the workflows, and the search for secrets

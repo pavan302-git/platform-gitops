@@ -75,6 +75,10 @@ check ran and passed.
   change first, to use the existing one.
 - **The stack shows `ROLLBACK_COMPLETE`:** creating it failed, and AWS removed what it had created. The
   tab Events shows the first error. Delete the empty stack, solve the error, and create it again.
+- **The stack shows `UPDATE_ROLLBACK_COMPLETE`:** this is something else. An update failed, and AWS went
+  back to the settings from before it, which still work. **Do not delete this stack: that would remove
+  all images.** The tab Events shows the first error. Solve it, then update the stack again. Until an
+  update succeeds, `check-foundation` stays red.
 - **"could not check":** AWS did not answer, or refused to. Nothing is known, so the run is red. Run it
   again. If it stays, the message shows the reason.
 

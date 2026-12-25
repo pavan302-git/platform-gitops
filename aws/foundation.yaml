@@ -23,7 +23,9 @@ Parameters:
   AlertEmail:
     Type: String
     Description: Where AWS sends the budget alerts. Never write it in a file.
-    NoEcho: true # AWS shows it as ****, also to the role "check"
+    # CloudFormation shows it as ****. AWS Budgets does not hide it: the right budgets:ViewBudget of the
+    # role "check" also covers the addresses of the alerts. scripts/check-foundation.js never asks for them.
+    NoEcho: true
     AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
     ConstraintDescription: must be an email address
 

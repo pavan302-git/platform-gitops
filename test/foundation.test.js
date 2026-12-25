@@ -11,7 +11,7 @@ const values = {
   GitHubProvider: 'GITHUB-PROVIDER', Registry: 'notes-api', Budget: 'BUDGET',
 };
 const template = readTemplate();
-const { Resources: resources } = fillIn({ Resources: template.Resources }, values);
+const { Resources: resources } = fillIn(template, values);
 
 const trustOnly = (subject) => ({
   Version: '2012-10-17',
@@ -28,17 +28,27 @@ const trustOnly = (subject) => ({
   }],
 });
 
-test('the template contains only allowed types of resources', () => {
+test('the template contains exactly these resources', () => {
   // None of these is paid by the hour. Think about cost and rights before you add one.
   // There is no AWS::IAM::User and no AWS::IAM::AccessKey here, and there never should be.
-  const allowed = ['AWS::IAM::OIDCProvider', 'AWS::IAM::Role', 'AWS::ECR::Repository', 'AWS::Budgets::Budget'];
-  for (const [name, { Type }] of Object.entries(resources)) {
-    assert.ok(allowed.includes(Type), `${name} has the type ${Type}`);
-  }
+  // The tests below look at each of them by name, so a second one of a type needs its own tests too.
+  assert.deepEqual(Object.fromEntries(Object.entries(resources).map(([name, { Type }]) => [name, Type])), {
+    GitHubProvider: 'AWS::IAM::OIDCProvider',
+    PublishRole: 'AWS::IAM::Role',
+    CheckRole: 'AWS::IAM::Role',
+    Registry: 'AWS::ECR::Repository',
+    Budget: 'AWS::Budgets::Budget',
+  });
   // A transform or macro could add resources that this test does not see.
   const sections = ['AWSTemplateFormatVersion', 'Description', 'Parameters', 'Resources', 'Outputs'];
   assert.deepEqual(Object.keys(template).filter((section) => !sections.includes(section)), []);
   assert.doesNotMatch(JSON.stringify(template), /Fn::Transform/);
+});
+
+test('a resource has only a type and properties, so no condition can leave it out', () => {
+  for (const [name, resource] of Object.entries(resources)) {
+    assert.deepEqual(Object.keys(resource).sort(), ['Properties', 'Type'], name);
+  }
 });
 
 test('only GitHub Actions is an identity provider, for the audience of AWS', () => {
