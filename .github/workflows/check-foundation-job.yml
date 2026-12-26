@@ -30,7 +30,7 @@ jobs:
         id: sign-in
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/notes-api-check
-          aws-region: us-east-1
+          aws-region: us-east-2
           role-duration-seconds: 900 # the shortest that AWS offers
           retry-max-attempts: 3
       - name: Explain a refused sign-in

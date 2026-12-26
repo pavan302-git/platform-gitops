@@ -22,7 +22,7 @@ test('finds all three, and not what only looks similar', () => {
   const number = '1234'.repeat(3);
   assert.deepEqual(found(['someone', 'example.com'].join('@')), ['an email address']);
   assert.deepEqual(found(`arn:aws:iam::${number}:role/x`), ['an account number']);
-  assert.deepEqual(found(`${number}.dkr.ecr.us-east-1.amazonaws.com/x`), ['an account number']);
+  assert.deepEqual(found(`${number}.dkr.ecr.us-east-2.amazonaws.com/x`), ['an account number']);
   assert.deepEqual(found(`The account is ${number}.`), ['an account number']);
   assert.deepEqual(found(number.match(/..../g).join('-')), ['an account number']);
   assert.deepEqual(found(`AKIA${'A1B2'.repeat(4)}`), ['an AWS key']);

@@ -7,7 +7,7 @@ import { fillIn, readTemplate } from './cloudformation.js';
 // Made-up values for everything that AWS or the human fills in.
 const values = {
   OwnerId: '11', NotesApiId: '22', PlatformGitopsId: '33', AlertEmail: 'ALERT-EMAIL',
-  'AWS::AccountId': 'ACCOUNT', 'AWS::Region': 'us-east-1', 'AWS::StackName': 'STACK',
+  'AWS::AccountId': 'ACCOUNT', 'AWS::Region': 'us-east-2', 'AWS::StackName': 'STACK',
   GitHubProvider: 'GITHUB-PROVIDER', Registry: 'notes-api', Budget: 'BUDGET',
 };
 const template = readTemplate();
@@ -105,7 +105,7 @@ test('publish can only sign in to the registry and upload to our repository', ()
             'ecr:PutImage',
             'ecr:BatchGetImage',
           ],
-          Resource: 'arn:aws:ecr:us-east-1:ACCOUNT:repository/notes-api',
+          Resource: 'arn:aws:ecr:us-east-2:ACCOUNT:repository/notes-api',
         },
       ],
     },
@@ -121,12 +121,12 @@ test('check can only read, and only what belongs to the foundation', () => {
         {
           Effect: 'Allow',
           Action: 'cloudformation:DescribeStacks',
-          Resource: 'arn:aws:cloudformation:us-east-1:ACCOUNT:stack/STACK/*',
+          Resource: 'arn:aws:cloudformation:us-east-2:ACCOUNT:stack/STACK/*',
         },
         {
           Effect: 'Allow',
           Action: ['ecr:DescribeRepositories', 'ecr:GetLifecyclePolicy'],
-          Resource: 'arn:aws:ecr:us-east-1:ACCOUNT:repository/notes-api',
+          Resource: 'arn:aws:ecr:us-east-2:ACCOUNT:repository/notes-api',
         },
         {
           Effect: 'Allow',

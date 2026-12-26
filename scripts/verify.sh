@@ -42,7 +42,7 @@ timeout -k 10 600 docker build --quiet --provenance=false --tag platform-gitops-
 
 echo "== template"
 run_tool --mount "type=bind,src=$(host_path aws),dst=/aws,readonly" platform-gitops-cfn-lint \
-  --regions us-east-1 --template /aws/foundation.yaml
+  --regions us-east-2 --template /aws/foundation.yaml
 
 echo "== workflows"
 run_tool --mount "type=bind,src=$(host_path .),dst=/repo,readonly" --workdir /repo "$actionlint" .github/workflows/*.yml
