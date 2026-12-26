@@ -1,0 +1,53 @@
+// scripts/check-plan.js must fail for a plan that costs money or would be forgotten.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { problemsIn } from '../scripts/check-plan.js';
+
+const tags = { project: 'notes-api', layer: 'temporary', 'expires-at': '2026-01-31T12:00:00Z' };
+const counts = { aws_vpc: 1, aws_subnet: 4, aws_internet_gateway: 1, aws_route_table: 1, aws_route_table_association: 2 };
+
+function outputWith(change = () => {}, status = 'pass') {
+  const resource = (type, index = 0, itsTags = tags) => ({
+    address: `${type}.x[${index}]`, type, provider_name: 'aws',
+    change: { after: type === 'aws_route_table_association' ? {} : { tags: { ...itsTags } } },
+  });
+  const plan = {
+    resource_changes: Object.entries(counts).flatMap(([type, number]) => Array.from({ length: number }, (_, index) => resource(type, index))),
+    provider_schemas: {
+      aws: {
+        resource_schemas: Object.fromEntries([...Object.keys(counts), 'aws_nat_gateway'].map((type) =>
+          [type, { block: { attributes: type === 'aws_route_table_association' ? {} : { tags: {} } } }])),
+      },
+    },
+  };
+  change(plan.resource_changes, resource);
+  return [
+    { type: 'test_plan', '@testrun': 'network', test_plan: plan },
+    ...(status === 'pass' ? [] : [{ type: 'diagnostic', '@level': 'error', '@message': 'Error: the reason' }]),
+    { type: 'test_summary', test_summary: { status } },
+  ].map((message) => JSON.stringify(message)).join('\n');
+}
+
+test('passes for exactly the network', () => {
+  assert.deepEqual(problemsIn(outputWith()), []);
+});
+
+test('fails for a type that is not on the list, and for one too many or too few', () => {
+  assert.match(problemsIn(outputWith((all, resource) => all.push(resource('aws_nat_gateway'))))[0], /aws_nat_gateway is not on the list/);
+  assert.match(problemsIn(outputWith((all, resource) => all.push(resource('aws_vpc', 1))))[0], /must be 1 of aws_vpc, not 2/);
+  assert.match(problemsIn(outputWith((all) => all.shift()))[0], /must be 1 of aws_vpc, not 0/);
+});
+
+test('fails when one of the three tags is missing or wrong', () => {
+  for (const key of Object.keys(tags)) {
+    assert.match(problemsIn(outputWith(([vpc]) => { delete vpc.change.after.tags[key]; }))[0], /three tags/, key);
+    assert.match(problemsIn(outputWith(([vpc]) => { vpc.change.after.tags[key] = 'other'; }))[0], /three tags/, key);
+  }
+  assert.match(problemsIn(outputWith(([vpc]) => { vpc.change.after.tags = null; }))[0], /three tags/);
+});
+
+test('fails when the Terraform tests failed or there is no plan', () => {
+  assert.deepEqual(problemsIn(outputWith(() => {}, 'fail')), ['the Terraform tests did not pass', 'Error: the reason']);
+  assert.deepEqual(problemsIn(outputWith((all) => all.splice(0))), ['there is no plan to check']);
+  assert.deepEqual(problemsIn(JSON.stringify({ type: 'test_summary', test_summary: { status: 'pass' } })), ['there is no plan to check']);
+});

@@ -9,6 +9,7 @@ const values = {
   OwnerId: '11', NotesApiId: '22', PlatformGitopsId: '33', AlertEmail: 'ALERT-EMAIL',
   'AWS::AccountId': 'ACCOUNT', 'AWS::Region': 'us-east-2', 'AWS::StackName': 'STACK',
   GitHubProvider: 'GITHUB-PROVIDER', Registry: 'notes-api', Budget: 'BUDGET',
+  StateBucket: 'STATE-BUCKET',
 };
 const template = readTemplate();
 const { Resources: resources } = fillIn(template, values);
@@ -37,6 +38,8 @@ test('the template contains exactly these resources', () => {
     GitHubProvider: 'AWS::IAM::OIDCProvider',
     PublishRole: 'AWS::IAM::Role',
     CheckRole: 'AWS::IAM::Role',
+    EnvironmentRole: 'AWS::IAM::Role',
+    StateBucket: 'AWS::S3::Bucket',
     Registry: 'AWS::ECR::Repository',
     Budget: 'AWS::Budgets::Budget',
   });
@@ -60,9 +63,9 @@ test('only GitHub Actions is an identity provider, for the audience of AWS', () 
   });
 });
 
-test('there are exactly two roles, for at most 1 hour', () => {
+test('there are exactly three roles, for at most 1 hour', () => {
   const roles = Object.keys(resources).filter((name) => resources[name].Type === 'AWS::IAM::Role');
-  assert.deepEqual(roles.sort(), ['CheckRole', 'PublishRole']);
+  assert.deepEqual(roles.sort(), ['CheckRole', 'EnvironmentRole', 'PublishRole']);
   for (const name of roles) {
     const role = resources[name].Properties;
     assert.equal(role.MaxSessionDuration, 3600);
@@ -83,6 +86,14 @@ test('publish trusts only one workflow file, on main of notes-api', () => {
 test('check trusts only main of platform-gitops', () => {
   assert.deepEqual(resources.CheckRole.Properties.AssumeRolePolicyDocument,
     trustOnly('repo:pavan302-git@11/platform-gitops@33:ref:refs/heads/main'));
+});
+
+test('environment trusts only one workflow file, on main of platform-gitops', () => {
+  assert.deepEqual(resources.EnvironmentRole.Properties.AssumeRolePolicyDocument,
+    trustOnly('repo:pavan302-git@11/platform-gitops@33:ref:refs/heads/main', {
+      'token.actions.githubusercontent.com:job_workflow_ref':
+        'pavan302-git/platform-gitops/.github/workflows/environment-job.yml@refs/heads/main',
+    }));
 });
 
 test('the ids can only be numbers, so no wildcard and no other text gets into the trust', () => {
@@ -116,7 +127,22 @@ test('publish can only sign in to the registry and upload to our repository', ()
   }]);
 });
 
-test('check can only read, and only what belongs to the foundation', () => {
+// AWS offers no way to limit these reads to our resources.
+const readsEverywhere = [
+  'ec2:DescribeInternetGateways',
+  'ec2:DescribeNetworkAcls',
+  'ec2:DescribeRouteTables',
+  'ec2:DescribeSecurityGroups',
+  'ec2:DescribeSubnets',
+  'ec2:DescribeTags',
+  'ec2:DescribeVpcs',
+];
+const anyOf = (type) => `arn:aws:ec2:us-east-2:ACCOUNT:${type}/*`;
+const readVpcSettings = { Effect: 'Allow', Action: 'ec2:DescribeVpcAttribute', Resource: anyOf('vpc') };
+const listBucket = { Effect: 'Allow', Action: 's3:ListBucket', Resource: 'arn:aws:s3:::STATE-BUCKET' };
+const STATE = 'arn:aws:s3:::STATE-BUCKET/environment.tfstate';
+
+test('check can only read: the foundation, networks, and the state of Terraform', () => {
   assert.deepEqual(resources.CheckRole.Properties.Policies, [{
     PolicyName: 'check',
     PolicyDocument: {
@@ -137,9 +163,90 @@ test('check can only read, and only what belongs to the foundation', () => {
           Action: 'budgets:ViewBudget',
           Resource: 'arn:aws:budgets::ACCOUNT:budget/BUDGET',
         },
+        { Effect: 'Allow', Action: readsEverywhere, Resource: '*' },
+        readVpcSettings,
+        listBucket,
+        { Effect: 'Allow', Action: 's3:GetObject', Resource: STATE },
       ],
     },
   }]);
+});
+
+test('environment can only create, change and delete network parts with our tags', () => {
+  const parts = [anyOf('internet-gateway'), anyOf('route-table'), anyOf('subnet')];
+  const withOurTags = {
+    StringEquals: { 'aws:RequestTag/project': 'notes-api', 'aws:RequestTag/layer': 'temporary' },
+    Null: { 'aws:RequestTag/expires-at': 'false' },
+  };
+  const onlyOurs = { StringEquals: { 'aws:ResourceTag/project': 'notes-api', 'aws:ResourceTag/layer': 'temporary' } };
+  assert.deepEqual(resources.EnvironmentRole.Properties.Policies, [{
+    PolicyName: 'environment',
+    PolicyDocument: {
+      Version: '2012-10-17',
+      Statement: [
+        // Only these reads have no limit by tag or by name.
+        { Effect: 'Allow', Action: [...readsEverywhere, 'ec2:DescribeNetworkInterfaces'].sort(), Resource: '*' },
+        readVpcSettings,
+        { Effect: 'Allow', Action: 'ec2:CreateVpc', Resource: anyOf('vpc'), Condition: withOurTags },
+        {
+          Effect: 'Allow',
+          Action: ['ec2:CreateInternetGateway', 'ec2:CreateRouteTable', 'ec2:CreateSubnet'],
+          Resource: parts,
+          Condition: withOurTags,
+        },
+        { Effect: 'Allow', Action: ['ec2:CreateRouteTable', 'ec2:CreateSubnet'], Resource: anyOf('vpc'), Condition: onlyOurs },
+        {
+          Effect: 'Allow',
+          Action: 'ec2:CreateTags',
+          Resource: [...parts, anyOf('vpc')],
+          Condition: {
+            StringEquals: { 'ec2:CreateAction': ['CreateInternetGateway', 'CreateRouteTable', 'CreateSubnet', 'CreateVpc'] },
+          },
+        },
+        {
+          Effect: 'Allow',
+          Action: [
+            'ec2:AssociateRouteTable',
+            'ec2:AttachInternetGateway',
+            'ec2:CreateRoute',
+            'ec2:DeleteInternetGateway',
+            'ec2:DeleteRouteTable',
+            'ec2:DeleteSubnet',
+            'ec2:DeleteVpc',
+            'ec2:DetachInternetGateway',
+            'ec2:DisassociateRouteTable',
+          ],
+          Resource: [...parts, anyOf('vpc')],
+          Condition: onlyOurs,
+        },
+        listBucket,
+        { Effect: 'Allow', Action: ['s3:GetObject', 's3:PutObject'], Resource: STATE },
+        // Only the lock may be deleted.
+        { Effect: 'Allow', Action: ['s3:DeleteObject', 's3:GetObject', 's3:PutObject'], Resource: `${STATE}.tflock` },
+      ],
+    },
+  }]);
+});
+
+test('the state bucket is private, encrypted and versioned, and keeps old versions for 30 days', () => {
+  const { Tags, ...bucket } = resources.StateBucket.Properties;
+  // Exact, so there is no other setting that could open it. The resource list above has no bucket policy either.
+  assert.deepEqual(bucket, {
+    BucketName: 'notes-api-terraform-state-ACCOUNT',
+    PublicAccessBlockConfiguration: {
+      BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true,
+    },
+    BucketEncryption: { ServerSideEncryptionConfiguration: [{ ServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' } }] },
+    VersioningConfiguration: { Status: 'Enabled' },
+    LifecycleConfiguration: {
+      Rules: [{
+        Id: 'old-versions',
+        Status: 'Enabled',
+        NoncurrentVersionExpiration: { NoncurrentDays: 30 },
+        ExpiredObjectDeleteMarker: true,
+      }],
+    },
+  });
 });
 
 test('the registry never overwrites a tag and keeps the newest 10 images', () => {

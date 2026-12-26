@@ -26,3 +26,9 @@ updates:
       interval: weekly
     cooldown:
       default-days: 14
+  - package-ecosystem: terraform
+    directory: /environment
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14

@@ -1,0 +1,18 @@
+# Start this by hand, on main. Removes the environment, and asks AWS whether anything is left.
+# The work is in environment-job.yml. Why two files: see check-foundation.yml.
+name: down
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  down:
+    permissions:
+      actions: read
+      contents: read
+      id-token: write # to sign in to AWS
+    uses: ./.github/workflows/environment-job.yml
+    with:
+      operation: down
+    secrets:
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
