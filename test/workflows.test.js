@@ -82,8 +82,11 @@ test('up and removal share one queue, and nothing cancels a running one', () => 
 });
 
 test('a cancelled run stops Terraform in an orderly way, so that it saves the state and releases the lock', () => {
-  const last = workflows['environment-job.yml'].jobs.run.steps.at(-1);
-  assert.equal(last.if, 'always()');
+  const { steps } = workflows['environment-job.yml'].jobs.run;
+  const last = steps.at(-1);
+  // After a failure or a cancel in any later step too. Before the checkout there is no script, and nothing to stop.
+  assert.equal(last.if, "always() && steps.checkout.outcome == 'success'");
+  assert.match(steps.find(({ id }) => id === 'checkout').uses, /^actions\/checkout@/);
   assert.equal(last.run, 'bash scripts/stop-terraform.sh'); // test/stop-terraform.test.js runs it
 });
 

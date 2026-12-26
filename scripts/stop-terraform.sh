@@ -22,11 +22,19 @@ kill_all "docker run .*--name $name"
 # Docker can still be busy with what it was asked last, so "nothing" must be true twice.
 nothing=0
 while (( SECONDS < deadline )); do
-  state=$(docker ps --all --filter "name=^$name\$" --format '{{.State}}')
+  # Docker that does not answer says nothing about the container, so ask again.
+  if ! state=$(docker ps --all --filter "name=^$name\$" --format '{{.State}}'); then
+    nothing=0
+    sleep 1
+    continue
+  fi
+  # The answer can take long. Docker reads a negative time as "wait forever".
+  left=$((deadline - SECONDS))
+  (( left > 0 )) || break
   case "$state" in
     '') nothing=$((nothing + 1)); (( nothing < 2 )) || exit 0 ;;
     # Terraform finishes what it is doing, saves the state and releases the lock.
-    running) nothing=0; docker stop -t $((deadline - SECONDS)) "$name" || true ;;
+    running) nothing=0; docker stop -t "$left" "$name" || true ;;
     # Not started yet. Without --force this fails if it starts just now, and the next round stops it.
     created) nothing=0; docker rm "$name" || true ;;
     *) nothing=0 ;; # it is ending
