@@ -1,6 +1,7 @@
 // Runs scripts/environment.js against a pretend AWS, a pretend Terraform and a pretend GitHub.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createAws } from '../scripts/check-foundation.js';
 import { createEnvironment, createTerraform, decide, isExpired, readSchedule } from '../scripts/environment.js';
 
 const NOW = Date.parse('2026-01-31T12:00:00Z');
@@ -39,6 +40,7 @@ function pretend({ resources = [], state, schedule = 'active', extraTags = [], .
       return { [name]: world.resources.filter((each) => each.type === type).map((each) => ({ [idName]: each.id, Tags: tagsOf(each) })) };
     }
     if (command === 'describe-tags') {
+      assert.deepEqual(args, ['--filters', 'Name=key,Values=project,layer,expires-at']);
       return {
         Tags: [...extraTags, ...world.resources.flatMap((each) =>
           tagsOf(each).map((tag) => ({ ResourceId: each.id, ResourceType: each.type, ...tag })))],
@@ -174,6 +176,13 @@ test('an answer that is not a list of tags, or a state of another form, is not "
     const environment = createEnvironment({ account: 'ACCOUNT', aws: (_, command) => answer[command], now: () => NOW, log() {} });
     assert.throws(() => environment.decideNow(), expected);
   }
+});
+
+test('an empty bucket, for which the AWS command line prints nothing, means that there is no state', () => {
+  const lists = { 'describe-tags': 'Tags', ...Object.fromEntries(Object.entries(LISTS).map(([command, [, name]]) => [command, name])) };
+  const aws = createAws((_, [, command]) =>
+    ({ status: 0, stdout: command === 'list-objects-v2' ? '' : JSON.stringify({ [lists[command]]: [] }) }));
+  assert.equal(createEnvironment({ account: 'ACCOUNT', aws, now: () => NOW, log() {} }).decideNow(), 'nothing');
 });
 
 test('only resources with both of our tags are ours', async () => {

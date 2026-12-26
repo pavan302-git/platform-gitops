@@ -84,7 +84,7 @@ test('up and removal share one queue, and nothing cancels a running one', () => 
 test('a cancelled run stops Terraform in an orderly way, so that it saves the state and releases the lock', () => {
   const last = workflows['environment-job.yml'].jobs.run.steps.at(-1);
   assert.equal(last.if, 'always()');
-  assert.match(last.run, /docker stop -t 240 notes-api-terraform/);
+  assert.equal(last.run, 'bash scripts/stop-terraform.sh'); // test/stop-terraform.test.js runs it
 });
 
 test('each job signs in with its own role', () => {

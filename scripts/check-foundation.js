@@ -6,12 +6,23 @@ import { fileURLToPath } from 'node:url';
 const STACK = 'notes-api-foundation';
 const REGISTRY = 'notes-api';
 
+function read(stdout, [, command]) {
+  // For an empty bucket, some versions of the command line print nothing. For every other command that is an error.
+  if (command === 'list-objects-v2' && stdout.trim() === '') return {};
+  try {
+    return JSON.parse(stdout);
+  } catch {
+    // Without the reason: it quotes the answer, which can be the state of Terraform, and the log is public.
+    throw new Error('could not check: the answer of AWS is not readable');
+  }
+}
+
 // Runs one AWS command and returns its answer. An error has the AWS error code, if AWS gave one.
 export function createAws(run = spawnSync) {
   return (...args) => {
     const options = ['--region', 'us-east-2', '--output', 'json', '--cli-connect-timeout', '10', '--cli-read-timeout', '30'];
     const { status, stdout, stderr, error } = run('aws', [...args, ...options], { encoding: 'utf8', timeout: 120_000 });
-    if (status === 0) return JSON.parse(stdout);
+    if (status === 0) return read(stdout, args);
     const code = /An error occurred \((\w+)\)/.exec(stderr ?? '')?.[1];
     throw Object.assign(new Error(`could not check: ${error?.message ?? stderr.trim()}`), { code });
   };

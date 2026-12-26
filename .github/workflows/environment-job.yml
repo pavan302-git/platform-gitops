@@ -90,11 +90,7 @@ jobs:
         env:
           OPERATION: ${{ inputs.operation }}
           GITHUB_TOKEN: ${{ github.token }}
-      # A cancelled run leaves Terraform running in its container. Stopped this way, it finishes what it is
-      # doing, saves the state and releases the lock. GitHub gives a cancelled job 5 minutes.
-      - name: Stop Terraform if it still runs
+      # A cancelled run can leave Terraform running. This ends it so that it saves the state and releases the lock.
+      - name: Stop what still runs
         if: always()
-        run: |
-          if [[ -n "$(docker ps --quiet --filter name=notes-api-terraform)" ]]; then
-            docker stop -t 240 notes-api-terraform
-          fi
+        run: bash scripts/stop-terraform.sh
