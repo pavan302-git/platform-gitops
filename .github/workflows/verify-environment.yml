@@ -1,0 +1,15 @@
+# Start this by hand, on main. It only reads. The work is in verify-environment-job.yml.
+# Why two files: see check-foundation.yml.
+name: verify-environment
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify-environment:
+    permissions:
+      contents: read
+      id-token: write # to sign in to AWS
+    uses: ./.github/workflows/verify-environment-job.yml
+    secrets:
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}

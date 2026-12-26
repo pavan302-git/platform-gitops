@@ -117,3 +117,25 @@ test('the AWS command line: an answer, a refusal, a missing program', () => {
   assert.throws(() => aws('x'), { code: 'UnauthorizedOperation', message: /could not check: An error/ });
   assert.throws(() => aws('x'), { code: undefined, message: /could not check: spawnSync aws ENOENT/ });
 });
+
+test('the AWS command line: no output is only an answer when listing a bucket', () => {
+  for (const stdout of ['', '\n']) {
+    const aws = createAws(() => ({ status: 0, stdout }));
+    assert.deepEqual(aws('s3api', 'list-objects-v2', '--bucket', 'x'), {});
+    for (const args of [['ec2', 'describe-vpcs'], ['ec2', 'describe-tags'], ['s3', 'cp', 'x', '-']]) {
+      assert.throws(() => aws(...args), /could not check/, args.join(' '));
+    }
+  }
+});
+
+test('the AWS command line: an unreadable answer is not quoted, because the log is public', () => {
+  for (const stdout of ['made-up-content', '{"version":4,"made-up-content']) {
+    for (const command of ['cp', 'list-objects-v2']) {
+      assert.throws(() => createAws(() => ({ status: 0, stdout }))('s3', command), (error) => {
+        assert.equal(error.message, 'could not check: the answer of AWS is not readable');
+        assert.equal(error.cause, undefined);
+        return true;
+      });
+    }
+  }
+});

@@ -1,0 +1,97 @@
+# The jobs of up.yml, down.yml and remove-expired.yml. They cannot be started on their own.
+# The role in AWS trusts exactly this file on main. Another name or place needs a change in aws/foundation.yaml first.
+name: environment-job
+on:
+  workflow_call:
+    inputs:
+      operation:
+        description: up, down or remove-expired
+        type: string
+        required: true
+    secrets:
+      AWS_ACCOUNT_ID:
+        required: true
+permissions:
+  contents: read
+jobs:
+  # Only for remove-expired: is there something to remove? It stays outside the queue below, because GitHub
+  # keeps only one waiting run, and every half hour this one could push out a "down" that waits.
+  look:
+    if: inputs.operation == 'remove-expired'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # to sign in to AWS
+    outputs:
+      expired: ${{ steps.look.outputs.expired }}
+    env:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+    steps:
+      - name: Check the variable AWS_ACCOUNT_ID
+        run: |
+          if [[ ! "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
+            echo "::error::The GitHub variable AWS_ACCOUNT_ID is missing or is not 12 digits. See README.md."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/notes-api-environment
+          aws-region: us-east-2
+          role-duration-seconds: 900 # the shortest that AWS offers
+          retry-max-attempts: 3
+      - run: node scripts/environment.js look
+        id: look
+
+  run:
+    needs: look
+    # Without !cancelled(), the job would be skipped together with "look".
+    if: ${{ !cancelled() && (inputs.operation != 'remove-expired' || needs.look.outputs.expired == 'true') }}
+    concurrency: # one at a time, and a running one is never cancelled
+      group: environment
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 50 # less than the sign-in below, so that the rights do not end in the middle
+    permissions:
+      actions: read # "up" looks whether remove-expired is switched on
+      contents: read
+      id-token: write # to sign in to AWS
+    env:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+    steps:
+      - name: Check the variable AWS_ACCOUNT_ID
+        run: |
+          if [[ ! "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
+            echo "::error::The GitHub variable AWS_ACCOUNT_ID is missing or is not 12 digits. See README.md."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        id: sign-in
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/notes-api-environment
+          aws-region: us-east-2
+          role-duration-seconds: 3600 # the longest that the role allows
+          retry-max-attempts: 3
+      - name: Explain a refused sign-in
+        if: failure() && steps.sign-in.outcome == 'failure'
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::AWS only accepts this workflow on main. This run is on $GITHUB_REF_NAME. Start it again and choose main."
+          else
+            echo "::error::The sign-in to AWS failed. README.md explains the message in the step above."
+          fi
+      - run: node scripts/environment.js "$OPERATION"
+        env:
+          OPERATION: ${{ inputs.operation }}
+          GITHUB_TOKEN: ${{ github.token }}
+      # A cancelled run can leave Terraform running. This ends it so that it saves the state and releases the lock.
+      - name: Stop what still runs
+        if: always() && steps.checkout.outcome == 'success' # the script comes with the checkout
+        run: bash scripts/stop-terraform.sh

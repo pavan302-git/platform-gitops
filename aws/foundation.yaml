@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  The permanent foundation of notes-api: sign-in from GitHub without keys, the image registry and
-  the budget alert. Created and updated by a human in the AWS console, never by GitHub. See README.md.
+  The permanent foundation of notes-api: sign-in from GitHub without keys, the image registry,
+  the state of Terraform and the budget alert. Created and updated by a human in the AWS console, never by GitHub. See README.md.
 
 Parameters:
   # The workflow show-ids prints the ids. Only digits, so that no wildcard can get into the trust below.
@@ -83,7 +83,7 @@ Resources:
         - { Key: project, Value: notes-api }
         - { Key: layer, Value: permanent }
 
-  # For workflows on main of platform-gitops: read what scripts/check-foundation.js needs.
+  # For workflows on main of platform-gitops: read what check-foundation and verify-environment need.
   CheckRole:
     Type: AWS::IAM::Role
     Properties:
@@ -116,9 +116,197 @@ Resources:
               - Effect: Allow
                 Action: budgets:ViewBudget
                 Resource: !Sub "arn:aws:budgets::${AWS::AccountId}:budget/${Budget}"
+              # The rest is for verify-environment. AWS can only allow these reads for all resources, so this
+              # role sees every network in the account. The provider of Terraform asks for each of them.
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeInternetGateways
+                  - ec2:DescribeNetworkAcls
+                  - ec2:DescribeRouteTables
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeTags
+                  - ec2:DescribeVpcs
+                Resource: "*"
+              - Effect: Allow
+                Action: ec2:DescribeVpcAttribute
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub "arn:aws:s3:::${StateBucket}"
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "arn:aws:s3:::${StateBucket}/environment.tfstate"
       Tags:
         - { Key: project, Value: notes-api }
         - { Key: layer, Value: permanent }
+
+  # For one workflow file on main of platform-gitops: create and remove the environment.
+  # It has no rights to IAM, and none to this stack.
+  EnvironmentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: notes-api-environment
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Federated: !Ref GitHubProvider }
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub "repo:pavan302-git@${OwnerId}/platform-gitops@${PlatformGitopsId}:ref:refs/heads/main"
+                token.actions.githubusercontent.com:job_workflow_ref: pavan302-git/platform-gitops/.github/workflows/environment-job.yml@refs/heads/main
+      Policies:
+        - PolicyName: environment
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Not limited by a tag: AWS can only allow these reads for all resources. They change nothing.
+              # DescribeNetworkInterfaces: before Terraform deletes a subnet, it looks for what is left in it.
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeInternetGateways
+                  - ec2:DescribeNetworkAcls
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DescribeRouteTables
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeTags
+                  - ec2:DescribeVpcs
+                Resource: "*"
+              - Effect: Allow
+                Action: ec2:DescribeVpcAttribute
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*"
+              # Create only with our tags. The VPC is separate from the parts in it: together, the parts could
+              # also be created in a VPC that is not ours.
+              - Effect: Allow
+                Action: ec2:CreateVpc
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/project: notes-api
+                    aws:RequestTag/layer: temporary
+                  "Null":
+                    aws:RequestTag/expires-at: "false"
+              - Effect: Allow
+                Action:
+                  - ec2:CreateInternetGateway
+                  - ec2:CreateRouteTable
+                  - ec2:CreateSubnet
+                Resource:
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:internet-gateway/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:route-table/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/project: notes-api
+                    aws:RequestTag/layer: temporary
+                  "Null":
+                    aws:RequestTag/expires-at: "false"
+              # AWS also asks whether the VPC may get a new part. It must be ours.
+              - Effect: Allow
+                Action:
+                  - ec2:CreateRouteTable
+                  - ec2:CreateSubnet
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/project: notes-api
+                    aws:ResourceTag/layer: temporary
+              # Only while creating. So it cannot put our tags on something else, or extend the time.
+              - Effect: Allow
+                Action: ec2:CreateTags
+                Resource:
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:internet-gateway/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:route-table/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*"
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction: [CreateInternetGateway, CreateRouteTable, CreateSubnet, CreateVpc]
+              - Effect: Allow
+                Action:
+                  - ec2:AssociateRouteTable
+                  - ec2:AttachInternetGateway
+                  - ec2:CreateRoute
+                  - ec2:DeleteInternetGateway
+                  - ec2:DeleteRouteTable
+                  - ec2:DeleteSubnet
+                  - ec2:DeleteVpc
+                  - ec2:DetachInternetGateway
+                  - ec2:DisassociateRouteTable
+                Resource:
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:internet-gateway/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:route-table/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/project: notes-api
+                    aws:ResourceTag/layer: temporary
+              # The state. Deleting is only possible for the lock.
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub "arn:aws:s3:::${StateBucket}"
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub "arn:aws:s3:::${StateBucket}/environment.tfstate"
+              - Effect: Allow
+                Action:
+                  - s3:DeleteObject
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub "arn:aws:s3:::${StateBucket}/environment.tfstate.tflock"
+      Tags:
+        - { Key: project, Value: notes-api }
+        - { Key: layer, Value: permanent }
+
+  # What Terraform knows about the environment. A bucket that is not empty blocks deleting the stack: README.md
+  StateBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "notes-api-terraform-state-${AWS::AccountId}" # scripts/environment.js uses this name
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      VersioningConfiguration: { Status: Enabled }
+      LifecycleConfiguration:
+        Rules:
+          - Id: old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration: { NoncurrentDays: 30 }
+            # Every deleted lock leaves an empty marker behind.
+            ExpiredObjectDeleteMarker: true
+      Tags:
+        - { Key: project, Value: notes-api }
+        - { Key: layer, Value: permanent }
+
+  # Refuses every request without HTTPS. It only denies, so it gives nobody a right. It cannot have tags.
+  StateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StateBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !Sub "arn:aws:s3:::${StateBucket}"
+              - !Sub "arn:aws:s3:::${StateBucket}/*"
+            Condition:
+              Bool: { "aws:SecureTransport": "false" }
 
   Registry:
     Type: AWS::ECR::Repository

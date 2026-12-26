@@ -1,0 +1,18 @@
+# Start this by hand, on main. Creates the environment for 1 hour, and checks it.
+# The work is in environment-job.yml. Why two files: see check-foundation.yml.
+name: up
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  up:
+    permissions:
+      actions: read
+      contents: read
+      id-token: write # to sign in to AWS
+    uses: ./.github/workflows/environment-job.yml
+    with:
+      operation: up
+    secrets:
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}

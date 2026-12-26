@@ -1,0 +1,19 @@
+# Removes the environment when its hour is over. GitHub can start it late, or skip a run.
+# The work is in environment-job.yml. Why two files: see check-foundation.yml.
+name: remove-expired
+on:
+  schedule:
+    - cron: '13,43 * * * *' # not on the hour, when GitHub is busiest
+permissions:
+  contents: read
+jobs:
+  remove-expired:
+    permissions:
+      actions: read
+      contents: read
+      id-token: write # to sign in to AWS
+    uses: ./.github/workflows/environment-job.yml
+    with:
+      operation: remove-expired
+    secrets:
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}

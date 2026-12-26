@@ -35,7 +35,8 @@ echo "== tools"
 timeout 60 docker version >/dev/null || fail "Docker does not answer. Is it running?"
 actionlint=$(image_of actionlint)
 gitleaks=$(image_of gitleaks)
-for image in "$actionlint" "$gitleaks"; do
+terraform=$(image_of terraform)
+for image in "$actionlint" "$gitleaks" "$terraform"; do
   timeout 60 docker image inspect "$image" >/dev/null 2>&1 || timeout -k 10 300 docker pull --quiet "$image" >/dev/null
 done
 timeout -k 10 600 docker build --quiet --provenance=false --tag platform-gitops-cfn-lint .github/tools/cfn-lint >/dev/null
@@ -43,6 +44,17 @@ timeout -k 10 600 docker build --quiet --provenance=false --tag platform-gitops-
 echo "== template"
 run_tool --mount "type=bind,src=$(host_path aws),dst=/aws,readonly" platform-gitops-cfn-lint \
   --regions us-east-2 --template /aws/foundation.yaml
+
+echo "== environment"
+environment() { run_tool --mount "type=bind,src=$(host_path environment),dst=/environment$1" --workdir /environment "$terraform" "${@:2}"; }
+# The only step with network, to download the provider. Terraform compares it with the hashes in the lock file.
+timeout -k 10 600 docker run --rm --init --name "$container" --cap-drop ALL --security-opt no-new-privileges \
+  --user "$(id -u):$(id -g)" --mount "type=bind,src=$(host_path environment),dst=/environment" --workdir /environment \
+  "$terraform" init -backend=false -input=false -no-color -lockfile=readonly >/dev/null
+environment ,readonly fmt -check -diff -recursive
+environment ,readonly validate -no-color
+# With a pretend AWS. The first command prints everything for the second one, which looks at every resource.
+environment ,readonly test -json -verbose | node scripts/check-plan.js
 
 echo "== workflows"
 run_tool --mount "type=bind,src=$(host_path .),dst=/repo,readonly" --workdir /repo "$actionlint" .github/workflows/*.yml

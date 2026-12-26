@@ -1,14 +1,18 @@
 # platform-gitops
 
-Where `notes-api` runs. For now: the permanent foundation in AWS, one CloudFormation template. A human creates and updates it in the AWS console. Tests need Node 26 and Docker, never an AWS account.
+Where `notes-api` runs. The permanent foundation in AWS is one CloudFormation template: a human creates and updates it in the AWS console. The temporary environment, for now an empty network, is Terraform: GitHub creates it for 1 hour and removes it. Tests need Node 26 and Docker, never an AWS account.
 
 ## Map
 - `aws/foundation.yaml`: everything that exists permanently in AWS
 - `test/foundation.test.js`: who may sign in, what each role may do, which resources are allowed. `test/cloudformation.js` reads the template for it, and refuses what it does not understand. `test/cloudformation.test.js` checks that.
 - `test/workflows.test.js`: the rights of the workflows. `test/private-data.test.js`: no email address, account number or AWS key.
 - `scripts/check-foundation.js`: compares AWS with the template, only by reading. `test/check-foundation.test.js` runs it against a pretend AWS.
-- `scripts/verify.sh`: the tests, the linters for the template and the workflows, and the search for secrets
-- `.github/workflows/`: `verify` is CI. `show-ids` and `check-foundation` are started by hand. `check-foundation-job.yml` is the second half of `check-foundation`.
+- `environment/`: the temporary environment, in Terraform. Its test in `tests/` uses a pretend AWS.
+- `scripts/environment.js`: creates, checks and removes it, and decides whether it is expired. Only the workflows run it. `test/environment.test.js` runs it against a pretend AWS and a pretend Terraform.
+- `scripts/stop-terraform.sh`: the last step of a run. Ends what a cancelled run left behind, so that the lock is released. `test/stop-terraform.test.js` checks the order.
+- `scripts/check-plan.js`: fails if the environment would contain another type, or a resource without our tags. `verify.sh` runs it.
+- `scripts/verify.sh`: the tests, the linters for the template and the workflows, the checks of Terraform, and the search for secrets
+- `.github/workflows/`: `verify` is CI. `show-ids` and `check-foundation` are started by hand. `check-foundation-job.yml` is the second half of `check-foundation`. `up`, `down` and `verify-environment` are started by hand, `remove-expired` runs every 30 minutes. `environment-job.yml` is the second half of `up`, `down` and `remove-expired`, and the only file that the role in AWS trusts. `verify-environment-job.yml` is the second half of `verify-environment`.
 - `.github/tools/`: the versions of the tools, pinned by digest or hash. Dependabot updates them.
 - `README.md`: the steps for the human, and what to do when something fails
 - Contracts, decisions and the plan are in the repository `notes-api`: `plans/`, `docs/decisions/` and `docs/architecture.md`.
