@@ -47,6 +47,15 @@ test('passes when everything is right', () => {
   assert.deepEqual(failures((a) => { a['describe-stacks'].Stacks[0].StackStatus = 'UPDATE_COMPLETE'; }), []);
 });
 
+test('AWS may leave out that a threshold is a percentage', () => {
+  const change = (type) => (a) => {
+    for (const each of a['describe-notifications-for-budget'].Notifications) each.ThresholdType = type;
+  };
+  assert.deepEqual(failures(change(undefined)), []);
+  // 50 dollars instead of 50% is a real difference, and the message shows what AWS has.
+  assert.match(failures(change('ABSOLUTE_VALUE'))[0], /ACTUAL 50% is missing. AWS has: .*ACTUAL GREATER_THAN 50 ABSOLUTE_VALUE/);
+});
+
 test('asks AWS only for this, and never for the email address of the alerts', () => {
   const asked = [];
   checkFoundation('ACCOUNT', (service, command) => {
