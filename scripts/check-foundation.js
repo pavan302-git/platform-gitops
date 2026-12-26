@@ -58,10 +58,12 @@ export function checkFoundation(account, aws) {
 
     'The budget has its three alerts'() {
       const { Notifications } = aws('budgets', 'describe-notifications-for-budget', ...budget());
+      // ThresholdType is optional, and AWS can leave it out for a percentage.
+      const alerts = Notifications.map(({ NotificationType, ComparisonOperator, Threshold, ThresholdType = 'PERCENTAGE' }) =>
+        `${NotificationType} ${ComparisonOperator} ${Threshold} ${ThresholdType}`);
       for (const [type, threshold] of [['ACTUAL', 50], ['ACTUAL', 100], ['FORECASTED', 100]]) {
-        const exists = Notifications.some((alert) => alert.NotificationType === type && alert.Threshold === threshold &&
-          alert.ThresholdType === 'PERCENTAGE' && alert.ComparisonOperator === 'GREATER_THAN');
-        expect(exists, `the alert ${type} ${threshold}% is missing`);
+        expect(alerts.includes(`${type} GREATER_THAN ${threshold} PERCENTAGE`),
+          `the alert ${type} ${threshold}% is missing. AWS has: ${alerts.join(', ') || 'none'}`);
       }
     },
 
