@@ -13,7 +13,7 @@ const values = {
 const template = readTemplate();
 const { Resources: resources } = fillIn(template, values);
 
-const trustOnly = (subject) => ({
+const trustOnly = (subject, more = {}) => ({
   Version: '2012-10-17',
   Statement: [{
     Effect: 'Allow',
@@ -23,6 +23,7 @@ const trustOnly = (subject) => ({
       StringEquals: {
         'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
         'token.actions.githubusercontent.com:sub': subject,
+        ...more,
       },
     },
   }],
@@ -71,9 +72,12 @@ test('there are exactly two roles, for at most 1 hour', () => {
   }
 });
 
-test('publish trusts only main of notes-api', () => {
+test('publish trusts only one workflow file, on main of notes-api', () => {
   assert.deepEqual(resources.PublishRole.Properties.AssumeRolePolicyDocument,
-    trustOnly('repo:pavan302-git@11/notes-api@22:ref:refs/heads/main'));
+    trustOnly('repo:pavan302-git@11/notes-api@22:ref:refs/heads/main', {
+      'token.actions.githubusercontent.com:job_workflow_ref':
+        'pavan302-git/notes-api/.github/workflows/publish-job.yml@refs/heads/main',
+    }));
 });
 
 test('check trusts only main of platform-gitops', () => {
