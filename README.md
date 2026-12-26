@@ -10,7 +10,7 @@ has no right to change it, so no workflow can give itself more rights. The reaso
 
 | Role in AWS | Who can use it | What it can do |
 |---|---|---|
-| `notes-api-publish` | Workflows on `main` of `notes-api` | Upload images to the registry repository `notes-api` |
+| `notes-api-publish` | Only the workflow file `publish-job.yml` on `main` of `notes-api` | Upload images to the registry repository `notes-api` |
 | `notes-api-check` | Workflows on `main` of `platform-gitops` | Read the settings that `check-foundation` checks |
 
 ## Check a change
@@ -69,6 +69,10 @@ check ran and passed.
   - An id is wrong. The stack is created anyway, because AWS cannot check it. Compare the parameters
     of the stack with step 1, and correct them with Update.
   - `AWS_ACCOUNT_ID` is the number of another account, or the stack does not exist yet.
+  - **Only the job `publish` of `notes-api` is refused:** its log shows the two claims `sub` and
+    `job_workflow_ref`. In IAM, open the role `notes-api-publish`, Trust relationships, and compare
+    them. If the stack still has the old template, update it. If GitHub writes a claim in another way,
+    correct `aws/foundation.yaml` and its test, merge, and update the stack.
 - **The stack fails because the identity provider already exists:** an account can have only one for
   GitHub. In IAM, Identity providers, open `token.actions.githubusercontent.com`. If nothing uses it,
   delete it, then create the stack again. If something does, do not delete it: the template has to

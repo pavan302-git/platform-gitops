@@ -40,7 +40,7 @@ Resources:
         - { Key: project, Value: notes-api }
         - { Key: layer, Value: permanent }
 
-  # For workflows on main of notes-api: upload images, nothing else.
+  # For one workflow file on main of notes-api: upload images, nothing else.
   PublishRole:
     Type: AWS::IAM::Role
     Properties:
@@ -56,6 +56,8 @@ Resources:
               StringEquals: # exact, wildcards have no meaning here
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
                 token.actions.githubusercontent.com:sub: !Sub "repo:pavan302-git@${OwnerId}/notes-api@${NotesApiId}:ref:refs/heads/main"
+                # The other jobs on main, with actions from others, are refused.
+                token.actions.githubusercontent.com:job_workflow_ref: pavan302-git/notes-api/.github/workflows/publish-job.yml@refs/heads/main
       Policies:
         - PolicyName: publish
           PolicyDocument:
