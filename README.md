@@ -39,7 +39,7 @@ saved, without showing it, and prints one line with the id:
 
 **2. Create the stack.** In the AWS console:
 
-1. Choose the region **US East (N. Virginia), us-east-1**, at the top right.
+1. Choose the region **US East (Ohio), us-east-2**, at the top right.
 2. Open CloudFormation, Create stack, With new resources. Upload `aws/foundation.yaml` from `main`.
 3. Stack name: `notes-api-foundation`, exactly. Fill in the three ids and your email address.
 4. Leave the other settings as they are: when something fails, AWS rolls everything back.

@@ -9,7 +9,7 @@ const REGISTRY = 'notes-api';
 // Runs one AWS command and returns its answer. An error has the AWS error code, if AWS gave one.
 export function createAws(run = spawnSync) {
   return (...args) => {
-    const options = ['--region', 'us-east-1', '--output', 'json', '--cli-connect-timeout', '10', '--cli-read-timeout', '30'];
+    const options = ['--region', 'us-east-2', '--output', 'json', '--cli-connect-timeout', '10', '--cli-read-timeout', '30'];
     const { status, stdout, stderr, error } = run('aws', [...args, ...options], { encoding: 'utf8', timeout: 120_000 });
     if (status === 0) return JSON.parse(stdout);
     const code = /An error occurred \((\w+)\)/.exec(stderr ?? '')?.[1];
