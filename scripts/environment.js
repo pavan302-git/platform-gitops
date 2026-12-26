@@ -160,7 +160,7 @@ export function createEnvironment({ account, aws, terraform, schedule, now = Dat
 
   async function verify() {
     const count = (tagged, type) => tagged.filter((each) => each.type === type).length;
-    const isComplete = (tagged) => tagged.length === Object.values(NETWORK).reduce((sum, number) => sum + number)
+    const isComplete = (tagged) => tagged.length === Object.values(NETWORK).reduce((sum, number) => sum + number, 0)
       && Object.entries(NETWORK).every(([type, number]) => count(tagged, type) === number);
     const tagged = await readTaggedUntil(isComplete);
     if (!isComplete(tagged)) throw new Error(`the environment is not as it should be. AWS has: ${list(tagged)}`);

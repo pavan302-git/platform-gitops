@@ -291,6 +291,23 @@ Resources:
         - { Key: project, Value: notes-api }
         - { Key: layer, Value: permanent }
 
+  # Refuses every request without HTTPS. It only denies, so it gives nobody a right. It cannot have tags.
+  StateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StateBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !Sub "arn:aws:s3:::${StateBucket}"
+              - !Sub "arn:aws:s3:::${StateBucket}/*"
+            Condition:
+              Bool: { "aws:SecureTransport": "false" }
+
   Registry:
     Type: AWS::ECR::Repository
     Properties:

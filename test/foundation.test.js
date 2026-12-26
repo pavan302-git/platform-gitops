@@ -40,6 +40,7 @@ test('the template contains exactly these resources', () => {
     CheckRole: 'AWS::IAM::Role',
     EnvironmentRole: 'AWS::IAM::Role',
     StateBucket: 'AWS::S3::Bucket',
+    StateBucketPolicy: 'AWS::S3::BucketPolicy',
     Registry: 'AWS::ECR::Repository',
     Budget: 'AWS::Budgets::Budget',
   });
@@ -230,7 +231,7 @@ test('environment can only create, change and delete network parts with our tags
 
 test('the state bucket is private, encrypted and versioned, and keeps old versions for 30 days', () => {
   const { Tags, ...bucket } = resources.StateBucket.Properties;
-  // Exact, so there is no other setting that could open it. The resource list above has no bucket policy either.
+  // Exact, so there is no other setting that could open it. The bucket policy is checked below.
   assert.deepEqual(bucket, {
     BucketName: 'notes-api-terraform-state-ACCOUNT',
     PublicAccessBlockConfiguration: {
@@ -244,6 +245,23 @@ test('the state bucket is private, encrypted and versioned, and keeps old versio
         Status: 'Enabled',
         NoncurrentVersionExpiration: { NoncurrentDays: 30 },
         ExpiredObjectDeleteMarker: true,
+      }],
+    },
+  });
+});
+
+test('the state bucket only accepts HTTPS, and its policy gives nobody a right', () => {
+  assert.deepEqual(resources.StateBucketPolicy.Properties, {
+    Bucket: 'STATE-BUCKET',
+    PolicyDocument: {
+      Version: '2012-10-17',
+      Statement: [{
+        Effect: 'Deny',
+        Principal: '*',
+        Action: 's3:*',
+        // The bucket itself, for listing, and everything in it.
+        Resource: ['arn:aws:s3:::STATE-BUCKET', 'arn:aws:s3:::STATE-BUCKET/*'],
+        Condition: { Bool: { 'aws:SecureTransport': 'false' } },
       }],
     },
   });
@@ -287,8 +305,10 @@ test('the email address is hidden in AWS and has no default', () => {
   assert.doesNotMatch(JSON.stringify(template.Outputs), /AlertEmail/);
 });
 
-test('every resource has our two tags', () => {
-  for (const [name, { Properties }] of Object.entries(resources)) {
+test('every resource has our two tags, except the bucket policy, which cannot have any', () => {
+  const { StateBucketPolicy, ...taggable } = resources;
+  assert.equal(StateBucketPolicy.Type, 'AWS::S3::BucketPolicy');
+  for (const [name, { Properties }] of Object.entries(taggable)) {
     assert.deepEqual(Properties.Tags ?? Properties.ResourceTags,
       [{ Key: 'project', Value: 'notes-api' }, { Key: 'layer', Value: 'permanent' }], name);
   }
