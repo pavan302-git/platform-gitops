@@ -83,7 +83,7 @@ const broken = {
   'the project that may do everything': [(find) => { find('applications', 'Application', 'envoy-gateway').spec.project = 'default'; }, /envoy-gateway installs something else/],
 
   'readers of secrets': [(find) => { find('base', 'ClusterRole').rules[0].resources.push('secrets'); }, /rights of the readers/],
-  'readers of everything': [(find) => { find('base', 'ClusterRole').rules[1].resources = ['*']; }, /rights of the readers/],
+  'readers of everything': [(find) => { find('base', 'ClusterRole').rules[2].resources = ['*']; }, /rights of the readers/],
   'readers that may change something': [(find) => { find('base', 'ClusterRole').rules[0].verbs.push('delete'); }, /rights of the readers/],
   'readers with the role of an administrator': [(find) => { find('base', 'ClusterRoleBinding').roleRef.name = 'cluster-admin'; }, /ClusterRoleBinding notes-api-readers gives rights/],
   'rights for the readers from another chart': [(find) => { find('argo-cd', 'ClusterRoleBinding').subjects.push({ kind: 'Group', name: 'notes-api-readers' }); }, /gives rights to Group notes-api-readers/],

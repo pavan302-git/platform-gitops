@@ -8,6 +8,9 @@ rules:
   - apiGroups: [""]
     resources: [events, namespaces, nodes, pods]
     verbs: [get, list, watch]
+  - apiGroups: [events.k8s.io] # the same events under their new name
+    resources: [events]
+    verbs: [get, list, watch]
   - apiGroups: [argoproj.io]
     resources: [applications, appprojects]
     verbs: [get, list, watch]

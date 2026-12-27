@@ -215,6 +215,7 @@ const RULES = {
     const verbs = ['get', 'list', 'watch'];
     if (!same(role?.rules, [
       { apiGroups: [''], resources: ['events', 'namespaces', 'nodes', 'pods'], verbs },
+      { apiGroups: ['events.k8s.io'], resources: ['events'], verbs },
       { apiGroups: ['argoproj.io'], resources: ['applications', 'appprojects'], verbs },
       { apiGroups: ['gateway.networking.k8s.io'], resources: ['gatewayclasses', 'gateways', 'httproutes'], verbs },
     ]) || role.aggregationRule) problems.push('base: the rights of the readers are different');

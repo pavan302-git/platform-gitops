@@ -71,7 +71,7 @@ Standard (A, C, D, H, I, M, R, T, Z) instances". It must be at least 4, because 
 **5. Check it.** Open Actions, `check-foundation`, Run workflow, on `main`. It is green only if every
 check ran and passed.
 
-**6. Your access.** With this you can see in the AWS console what runs in the cluster. You see pods, events, nodes, and the state of
+**6. Your access.** With this you can see in the AWS console what runs in the cluster. You may read pods, events, nodes, and the state of
 Argo CD and the gateway, but no secrets, and you cannot change anything. Without it, everything else works.
 
 1. Find the address of your user or role in AWS. It must be the one that you use in the console. In the console, open IAM,
@@ -151,8 +151,10 @@ Nothing in it can be reached from the internet, and it has no page of its own. I
 
 - Open EKS, the cluster `notes-api`, tab Resources. **Pods:** choose all namespaces. notes-api runs in `notes-api`, Envoy in
   `envoy-gateway-system`. A pod shows its state and its events.
-- **Argo CD:** in the same tab, Extensions, Custom resources, `applications.argoproj.io`. Each of the three should be Synced and Healthy.
-- **"You don't have access"** for secrets, settings and other kinds is right. If it appears for pods too, compare `AWS_READER_ARN` with the
+- **Argo CD and the gateway:** `verify-environment` is green only if all three applications are Synced and Healthy and the gateway is
+  ready. Otherwise it says which one is not. You have the right to read them yourself, but AWS does not document whether the console
+  shows them. If it does, they are in the same tab under Extensions.
+- **A message that you have no access** to secrets, settings and other kinds is right. If it appears for pods too, compare `AWS_READER_ARN` with the
   role or user at the top right of the console. A correction works with the next `up`.
 
 If two runs wait for the same queue, GitHub cancels the older one. So if your `down` shows "cancelled",
