@@ -3,13 +3,20 @@
 import { text } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 
-// None of these costs money per hour. Think about cost, and about the rights in aws/foundation.yaml, before you add one.
+// The cluster, its nodes and the database cost about 22 cents per hour. The others cost nothing.
+// Think about cost, and about the rights in aws/foundation.yaml, before you add one.
 const TYPES = {
+  aws_db_instance: 1,
+  aws_db_subnet_group: 1,
+  aws_eks_cluster: 1,
+  aws_eks_node_group: 1,
   aws_internet_gateway: 1,
   aws_route_table: 1,
   aws_route_table_association: 2,
+  aws_security_group: 1,
   aws_subnet: 4,
   aws_vpc: 1,
+  aws_vpc_security_group_ingress_rule: 1,
 };
 
 export function problemsIn(output) {
@@ -28,6 +35,10 @@ export function problemsIn(output) {
   for (const { address, type, provider_name: provider, change } of plan.resource_changes) {
     counts[type] = (counts[type] ?? 0) + 1;
     if (!Object.hasOwn(TYPES, type)) problems.push(`${address}: the type ${type} is not on the list`);
+    // The tests in environment/tests/ look at the separate rule. A rule in the group itself would escape them.
+    if (type === 'aws_security_group' && (change.after.ingress || change.after.egress)) {
+      problems.push(`${address}: a firewall rule must be a separate resource`);
+    }
     const { attributes } = plan.provider_schemas[provider].resource_schemas[type].block;
     if (!attributes.tags) continue;
     const { project, layer, 'expires-at': expiresAt } = change.after.tags ?? {};

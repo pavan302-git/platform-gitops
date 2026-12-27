@@ -5,17 +5,24 @@ Where [notes-api](https://github.com/pavan302-git/notes-api) runs. It has two pa
 - **The permanent foundation in AWS:** sign-in from GitHub without stored keys, a registry for the image,
   a place for the state of Terraform, and an email before costs surprise us. It costs cents per month, and
   nothing in it is paid by the hour.
-- **An environment that removes itself.** For now it is only an empty network, which has no hourly cost.
+- **An environment that removes itself.** An EKS cluster with two nodes and a Postgres database, for 1 hour. The
+  cluster is still empty. It costs about 22 cents per hour.
 
 `aws/foundation.yaml` describes the foundation. **You** create and update it, in the AWS console. GitHub
 has no right to change it, so no workflow can give itself more rights. The reasons are in
-`docs/decisions/0007-aws-foundation.md` and `0009-disposable-environment.md` of `notes-api`.
+`docs/decisions/0007-aws-foundation.md`, `0009-disposable-environment.md` and `0010-cluster-and-database.md` of `notes-api`.
 
 | Role in AWS | Who can use it | What it can do |
 |---|---|---|
 | `notes-api-publish` | Only the workflow file `publish-job.yml` on `main` of `notes-api` | Upload images to the registry repository `notes-api` |
-| `notes-api-check` | Workflows on `main` of `platform-gitops` | Read what `check-foundation` and `verify-environment` check. It sees all networks in the account, because AWS cannot limit that |
-| `notes-api-environment` | Only the workflow file `environment-job.yml` on `main` of `platform-gitops` | Create network parts with our tags, and change or delete only those with `layer=temporary`. No rights to IAM or to the foundation |
+| `notes-api-check` | Workflows on `main` of `platform-gitops` | Read what `check-foundation` and `verify-environment` check. It sees all networks, machines and databases in the account, because AWS cannot limit that |
+| `notes-api-environment` | Only the workflow file `environment-job.yml` on `main` of `platform-gitops` | Create the network, the cluster and the database with our tags, and change or delete only what has `layer=temporary`. Hand over the two roles below to EKS. It cannot create or change a role, read the password of the database, or change the foundation |
+| `notes-api-cluster` | Only the service EKS | What AWS defines for a cluster |
+| `notes-api-node` | Only machines in EC2: the nodes | Join the cluster, set up its network, download images |
+
+The stack also creates three **service roles** of AWS: for EKS, its nodes and RDS. AWS would create them at the
+first use, but then GitHub would need the right to create roles. A fourth one, `AWSServiceRoleForAutoScaling`,
+appears with the first nodes: EKS may create it itself. It is not in the stack, and it costs nothing.
 
 ## Check a change
 
@@ -47,7 +54,7 @@ saved, without showing it, and prints one line with the id:
 2. Open CloudFormation, Create stack, With new resources. Upload `aws/foundation.yaml` from `main`.
 3. Stack name: `notes-api-foundation`, exactly. Fill in the three ids and your email address.
 4. Leave the other settings as they are: when something fails, AWS rolls everything back.
-5. Confirm that the stack creates IAM resources with custom names. Those are the three roles.
+5. Confirm that the stack creates IAM resources with custom names. Those are the five roles.
 6. Wait for `CREATE_COMPLETE`.
 
 The console keeps the uploaded file in a storage bucket named `cf-templates-...`. It is not part of
@@ -56,32 +63,48 @@ the stack. The file contains no email address and no ids.
 **3. Tell GitHub the account number.** In both repositories: Settings, Secrets and variables, Actions,
 Variables, New repository variable. Name: `AWS_ACCOUNT_ID`. Value: the 12 digits, without dashes.
 
-**4. Check it.** Open Actions, `check-foundation`, Run workflow, on `main`. It is green only if every
+**4. Check the quota.** In the AWS console, in us-east-2, open Service Quotas, Amazon EC2, "Running On-Demand
+Standard (A, C, D, H, I, M, R, T, Z) instances". It must be at least 4, because the two nodes have 2 vCPUs each.
+
+**5. Check it.** Open Actions, `check-foundation`, Run workflow, on `main`. It is green only if every
 check ran and passed.
 
 ## Use the environment
+
+**It costs money while it exists:** about 22 cents per hour, so roughly 5 dollars per day if it is forgotten.
+
+| Part | Cents per hour |
+|---|---|
+| The cluster | 10 |
+| Two nodes, `t3.medium` | 8 |
+| The database, `db.t4g.micro` | 2 |
+| Public addresses and disks | about 2, an estimate |
 
 Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 
 | Workflow | What it does |
 |---|---|
-| `up` | Creates the environment for **1 hour**, checks it, waits, and removes it. If creating or checking fails, it removes what it created and stays red. It refuses if anything exists already, so running it again never extends the time |
-| `verify-environment` | Compares AWS with what should exist. It only reads |
-| `down` | Removes everything, then asks AWS whether anything is left. Green means that nothing is |
+| `up` | Creates the environment for **1 hour**, checks it, waits, and removes it. The hour starts before creating, which should take about 15 minutes. If creating or checking fails, it removes what it created and stays red. It refuses if anything exists already, so running it again never extends the time |
+| `verify-environment` | Checks that the cluster, both nodes and the database are ready and closed, and compares AWS with what should exist. It only reads, and cannot connect to the database |
+| `down` | Removes everything, then asks AWS whether anything is left. Green means that nothing is. It should take about 12 minutes. It stops trying after 43, or earlier if trying again does not help |
 | `remove-expired` | The backup, scheduled every 30 minutes. Removes the environment when its hour is over |
 
 **`up` runs for over an hour.** Its job `wait` sleeps until 1 minute after the hour, then its job `remove` removes
-the environment. The run is green only if the removal worked too. So the environment exists a few minutes
-longer than 1 hour.
+the environment. The run is green only if the removal worked too. So the environment exists about 15 minutes
+longer than 1 hour. These times are estimates until the first real runs.
+
+**If creating fails or takes more than 25 minutes,** `up` removes everything at once and is red. If it cannot, it still
+waits for the hour, and `remove` tries again. The run stays red then, also if `remove` is green.
 
 - **Finished earlier?** Run `down`. It works while `up` still waits. `up` then finds nothing to remove and ends
   green. If you started a new environment in the meantime, it leaves that one alone.
-- **Do not cancel `up` while it waits:** then it removes nothing. If you did, or if `wait` or `remove` is red, run
-  `down`. It ignores the time, so it also removes a newer environment that was started since.
+- **Do not cancel `up`:** then it removes nothing, and the environment **goes on costing money**. AWS even finishes a
+  cluster that was only half created. If you did, or if `wait` or `remove` is red, run `down`. It ignores the time, so
+  it also removes a newer environment that was started since.
 - **The schedule is only the backup.** GitHub can start `remove-expired` late, or skip it for hours. Do not rely on it.
 - **Was it really removed?** Open the job `remove` in the run of `up`. Its part `run` was executed, and the log says
-  "Nothing with our tags is left in AWS." After an early `down`, `run` is skipped, and the log of `look` says
-  "Decision: nothing".
+  "Nothing of ours is left in AWS." If `run` is skipped and the log of `look` says "Decision: nothing", something
+  else removed it first: your `down`, or `remove-expired`. That run has the line above in its log.
 
 If two runs wait for the same queue, GitHub cancels the older one. So if your `down` shows "cancelled",
 start it again.
@@ -91,7 +114,10 @@ start it again.
 - **Change:** merge the change first. Then open the stack, Update, replace the existing template, and
   upload the file from `main`. For another id or email address, keep the template and change the
   parameter. Then run `check-foundation`.
-- **Remove:** run `down` first. Then empty the bucket `notes-api-terraform-state-...` in the S3 console, with
+- **To the template with the cluster (ticket 017):** first open IAM, Roles, and search for `AWSServiceRoleForAmazonEKS`,
+  `AWSServiceRoleForAmazonEKSNodegroup` and `AWSServiceRoleForRDS`. If one exists, the stack cannot create it: see
+  "has been taken" below. During the update, confirm that the stack creates IAM resources with custom names.
+- **Remove:** run `down` first, because AWS keeps the service roles while a cluster or a database exists. Then empty the bucket `notes-api-terraform-state-...` in the S3 console, with
   "Empty": that also deletes the old versions. Then delete the stack. A bucket that is not empty blocks this.
   It removes everything the stack created, **including all images**.
 
@@ -109,6 +135,14 @@ start it again.
     `job_workflow_ref`. In IAM, open the role `notes-api-publish`, Trust relationships, and compare
     them. If the stack still has the old template, update it. If GitHub writes a claim in another way,
     correct `aws/foundation.yaml` and its test, merge, and update the stack.
+- **"Service role name ... has been taken in this account":** the role exists already, so the stack cannot create it. If no
+  EKS cluster and no RDS database exists in any region, delete that role in IAM, and update the stack again. AWS
+  refuses to delete it while something uses it. Then stop: the template has to change first.
+- **`up` is red with "AWS says about the nodes: ... vCPU":** the quota is too small, see step 4 of the setup. If the
+  message says "what it created is removed", nothing is left. Otherwise see "AWS still has" below. Ask for a higher quota in Service Quotas, and wait for the answer.
+- **"AccessDenied" or "is not authorized to perform":** the message names the missing right. First check that the stack
+  has the template from `main`. If it has, `aws/foundation.yaml` needs a change.
+- **"terraform apply took too long":** AWS needed more than 25 minutes. `up` stopped to have time for the removal. Try again.
 - **The stack fails because the identity provider already exists:** an account can have only one for
   GitHub. In IAM, Identity providers, open `token.actions.githubusercontent.com`. If nothing uses it,
   delete it, then create the stack again. If something does, do not delete it: the template has to
@@ -131,16 +165,28 @@ start it again.
      `notes-api-terraform-state-...` and delete the object `environment.tfstate.tflock`. Only this one,
      never `environment.tfstate`.
   4. Run `down`. Do not wait for `remove-expired`: GitHub can start it late or skip it.
-- **"AWS still has: ..., Terraform does not know them":** the state is lost, or a machine died before Terraform
-  saved it. The message lists the type and the id of each resource. Remove them by hand:
-  1. In the AWS console, choose the region us-east-2. Open VPC, Your VPCs, and the VPC with that id. If the
-     list has no VPC, open each resource by its id.
-  2. Check its tags: `project=notes-api` and `layer=temporary`. If they differ, stop.
-  3. Actions, Delete VPC. That also deletes its subnets, route tables and internet gateway. A gateway that was
-     never attached is in Internet gateways: delete it there.
-  4. Run `down`. It must be green.
-- **"could not check":** AWS did not answer, or refused to. Nothing is known, so the run is red. Run it
-  again. If it stays, the message shows the reason.
+- **"AWS still has: ... Terraform reported success":** Terraform does not know them. The state is lost, or a machine died before
+  Terraform saved it. The message lists the type and the id of each resource. Run `down` once more first: some things
+  disappear by themselves after some minutes. If it is still red, remove them by hand, in this order, because the first
+  ones cost the most and block the others:
+  1. In the AWS console, choose the region us-east-2.
+  2. `nodegroup` and `cluster`: open EKS, the cluster `notes-api`. Check its tags: `project=notes-api` and
+     `layer=temporary`. If they differ, stop. In Compute, delete the node group and wait until it is gone. Then delete the cluster.
+  3. `db-instance`: open RDS, Databases, `notes-api`. Check the same tags. Delete it, **without** a final snapshot and without
+     keeping backups. Then delete `db-subnet-group`, `db-snapshot` and `db-backup` in Subnet groups, Snapshots and Automated backups.
+  4. `instance`, `volume` and `network-interface`: open EC2, search for the id. Nodes and disks have the tag `eks:cluster-name` with
+     the value `notes-api`, or the instance is in our VPC. Terminate the instance, then delete the disk and the interface.
+  5. `secret`: it disappears with the database. If it does not, delete it in Secrets Manager.
+  6. `vpc`: open VPC, Your VPCs, and the VPC with that id. Check the same tags. Actions, Delete VPC. That also deletes its
+     subnets, route tables, firewall groups and internet gateway. A gateway that was never attached is in Internet gateways:
+     delete it there.
+  7. Run `down`. It must be green.
+- **"AWS still has: network-interface ..., security-group ...":** EKS can leave these behind. They do not have our tags, so
+  GitHub may not delete them, and they block the network. They cost nothing. Do steps 4, 6 and 7 above.
+- **"could not check":** AWS did not answer, or refused to. So something is not known, and the run is red. `down` removes
+  anyway, and also lists what it found: other things can be left too. Run it again. If it stays, the message shows the reason.
+- **"could not decide whether to remove something":** `remove-expired`, or the job `remove` of `up`, asked for up to 5 minutes, and
+  still does not know everything. It found no time that is over, so it removed nothing. If the hour is over, run `down`.
 
 ## What the budget does, and does not
 

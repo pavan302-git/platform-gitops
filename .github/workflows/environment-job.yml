@@ -13,7 +13,7 @@ on:
         required: true
     outputs:
       expires-at:
-        description: Only after "up". When the hour of the new environment is over
+        description: Only from "up", also if it breaks off. When the hour of the new environment is over
         value: ${{ jobs.run.outputs.expires-at }}
 permissions:
   contents: read
@@ -60,7 +60,8 @@ jobs:
       group: environment
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    timeout-minutes: 50 # less than the sign-in below, so that the rights do not end in the middle
+    # Less than the sign-in below, so that the rights do not end in the middle. scripts/environment.js stops Terraform before that.
+    timeout-minutes: 50
     permissions:
       actions: read # "up" looks whether remove-expired is switched on
       contents: read

@@ -74,11 +74,36 @@ test('up waits until the hour is over, and then removes the environment itself',
   assert.deepEqual(Object.keys(jobs), ['up', 'wait', 'remove']);
   const { wait, remove } = jobs;
   assert.equal(wait.needs, 'up');
-  assert.equal(wait.if, "${{ !cancelled() && needs.up.result == 'success' }}");
+  assert.equal(wait.if, "${{ !cancelled() && (needs.up.result == 'success' || needs.up.outputs.expires-at != '') }}");
   assert.equal(remove.needs, 'wait');
   assert.equal(remove.if, "${{ !cancelled() && needs.wait.result == 'success' }}");
   assert.equal(remove.uses, './.github/workflows/environment-job.yml');
   assert.deepEqual(remove.with, { operation: 'remove-expired' });
+});
+
+// Works out the "if" of a job like GitHub, for the few words that these two use.
+function runs(condition, { cancelled = false, ...needs }) {
+  const script = /^\$\{\{ (.*) \}\}$/.exec(condition)[1].replaceAll('.expires-at', "['expires-at']");
+  assert.doesNotMatch(script, /always|success\(|failure\(/);
+  return new Function('cancelled', 'needs', `return ${script}`)(() => cancelled, needs);
+}
+
+test('wait and remove also run when up breaks off, but not when up refused, removed everything itself, or was cancelled', () => {
+  const { wait, remove } = workflows['up.yml'].jobs;
+  const up = (result, time, cancelled) => runs(wait.if, { cancelled, up: { result, outputs: { 'expires-at': time } } });
+  const TIME = '2026-01-31T13:00:00Z';
+  for (const [name, answer, expected] of [
+    ['up is green', up('success', TIME), true],
+    ['up is green without a time: "wait" says so in red', up('success', ''), true],
+    ['up failed or ran out of time, and something can be left', up('failure', TIME), true],
+    ['GitHub calls a job that ran out of time cancelled', up('cancelled', TIME), true],
+    ['up refused, or removed what it created', up('failure', ''), false],
+    ['you cancelled the run', up('cancelled', TIME, true), false],
+  ]) assert.equal(answer, expected, name);
+  assert.equal(runs(remove.if, { wait: { result: 'success' } }), true);
+  for (const result of ['failure', 'cancelled', 'skipped']) assert.equal(runs(remove.if, { wait: { result } }), false, result);
+  // Only a job that is allowed to fail would turn the run green again.
+  for (const job of jobs) assert.ok(!('continue-on-error' in job), `${job.file} ${job.name}`);
 });
 
 test('wait has no access to AWS, does not join the queue, and has enough time', () => {

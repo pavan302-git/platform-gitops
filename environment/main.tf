@@ -1,4 +1,4 @@
-# The temporary environment. For now an empty network, which costs nothing per hour.
+# The temporary environment: a network, an EKS cluster with two nodes, and a Postgres database. About 22 cents per hour.
 # scripts/environment.js runs Terraform here. Nobody runs it by hand.
 terraform {
   required_version = ">= 1.17"
@@ -32,7 +32,13 @@ variable "expires_at" {
   }
 }
 
+# For the addresses of the two roles below. AWS answers it without any right.
+data "aws_caller_identity" "this" {}
+
 locals {
+  # aws/foundation.yaml allows exactly this name for the cluster, its nodes and the database.
+  name = "notes-api"
+
   # Every resource names these tags itself, so that the test sees them. AWS refuses to create one without them.
   tags = {
     project    = "notes-api"
@@ -53,8 +59,9 @@ locals {
 
 # AWS adds a route table, a security group and a network ACL without tags. They disappear with the VPC.
 resource "aws_vpc" "this" {
-  cidr_block = "10.0.0.0/16"
-  tags       = local.tags
+  cidr_block           = "10.0.0.0/16"
+  enable_dns_hostnames = true # without it, nodes cannot join the cluster
+  tags                 = local.tags
 }
 
 resource "aws_internet_gateway" "this" {
@@ -68,7 +75,9 @@ resource "aws_subnet" "public" {
   vpc_id            = aws_vpc.this.id
   availability_zone = each.key
   cidr_block        = each.value
-  tags              = local.tags
+  # The nodes need a public address to reach the internet, because there is no NAT. Their firewall lets nobody in.
+  map_public_ip_on_launch = true
+  tags                    = local.tags
 }
 
 # Private, because they keep the route table that comes with the VPC: it has no way to the internet.
@@ -96,4 +105,106 @@ resource "aws_route_table_association" "public" {
 
   subnet_id      = each.value.id
   route_table_id = aws_route_table.public.id
+}
+
+# The human creates both roles in aws/foundation.yaml. GitHub may only hand over exactly these two.
+resource "aws_eks_cluster" "this" {
+  name     = local.name
+  version  = "1.36"
+  role_arn = "arn:aws:iam::${data.aws_caller_identity.this.account_id}:role/notes-api-cluster"
+  tags     = local.tags
+
+  # The default of AWS is EXTENDED, which costs six times as much once the standard support ends.
+  upgrade_policy {
+    support_type = "STANDARD"
+  }
+
+  # Whoever creates a cluster would become its administrator. Nobody has access until ticket 008 decides who.
+  access_config {
+    authentication_mode                         = "API"
+    bootstrap_cluster_creator_admin_permissions = false
+  }
+
+  vpc_config {
+    subnet_ids = [for subnet in aws_subnet.public : subnet.id]
+    # Public, because GitHub needs it in ticket 008. Private too, so that the nodes reach it inside the network.
+    endpoint_public_access  = true
+    endpoint_private_access = true
+  }
+}
+
+# Without a launch template, the nodes get only the firewall group that EKS makes. It lets in only its own members.
+resource "aws_eks_node_group" "this" {
+  cluster_name    = aws_eks_cluster.this.name
+  node_group_name = local.name
+  node_role_arn   = "arn:aws:iam::${data.aws_caller_identity.this.account_id}:role/notes-api-node"
+  subnet_ids      = [for subnet in aws_subnet.public : subnet.id]
+  ami_type        = "AL2023_x86_64_STANDARD"
+  instance_types  = ["t3.medium"]
+  capacity_type   = "ON_DEMAND"
+  tags            = local.tags
+
+  scaling_config {
+    desired_size = 2
+    min_size     = 2
+    max_size     = 2
+  }
+
+  # The nodes need the way to the internet to join, and until they are gone.
+  depends_on = [aws_route_table_association.public]
+}
+
+resource "aws_db_subnet_group" "this" {
+  name       = local.name
+  subnet_ids = [for subnet in aws_subnet.private : subnet.id]
+  tags       = local.tags
+}
+
+# Terraform removes the rule to the outside that AWS adds by itself.
+resource "aws_security_group" "database" {
+  name        = "notes-api-database"
+  description = "The database. Only the cluster gets in"
+  vpc_id      = aws_vpc.this.id
+  tags        = local.tags
+}
+
+# Separate from the group, because it needs the cluster. So the database does not have to wait for the cluster.
+resource "aws_vpc_security_group_ingress_rule" "database" {
+  security_group_id            = aws_security_group.database.id
+  referenced_security_group_id = aws_eks_cluster.this.vpc_config[0].cluster_security_group_id
+  ip_protocol                  = "tcp"
+  from_port                    = 5432
+  to_port                      = 5432
+  tags                         = local.tags
+}
+
+resource "aws_db_instance" "this" {
+  identifier     = local.name
+  engine         = "postgres"
+  engine_version = "17" # AWS chooses the minor version
+  instance_class = "db.t4g.micro"
+  multi_az       = false
+  db_name        = "notes"
+  username       = "notes"
+  tags           = local.tags
+
+  # AWS creates the password and keeps it in Secrets Manager, so Terraform never sees it.
+  manage_master_user_password = true
+
+  allocated_storage = 20
+  storage_type      = "gp3"
+  storage_encrypted = true
+
+  db_subnet_group_name   = aws_db_subnet_group.this.name
+  vpc_security_group_ids = [aws_security_group.database.id]
+  publicly_accessible    = false
+
+  # It lives for 1 hour and starts empty each time, so nothing may stay behind.
+  backup_retention_period  = 0
+  delete_automated_backups = true
+  skip_final_snapshot      = true
+  deletion_protection      = false
+
+  # An update would only make the hour shorter.
+  auto_minor_version_upgrade = false
 }

@@ -9,7 +9,7 @@ const values = {
   OwnerId: '11', NotesApiId: '22', PlatformGitopsId: '33', AlertEmail: 'ALERT-EMAIL',
   'AWS::AccountId': 'ACCOUNT', 'AWS::Region': 'us-east-2', 'AWS::StackName': 'STACK',
   GitHubProvider: 'GITHUB-PROVIDER', Registry: 'notes-api', Budget: 'BUDGET',
-  StateBucket: 'STATE-BUCKET',
+  StateBucket: 'STATE-BUCKET', ClusterRole: 'notes-api-cluster', NodeRole: 'notes-api-node',
 };
 const template = readTemplate();
 const { Resources: resources } = fillIn(template, values);
@@ -39,6 +39,11 @@ test('the template contains exactly these resources', () => {
     PublishRole: 'AWS::IAM::Role',
     CheckRole: 'AWS::IAM::Role',
     EnvironmentRole: 'AWS::IAM::Role',
+    ClusterRole: 'AWS::IAM::Role',
+    NodeRole: 'AWS::IAM::Role',
+    EksServiceRole: 'AWS::IAM::ServiceLinkedRole',
+    EksNodesServiceRole: 'AWS::IAM::ServiceLinkedRole',
+    RdsServiceRole: 'AWS::IAM::ServiceLinkedRole',
     StateBucket: 'AWS::S3::Bucket',
     StateBucketPolicy: 'AWS::S3::BucketPolicy',
     Registry: 'AWS::ECR::Repository',
@@ -64,16 +69,41 @@ test('only GitHub Actions is an identity provider, for the audience of AWS', () 
   });
 });
 
-test('there are exactly three roles, for at most 1 hour', () => {
+test('there are exactly three roles for GitHub, for at most 1 hour, and two for AWS', () => {
   const roles = Object.keys(resources).filter((name) => resources[name].Type === 'AWS::IAM::Role');
-  assert.deepEqual(roles.sort(), ['CheckRole', 'EnvironmentRole', 'PublishRole']);
-  for (const name of roles) {
+  assert.deepEqual(roles.sort(), ['CheckRole', 'ClusterRole', 'EnvironmentRole', 'NodeRole', 'PublishRole']);
+  for (const name of ['CheckRole', 'EnvironmentRole', 'PublishRole']) {
     const role = resources[name].Properties;
     assert.equal(role.MaxSessionDuration, 3600);
     // No other way to give rights, such as ManagedPolicyArns.
     assert.deepEqual(Object.keys(role).sort(),
       ['AssumeRolePolicyDocument', 'MaxSessionDuration', 'Policies', 'RoleName', 'Tags']);
   }
+});
+
+test('the roles of the cluster and the nodes trust only their own service, and have only the rights that AWS defines for it', () => {
+  const role = (RoleName, Service, ...policies) => ({
+    RoleName,
+    AssumeRolePolicyDocument: {
+      Version: '2012-10-17',
+      Statement: [{ Effect: 'Allow', Principal: { Service }, Action: 'sts:AssumeRole' }],
+    },
+    ManagedPolicyArns: policies.map((policy) => `arn:aws:iam::aws:policy/${policy}`),
+  });
+  for (const [name, expected] of Object.entries({
+    ClusterRole: role('notes-api-cluster', 'eks.amazonaws.com', 'AmazonEKSClusterPolicy'),
+    NodeRole: role('notes-api-node', 'ec2.amazonaws.com',
+      'AmazonEC2ContainerRegistryPullOnly', 'AmazonEKS_CNI_Policy', 'AmazonEKSWorkerNodePolicy'),
+  })) {
+    const { Tags, ...properties } = resources[name].Properties;
+    assert.deepEqual(properties, expected, name);
+  }
+});
+
+test('the service roles are exactly those of EKS, its nodes and RDS', () => {
+  for (const [name, AWSServiceName] of Object.entries({
+    EksServiceRole: 'eks.amazonaws.com', EksNodesServiceRole: 'eks-nodegroup.amazonaws.com', RdsServiceRole: 'rds.amazonaws.com',
+  })) assert.deepEqual(resources[name].Properties, { AWSServiceName }, name);
 });
 
 test('publish trusts only one workflow file, on main of notes-api', () => {
@@ -130,9 +160,11 @@ test('publish can only sign in to the registry and upload to our repository', ()
 
 // AWS offers no way to limit these reads to our resources.
 const readsEverywhere = [
+  'ec2:DescribeInstances',
   'ec2:DescribeInternetGateways',
   'ec2:DescribeNetworkAcls',
   'ec2:DescribeRouteTables',
+  'ec2:DescribeSecurityGroupRules',
   'ec2:DescribeSecurityGroups',
   'ec2:DescribeSubnets',
   'ec2:DescribeTags',
@@ -142,8 +174,14 @@ const anyOf = (type) => `arn:aws:ec2:us-east-2:ACCOUNT:${type}/*`;
 const readVpcSettings = { Effect: 'Allow', Action: 'ec2:DescribeVpcAttribute', Resource: anyOf('vpc') };
 const listBucket = { Effect: 'Allow', Action: 's3:ListBucket', Resource: 'arn:aws:s3:::STATE-BUCKET' };
 const STATE = 'arn:aws:s3:::STATE-BUCKET/environment.tfstate';
+const CLUSTER = 'arn:aws:eks:us-east-2:ACCOUNT:cluster/notes-api';
+const eks = [CLUSTER, 'arn:aws:eks:us-east-2:ACCOUNT:nodegroup/notes-api/notes-api/*'];
+const inRds = (...names) => names.map((name) => `arn:aws:rds:us-east-2:ACCOUNT:${name}`);
+const database = inRds('db:notes-api', 'subgrp:notes-api');
+const readCluster = { Effect: 'Allow', Action: ['eks:DescribeCluster', 'eks:DescribeNodegroup', 'eks:ListNodegroups'], Resource: eks };
+const readDatabase = { Effect: 'Allow', Action: ['rds:DescribeDBSubnetGroups', 'rds:ListTagsForResource'], Resource: database };
 
-test('check can only read: the foundation, networks, and the state of Terraform', () => {
+test('check can only read: the foundation, networks, machines, the cluster, databases, and the state of Terraform', () => {
   assert.deepEqual(resources.CheckRole.Properties.Policies, [{
     PolicyName: 'check',
     PolicyDocument: {
@@ -166,6 +204,9 @@ test('check can only read: the foundation, networks, and the state of Terraform'
         },
         { Effect: 'Allow', Action: readsEverywhere, Resource: '*' },
         readVpcSettings,
+        readCluster,
+        readDatabase,
+        { Effect: 'Allow', Action: 'rds:DescribeDBInstances', Resource: inRds('db:*')[0] },
         listBucket,
         { Effect: 'Allow', Action: 's3:GetObject', Resource: STATE },
       ],
@@ -173,35 +214,53 @@ test('check can only read: the foundation, networks, and the state of Terraform'
   }]);
 });
 
-test('environment can only create, change and delete network parts with our tags', () => {
-  const parts = [anyOf('internet-gateway'), anyOf('route-table'), anyOf('subnet')];
+test('environment can only create, change and delete what has our tags', () => {
   const withOurTags = {
     StringEquals: { 'aws:RequestTag/project': 'notes-api', 'aws:RequestTag/layer': 'temporary' },
     Null: { 'aws:RequestTag/expires-at': 'false' },
   };
   const onlyOurs = { StringEquals: { 'aws:ResourceTag/project': 'notes-api', 'aws:ResourceTag/layer': 'temporary' } };
+  const inOurCluster = { ...withOurTags, StringEquals: { ...withOurTags.StringEquals, ...onlyOurs.StringEquals } };
   assert.deepEqual(resources.EnvironmentRole.Properties.Policies, [{
     PolicyName: 'environment',
     PolicyDocument: {
       Version: '2012-10-17',
       Statement: [
-        // Only these reads have no limit by tag or by name.
-        { Effect: 'Allow', Action: [...readsEverywhere, 'ec2:DescribeNetworkInterfaces'].sort(), Resource: '*' },
+        // Only these reads have no limit at all. Those with a * at the end of an address, below, have none by tag or by name.
+        {
+          Effect: 'Allow',
+          Action: [
+            ...readsEverywhere, 'autoscaling:DescribeScalingActivities', 'ec2:DescribeNetworkInterfaces',
+            'ec2:DescribeVolumes', 'secretsmanager:ListSecrets',
+          ].sort(),
+          Resource: '*',
+        },
         readVpcSettings,
         { Effect: 'Allow', Action: 'ec2:CreateVpc', Resource: anyOf('vpc'), Condition: withOurTags },
         {
           Effect: 'Allow',
-          Action: ['ec2:CreateInternetGateway', 'ec2:CreateRouteTable', 'ec2:CreateSubnet'],
-          Resource: parts,
+          Action: ['ec2:AuthorizeSecurityGroupIngress', 'ec2:CreateInternetGateway', 'ec2:CreateRouteTable', 'ec2:CreateSubnet'],
+          // Not the firewall group itself: then our tags on a rule would be enough to open any group.
+          Resource: [anyOf('internet-gateway'), anyOf('route-table'), anyOf('security-group-rule'), anyOf('subnet')],
           Condition: withOurTags,
         },
-        { Effect: 'Allow', Action: ['ec2:CreateRouteTable', 'ec2:CreateSubnet'], Resource: anyOf('vpc'), Condition: onlyOurs },
+        { Effect: 'Allow', Action: 'ec2:CreateSecurityGroup', Resource: anyOf('security-group'), Condition: withOurTags },
+        {
+          Effect: 'Allow',
+          Action: ['ec2:CreateRouteTable', 'ec2:CreateSecurityGroup', 'ec2:CreateSubnet'],
+          Resource: anyOf('vpc'),
+          Condition: onlyOurs,
+        },
         {
           Effect: 'Allow',
           Action: 'ec2:CreateTags',
-          Resource: [...parts, anyOf('vpc')],
+          Resource: ['internet-gateway', 'route-table', 'security-group', 'security-group-rule', 'subnet', 'vpc'].map(anyOf),
           Condition: {
-            StringEquals: { 'ec2:CreateAction': ['CreateInternetGateway', 'CreateRouteTable', 'CreateSubnet', 'CreateVpc'] },
+            StringEquals: {
+              'ec2:CreateAction': [
+                'AuthorizeSecurityGroupIngress', 'CreateInternetGateway', 'CreateRouteTable', 'CreateSecurityGroup', 'CreateSubnet', 'CreateVpc',
+              ],
+            },
           },
         },
         {
@@ -209,17 +268,68 @@ test('environment can only create, change and delete network parts with our tags
           Action: [
             'ec2:AssociateRouteTable',
             'ec2:AttachInternetGateway',
+            'ec2:AuthorizeSecurityGroupIngress',
             'ec2:CreateRoute',
             'ec2:DeleteInternetGateway',
             'ec2:DeleteRouteTable',
+            'ec2:DeleteSecurityGroup',
             'ec2:DeleteSubnet',
             'ec2:DeleteVpc',
             'ec2:DetachInternetGateway',
             'ec2:DisassociateRouteTable',
+            'ec2:ModifySubnetAttribute',
+            'ec2:ModifyVpcAttribute',
+            'ec2:RevokeSecurityGroupEgress',
+            'ec2:RevokeSecurityGroupIngress',
           ],
-          Resource: [...parts, anyOf('vpc')],
+          Resource: ['internet-gateway', 'route-table', 'security-group', 'subnet', 'vpc'].map(anyOf),
           Condition: onlyOurs,
         },
+        // The only two rights in IAM: hand over exactly these two roles, and only to EKS. And see that one role of AWS exists.
+        {
+          Effect: 'Allow',
+          Action: 'iam:PassRole',
+          Resource: ['arn:aws:iam::ACCOUNT:role/notes-api-cluster', 'arn:aws:iam::ACCOUNT:role/notes-api-node'],
+          Condition: { StringEquals: { 'iam:PassedToService': 'eks.amazonaws.com' } },
+        },
+        {
+          Effect: 'Allow',
+          Action: 'iam:GetRole',
+          Resource: 'arn:aws:iam::ACCOUNT:role/aws-service-role/eks-nodegroup.amazonaws.com/AWSServiceRoleForAmazonEKSNodegroup',
+        },
+        {
+          Effect: 'Allow',
+          Action: 'eks:CreateCluster',
+          Resource: CLUSTER,
+          Condition: { ...withOurTags, Bool: { 'eks:bootstrapClusterCreatorAdminPermissions': 'false' } },
+        },
+        { Effect: 'Allow', Action: 'eks:CreateNodegroup', Resource: CLUSTER, Condition: inOurCluster },
+        { Effect: 'Allow', Action: 'eks:TagResource', Resource: eks, Condition: withOurTags },
+        { Effect: 'Allow', Action: ['eks:DeleteCluster', 'eks:DeleteNodegroup'], Resource: eks, Condition: onlyOurs },
+        { Effect: 'Allow', Action: ['eks:DescribeCluster', 'eks:ListNodegroups'], Resource: CLUSTER },
+        // Wider than the name, but only for reading: Terraform asks for the group until it is gone.
+        { Effect: 'Allow', Action: 'eks:DescribeNodegroup', Resource: 'arn:aws:eks:us-east-2:ACCOUNT:nodegroup/notes-api/*' },
+        {
+          Effect: 'Allow',
+          Action: ['rds:AddTagsToResource', 'rds:CreateDBInstance', 'rds:CreateDBSubnetGroup'],
+          Resource: database,
+          Condition: withOurTags,
+        },
+        { Effect: 'Allow', Action: 'rds:CreateDBInstance', Resource: inRds('og:default:postgres-17', 'pg:default.postgres17') },
+        { Effect: 'Allow', Action: ['rds:DeleteDBInstance', 'rds:DeleteDBSubnetGroup'], Resource: database, Condition: onlyOurs },
+        readDatabase,
+        {
+          Effect: 'Allow',
+          Action: ['rds:DescribeDBInstanceAutomatedBackups', 'rds:DescribeDBInstances', 'rds:DescribeDBSnapshots'],
+          Resource: inRds('auto-backup:*', 'db:*', 'snapshot:*'),
+        },
+        // Without GetSecretValue, so nobody in GitHub can read the password.
+        {
+          Effect: 'Allow',
+          Action: ['secretsmanager:CreateSecret', 'secretsmanager:DescribeSecret', 'secretsmanager:TagResource'],
+          Resource: 'arn:aws:secretsmanager:us-east-2:ACCOUNT:secret:rds!db-*',
+        },
+        { Effect: 'Allow', Action: 'kms:DescribeKey', Resource: 'arn:aws:kms:us-east-2:ACCOUNT:key/*' },
         listBucket,
         { Effect: 'Allow', Action: ['s3:GetObject', 's3:PutObject'], Resource: STATE },
         // Only the lock may be deleted.
@@ -227,6 +337,14 @@ test('environment can only create, change and delete network parts with our tags
       ],
     },
   }]);
+});
+
+test('the rights of a role fit into what AWS allows', () => {
+  for (const { Type, Properties } of Object.values(resources)) {
+    if (Type !== 'AWS::IAM::Role') continue;
+    // AWS allows 10240 characters. The real account number and names are longer than the ones made up here.
+    assert.ok(JSON.stringify(Properties.Policies ?? []).length < 9000, Properties.RoleName);
+  }
 });
 
 test('the state bucket is private, encrypted and versioned, and keeps old versions for 30 days', () => {
@@ -305,9 +423,10 @@ test('the email address is hidden in AWS and has no default', () => {
   assert.doesNotMatch(JSON.stringify(template.Outputs), /AlertEmail/);
 });
 
-test('every resource has our two tags, except the bucket policy, which cannot have any', () => {
-  const { StateBucketPolicy, ...taggable } = resources;
+test('every resource has our two tags, except the bucket policy and the service roles, which cannot have any', () => {
+  const { StateBucketPolicy, EksServiceRole, EksNodesServiceRole, RdsServiceRole, ...taggable } = resources;
   assert.equal(StateBucketPolicy.Type, 'AWS::S3::BucketPolicy');
+  for (const { Type } of [EksServiceRole, EksNodesServiceRole, RdsServiceRole]) assert.equal(Type, 'AWS::IAM::ServiceLinkedRole');
   for (const [name, { Properties }] of Object.entries(taggable)) {
     assert.deepEqual(Properties.Tags ?? Properties.ResourceTags,
       [{ Key: 'project', Value: 'notes-api' }, { Key: 'layer', Value: 'permanent' }], name);

@@ -21,8 +21,10 @@ jobs:
   # No access to AWS, and outside the queue, so that "down" works in the meantime.
   wait:
     needs: up
+    # Also when "up" is red but passed on a time: then something can be left. The run stays red. If "up" refused, or
+    # removed everything itself, there is no time.
     # In "up", the job "look" is skipped. Without !cancelled(), GitHub could skip this job together with it.
-    if: ${{ !cancelled() && needs.up.result == 'success' }}
+    if: ${{ !cancelled() && (needs.up.result == 'success' || needs.up.outputs.expires-at != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 75 # the hour, 1 minute more, and some time for a slow start
     steps:

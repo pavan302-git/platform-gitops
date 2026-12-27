@@ -4,7 +4,11 @@ import { test } from 'node:test';
 import { problemsIn } from '../scripts/check-plan.js';
 
 const tags = { project: 'notes-api', layer: 'temporary', 'expires-at': '2026-01-31T12:00:00Z' };
-const counts = { aws_vpc: 1, aws_subnet: 4, aws_internet_gateway: 1, aws_route_table: 1, aws_route_table_association: 2 };
+const counts = {
+  aws_vpc: 1, aws_subnet: 4, aws_internet_gateway: 1, aws_route_table: 1, aws_route_table_association: 2,
+  aws_eks_cluster: 1, aws_eks_node_group: 1, aws_db_instance: 1, aws_db_subnet_group: 1,
+  aws_security_group: 1, aws_vpc_security_group_ingress_rule: 1,
+};
 
 function outputWith(change = () => {}, status = 'pass') {
   const resource = (type, index = 0, itsTags = tags) => ({
@@ -28,7 +32,7 @@ function outputWith(change = () => {}, status = 'pass') {
   ].map((message) => JSON.stringify(message)).join('\n');
 }
 
-test('passes for exactly the network', () => {
+test('passes for exactly the network, the cluster and the database', () => {
   assert.deepEqual(problemsIn(outputWith()), []);
 });
 
@@ -36,6 +40,18 @@ test('fails for a type that is not on the list, and for one too many or too few'
   assert.match(problemsIn(outputWith((all, resource) => all.push(resource('aws_nat_gateway'))))[0], /aws_nat_gateway is not on the list/);
   assert.match(problemsIn(outputWith((all, resource) => all.push(resource('aws_vpc', 1))))[0], /must be 1 of aws_vpc, not 2/);
   assert.match(problemsIn(outputWith((all) => all.shift()))[0], /must be 1 of aws_vpc, not 0/);
+});
+
+test('fails for a second cluster, node group or database, and for a firewall rule inside its group', () => {
+  for (const type of ['aws_eks_cluster', 'aws_eks_node_group', 'aws_db_instance', 'aws_vpc_security_group_ingress_rule']) {
+    assert.deepEqual(problemsIn(outputWith((all, resource) => all.push(resource(type, 1)))), [`there must be 1 of ${type}, not 2`]);
+  }
+  for (const direction of ['ingress', 'egress']) {
+    const problems = problemsIn(outputWith((all) => {
+      all.find(({ type }) => type === 'aws_security_group').change.after[direction] = [{ cidr_blocks: ['0.0.0.0/0'] }];
+    }));
+    assert.deepEqual(problems, ['aws_security_group.x[0]: a firewall rule must be a separate resource']);
+  }
 });
 
 test('fails when one of the three tags is missing or wrong', () => {
