@@ -4,9 +4,9 @@ apiVersion: v2
 name: external-secrets
 version: 0.0.0
 annotations:
-  source: https://github.com/external-secrets/external-secrets/releases/download/helm-chart-3.0.0/external-secrets-3.0.0.tgz
-  sha256: 94fd12937d82a2c26b809b1bf4b1d1425f89ee10d9e9ff420d45891f3cbed56a
+  source: https://github.com/external-secrets/external-secrets/releases/download/helm-chart-2.13.0/external-secrets-2.13.0.tgz
+  sha256: f693a96f0d929a07e000dd39e68b92a1a1343c5bc440ebab091b03da30bcac3a
 dependencies:
   - name: external-secrets
-    version: 3.0.0
+    version: 2.13.0
     repository: https://charts.external-secrets.io

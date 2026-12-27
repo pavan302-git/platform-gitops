@@ -1,7 +1,7 @@
 # Reads the password of the database from AWS. Only what one secret in one namespace needs.
 external-secrets:
   image:
-    tag: v3.0.0@sha256:2400b8eb28f4e58ddfba772facbe46bb8cffd0dae3c8d66a75bfe8744d1c2069
+    tag: v2.13.0@sha256:f799d87a6a959e597a4ba7a8d2379886292c3fcfbee678f7dc2d3566051bcb96
   serviceAccount:
     # environment/main.tf gives the role in AWS to exactly this account, in the namespace external-secrets.
     name: external-secrets
