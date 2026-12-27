@@ -10,7 +10,7 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const LONGEST = 4 * HOUR; // a time further ahead than this is wrong
 // When Terraform must stop, counted from the start of this script. The sign-in to AWS lasts 60 minutes and GitHub stops
-// the job after 50, so removing must be possible before that. We expect about 15 minutes for creating and 12 for removing.
+// the job after 50, so removing must be possible before that. Creating and removing took about 12 minutes each.
 // questions: the last one to AWS must start before that. It takes 2 minutes at most, and the job starts before this script.
 export const UNTIL = { apply: 25 * MINUTE, plan: 28 * MINUTE, destroy: 43 * MINUTE, questions: 46 * MINUTE };
 const TRIES = 3;
