@@ -84,14 +84,14 @@ Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 
 | Workflow | What it does |
 |---|---|
-| `up` | Creates the environment for **1 hour**, checks it, waits, and removes it. The hour starts before creating, which takes about 15 minutes. If creating or checking fails, it removes what it created and stays red. It refuses if anything exists already, so running it again never extends the time |
+| `up` | Creates the environment for **1 hour**, checks it, waits, and removes it. The hour starts before creating, which should take about 15 minutes. If creating or checking fails, it removes what it created and stays red. It refuses if anything exists already, so running it again never extends the time |
 | `verify-environment` | Checks that the cluster, both nodes and the database are ready and closed, and compares AWS with what should exist. It only reads, and cannot connect to the database |
-| `down` | Removes everything, then asks AWS whether anything is left. Green means that nothing is. It takes about 12 minutes, and at most 44 |
+| `down` | Removes everything, then asks AWS whether anything is left. Green means that nothing is. It should take about 12 minutes. It stops trying after 43, or earlier if trying again does not help |
 | `remove-expired` | The backup, scheduled every 30 minutes. Removes the environment when its hour is over |
 
 **`up` runs for over an hour.** Its job `wait` sleeps until 1 minute after the hour, then its job `remove` removes
 the environment. The run is green only if the removal worked too. So the environment exists about 15 minutes
-longer than 1 hour.
+longer than 1 hour. These times are estimates until the first real runs.
 
 **If creating fails or takes more than 25 minutes,** `up` removes everything at once and is red. If it cannot, it still
 waits for the hour, and `remove` tries again. The run stays red then, also if `remove` is green.
@@ -138,8 +138,8 @@ start it again.
 - **"Service role name ... has been taken in this account":** the role exists already, so the stack cannot create it. If no
   EKS cluster and no RDS database exists in any region, delete that role in IAM, and update the stack again. AWS
   refuses to delete it while something uses it. Then stop: the template has to change first.
-- **`up` is red with "AWS says about the nodes: ... vCPU":** the quota is too small, see step 4 of the setup. `up` has
-  removed the rest. Ask for a higher quota in Service Quotas, and wait for the answer.
+- **`up` is red with "AWS says about the nodes: ... vCPU":** the quota is too small, see step 4 of the setup. If the
+  message says "what it created is removed", nothing is left. Otherwise see "AWS still has" below. Ask for a higher quota in Service Quotas, and wait for the answer.
 - **"AccessDenied" or "is not authorized to perform":** the message names the missing right. First check that the stack
   has the template from `main`. If it has, `aws/foundation.yaml` needs a change.
 - **"terraform apply took too long":** AWS needed more than 25 minutes. `up` stopped to have time for the removal. Try again.

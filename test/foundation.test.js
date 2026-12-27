@@ -178,7 +178,7 @@ const CLUSTER = 'arn:aws:eks:us-east-2:ACCOUNT:cluster/notes-api';
 const eks = [CLUSTER, 'arn:aws:eks:us-east-2:ACCOUNT:nodegroup/notes-api/notes-api/*'];
 const inRds = (...names) => names.map((name) => `arn:aws:rds:us-east-2:ACCOUNT:${name}`);
 const database = inRds('db:notes-api', 'subgrp:notes-api');
-const readCluster = { Effect: 'Allow', Action: ['eks:DescribeCluster', 'eks:DescribeNodegroup'], Resource: eks };
+const readCluster = { Effect: 'Allow', Action: ['eks:DescribeCluster', 'eks:DescribeNodegroup', 'eks:ListNodegroups'], Resource: eks };
 const readDatabase = { Effect: 'Allow', Action: ['rds:DescribeDBSubnetGroups', 'rds:ListTagsForResource'], Resource: database };
 
 test('check can only read: the foundation, networks, machines, the cluster, databases, and the state of Terraform', () => {
@@ -285,14 +285,24 @@ test('environment can only create, change and delete what has our tags', () => {
           Resource: ['internet-gateway', 'route-table', 'security-group', 'subnet', 'vpc'].map(anyOf),
           Condition: onlyOurs,
         },
-        // The only right in IAM: hand over exactly these two roles, and only to EKS.
+        // The only two rights in IAM: hand over exactly these two roles, and only to EKS. And see that one role of AWS exists.
         {
           Effect: 'Allow',
           Action: 'iam:PassRole',
           Resource: ['arn:aws:iam::ACCOUNT:role/notes-api-cluster', 'arn:aws:iam::ACCOUNT:role/notes-api-node'],
           Condition: { StringEquals: { 'iam:PassedToService': 'eks.amazonaws.com' } },
         },
-        { Effect: 'Allow', Action: 'eks:CreateCluster', Resource: CLUSTER, Condition: withOurTags },
+        {
+          Effect: 'Allow',
+          Action: 'iam:GetRole',
+          Resource: 'arn:aws:iam::ACCOUNT:role/aws-service-role/eks-nodegroup.amazonaws.com/AWSServiceRoleForAmazonEKSNodegroup',
+        },
+        {
+          Effect: 'Allow',
+          Action: 'eks:CreateCluster',
+          Resource: CLUSTER,
+          Condition: { ...withOurTags, Bool: { 'eks:bootstrapClusterCreatorAdminPermissions': 'false' } },
+        },
         { Effect: 'Allow', Action: 'eks:CreateNodegroup', Resource: CLUSTER, Condition: inOurCluster },
         { Effect: 'Allow', Action: 'eks:TagResource', Resource: eks, Condition: withOurTags },
         { Effect: 'Allow', Action: ['eks:DeleteCluster', 'eks:DeleteNodegroup'], Resource: eks, Condition: onlyOurs },

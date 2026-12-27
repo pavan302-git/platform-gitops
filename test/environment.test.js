@@ -75,7 +75,9 @@ function pretend({
   const byName = {
     'describe-cluster': ['cluster', ['--name', 'notes-api'], 'ResourceNotFoundException',
       (tags, change) => ({ cluster: { status: 'ACTIVE', tags, ...change } })],
-    'describe-nodegroup': ['nodegroup', ['--cluster-name', 'notes-api', '--nodegroup-name', 'notes-api'], 'ResourceNotFoundException',
+    'describe-nodegroup': ['nodegroup', ['--cluster-name', 'notes-api', '--nodegroup-name', 'notes-api'],
+      // The address of a group ends in an id, and without the group there is none. So AWS could refuse this question.
+      'AccessDeniedException',
       (tags, change) => ({ nodegroup: { status: 'ACTIVE', tags, health: { issues: [] }, resources: { autoScalingGroups: [{ name: 'eks-1' }] }, ...change } })],
     'describe-db-instances': ['db-instance', ['--db-instance-identifier', 'notes-api'], 'DBInstanceNotFound',
       (_, change, TagList) => ({
@@ -88,6 +90,12 @@ function pretend({
       () => ({ DBSubnetGroups: [{ DBSubnetGroupName: 'notes-api' }] })],
   };
   const relatedTo = {
+    'list-nodegroups': (args) => {
+      assert.deepEqual(args, ['--cluster-name', 'notes-api']);
+      const has = (wanted) => world.resources.some(({ type }) => type === wanted);
+      if (!has('cluster') && !has('nodegroup')) throw refusal('ResourceNotFoundException');
+      return { nodegroups: has('nodegroup') ? ['notes-api'] : [] };
+    },
     'describe-instances': ([filters, vpc, states]) => {
       assert.deepEqual([filters, vpc, states],
         ['--filters', IN_OUR_VPC, 'Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped']);
@@ -123,7 +131,8 @@ function pretend({
   };
   const aws = (service, command, ...args) => {
     if (world.failure) throw world.failure;
-    if (command === broken) throw refusal('AccessDenied');
+    world.onAsk?.(command);
+    if (command === (world.broken ?? broken)) throw refusal('AccessDenied');
     if (command in byName) {
       const [type, expected, none, answer] = byName[command];
       assert.deepEqual(args, expected);
@@ -272,7 +281,7 @@ test('an answer that is not a list of tags, or a state of another form, is not "
     'describe-db-instance-automated-backups': { DBInstanceAutomatedBackups: [] }, 'list-secrets': { SecretList: [] },
   };
   const named = {
-    'describe-cluster': 'ResourceNotFoundException', 'describe-nodegroup': 'ResourceNotFoundException',
+    'describe-cluster': 'ResourceNotFoundException', 'list-nodegroups': 'ResourceNotFoundException',
     'describe-db-instances': 'DBInstanceNotFound', 'describe-db-subnet-groups': 'DBSubnetGroupNotFoundFault',
   };
   const read = (answers) => createEnvironment({
@@ -287,6 +296,8 @@ test('an answer that is not a list of tags, or a state of another form, is not "
   for (const command of Object.keys(named)) {
     assert.throws(() => read({ ...none, [command]: {} }), new RegExp(`did not answer ${command} with a`), command);
   }
+  const group = { 'list-nodegroups': { nodegroups: ['notes-api'] }, 'describe-nodegroup': {} };
+  assert.throws(() => read({ ...none, ...group }), /did not answer describe-nodegroup with a nodegroup/);
   for (const [answer, expected] of [
     ...Object.keys(none).map((command) => [{ ...none, [command]: {} }, new RegExp(`did not answer ${command} with a list`)]),
     [{ ...none, 'list-objects-v2': { Contents: [{ Key: 'environment.tfstate' }] }, cp: {} }, /unknown form/],
@@ -304,7 +315,7 @@ test('an empty bucket, for which the AWS command line prints nothing, means that
   };
   // These four are asked by name, and AWS answers with an error when there is none.
   const errors = {
-    'describe-cluster': 'ResourceNotFoundException', 'describe-nodegroup': 'ResourceNotFoundException',
+    'describe-cluster': 'ResourceNotFoundException', 'list-nodegroups': 'ResourceNotFoundException',
     'describe-db-instances': 'DBInstanceNotFound', 'describe-db-subnet-groups': 'DBSubnetGroupNotFoundFault',
   };
   const aws = createAws((_, [, command]) => {
@@ -593,7 +604,7 @@ test('nodes, disks and secrets have no time, so they never make a running enviro
 
 test('"could not check" is red for each question to AWS, and never stops the removal itself', async () => {
   for (const broken of [
-    'describe-cluster', 'describe-nodegroup', 'describe-db-instances', 'describe-db-subnet-groups', 'describe-volumes',
+    'describe-cluster', 'list-nodegroups', 'describe-db-instances', 'describe-db-subnet-groups', 'describe-volumes',
     'describe-db-snapshots', 'describe-db-instance-automated-backups', 'list-secrets',
   ]) {
     const { environment, ran } = pretend({ resources: inAws(LATER), state: inState(LATER), broken });
@@ -601,7 +612,7 @@ test('"could not check" is red for each question to AWS, and never stops the rem
     await assert.rejects(environment.down(), /could not check/, broken);
     assert.deepEqual(ran(), ['destroy'], broken);
   }
-  for (const broken of ['describe-instances', 'describe-network-interfaces', 'describe-security-groups', 'describe-secret']) {
+  for (const broken of ['describe-nodegroup', 'describe-instances', 'describe-network-interfaces', 'describe-security-groups', 'describe-secret']) {
     const { environment } = pretend({ resources: inAws(LATER), state: inState(LATER), broken });
     assert.throws(() => environment.decideNow(), /could not check/, broken);
   }
@@ -640,6 +651,132 @@ test('down stops waiting before its sign-in ends, and is red', async () => {
   await assert.rejects(environment.down(), /AWS still has: .*cluster notes-api \(CREATING\).*terraform destroy failed.*was still working on: cluster/);
   assert.deepEqual(ran(), ['destroy']);
   assert.ok(time <= UNTIL.destroy + 60_000);
+});
+
+test('down tries again when what blocked it changed while Terraform was still running', async () => {
+  // AWS refuses the group of nodes, because it is still being created. Terraform goes on with the database for some
+  // minutes. When it ends, the group is ready, so nothing looks busy.
+  for (const done of ['ACTIVE', 'CREATE_FAILED']) {
+    const { environment, world, ran } = pretend({
+      resources: inAws(LATER), state: inState(LATER), changes: { nodegroup: { status: 'CREATING' } },
+      destroy(_, all) {
+        if (all.changes.nodegroup.status === 'CREATING') {
+          all.resources = all.resources.filter(({ type }) => type !== 'db-instance');
+          all.changes = { nodegroup: { status: done } };
+          return 1;
+        }
+        Object.assign(all, { resources: [], left: nothingRelated(), state: EMPTY_STATE });
+        return 0;
+      },
+    });
+    await environment.down();
+    assert.deepEqual(ran(), ['destroy', 'destroy'], done);
+    assert.deepEqual(world.resources, []);
+  }
+});
+
+test('down gives up after 3 tries in a row while AWS is not working on anything, for example because of a lock', async () => {
+  const locked = pretend({ resources: inAws(LATER), state: inState(LATER), destroy: () => 1 });
+  await assert.rejects(locked.environment.down(), /AWS still has: vpc vpc-0.*terraform destroy failed.*3 times/);
+  assert.deepEqual(locked.ran(), ['destroy', 'destroy', 'destroy']);
+
+  // While AWS works on something, the tries before do not count: what blocks can be another thing now.
+  let round = 0;
+  const { environment, ran } = pretend({
+    resources: inAws(LATER), state: inState(LATER),
+    destroy(_, all) {
+      round += 1;
+      if (round === 3) all.changes = { cluster: { status: 'DELETING' } };
+      if (round < 5) return 1;
+      Object.assign(all, { resources: [], left: nothingRelated(), state: EMPTY_STATE });
+      return 0;
+    },
+    onSleep(all) { all.changes = {}; },
+  });
+  await environment.down();
+  assert.equal(ran().length, 5);
+});
+
+test('while it is not known whether AWS is done, down waits and asks again, and then goes on', async () => {
+  for (const broken of ['describe-cluster', 'list-nodegroups', 'describe-db-instances']) {
+    let sleeps = 0;
+    const { environment, world, ran } = pretend({
+      resources: inAws(LATER), state: inState(LATER),
+      destroy(_, all) {
+        if (ran().length === 1) { all.broken = broken; return 1; }
+        assert.equal(sleeps, 3, 'no try before AWS answers');
+        Object.assign(all, { resources: [], left: nothingRelated(), state: EMPTY_STATE });
+        return 0;
+      },
+      onSleep(all) { sleeps += 1; if (sleeps === 3) all.broken = 'none'; },
+    });
+    await environment.down();
+    assert.deepEqual(ran(), ['destroy', 'destroy'], broken);
+    assert.match(world.logs.join('\n'), /unknown/);
+  }
+});
+
+test('down that never learns whether AWS is done ends in time, and still says what is left and what it could not check', async () => {
+  let time = 0;
+  const { environment, ran } = pretend({
+    resources: inAws(LATER), state: inState(LATER), broken: 'describe-cluster',
+    clock: () => time, onSleep(_, duration) { time += duration; }, destroy: () => 1,
+  });
+  await assert.rejects(environment.down(), /AWS still has: vpc vpc-0.*nodegroup notes-api.*could not check.*terraform destroy failed/);
+  assert.deepEqual(ran(), ['destroy']);
+  assert.ok(time < UNTIL.questions);
+});
+
+test('the last questions end in time, whatever AWS does, and the message says what is known', async () => {
+  // seconds: how long each question takes. start: when Terraform ends.
+  for (const [seconds, start, rounds] of [[1, UNTIL.destroy, 6], [2, UNTIL.destroy, 3], [5, UNTIL.destroy, 1], [120, UNTIL.destroy, 1], [1, 0, 6]]) {
+    let time = 0;
+    let done = false;
+    const asked = [];
+    const { environment, world } = pretend({
+      resources: inAws(LATER), state: inState(LATER), clock: () => time,
+      destroy() { time = start; done = true; return 0; }, // Terraform reports success, but everything is still there
+      onSleep(_, duration) { time += duration; },
+    });
+    world.onAsk = (command) => { if (done) { asked.push(command); time += seconds * 1000; } };
+    await assert.rejects(environment.down(), /^Error: AWS still has: vpc vpc-0/);
+    const name = `${seconds} seconds from minute ${start / 60_000}`;
+    // The last question can start just before the limit, and takes 2 minutes at most.
+    assert.ok(time < UNTIL.questions + 120_000, name);
+    assert.equal(asked.filter((command) => command === 'describe-vpcs').length, rounds, name);
+  }
+});
+
+test('one failed question at the end is asked again, and does not hide what is left', async () => {
+  const { environment, world } = pretend({
+    resources: inAws(LATER), state: inState(LATER), onSleep(all) { all.broken = 'none'; },
+    destroy(_, all) { Object.assign(all, { resources: [], left: nothingRelated(), state: EMPTY_STATE, broken: 'list-secrets' }); return 0; },
+  });
+  await environment.down();
+  assert.equal(world.sleeps, 1);
+
+  const { environment: other } = pretend({
+    resources: inAws(LATER), state: inState(LATER), broken: 'describe-vpcs', destroy: () => 0,
+  });
+  await assert.rejects(other.down(), /AWS still has: subnet subnet-0.*db-instance notes-api.*secret rds!db-ours.*could not check/);
+});
+
+test('a slow AWS before the removal does not use up the time of the removal', async () => {
+  let time = 0;
+  const { environment, world } = pretend({
+    resources: inAws(LATER), state: inState(LATER), clock: () => time,
+    destroy(_, all) { all.onAsk = undefined; assert.ok(time <= 4 * 60_000); Object.assign(all, { resources: [], left: nothingRelated() }); return 0; },
+  });
+  world.onAsk = () => { time += 120_000; };
+  await environment.down();
+});
+
+test('a cluster without a group of nodes is found and removed, although AWS can refuse to describe a group that does not exist', async () => {
+  const only = network.filter(({ type }) => ['vpc', 'cluster'].includes(type));
+  const { environment, ran } = pretend({ resources: inAws(EARLIER, only), state: inState(EARLIER) });
+  assert.equal(environment.decideNow(), 'remove');
+  await environment.removeExpired();
+  assert.deepEqual(ran(), ['destroy']);
 });
 
 test('up says why AWS did not start the nodes, and removes the rest', async () => {
@@ -757,7 +894,7 @@ test('Terraform must stop early enough: creating leaves time for removing, and r
     terraform(command);
     return calls;
   };
-  for (const [command, minutes] of [['apply', 25], ['plan', 28], ['destroy', 44]]) {
+  for (const [command, minutes] of [['apply', 25], ['plan', 28], ['destroy', 43]]) {
     for (const { timeout, killSignal } of run(command, 2.5)) { // also the init before it
       assert.equal(timeout, (minutes - 2.5) * 60_000, command);
       assert.equal(killSignal, 'SIGTERM', 'Terraform saves the state and releases the lock');
@@ -768,7 +905,8 @@ test('Terraform must stop early enough: creating leaves time for removing, and r
   }
   const workflow = readFileSync(new URL('../.github/workflows/environment-job.yml', import.meta.url), 'utf8');
   const [, job] = /^ {2}run:[^]*?timeout-minutes: (\d+)/m.exec(workflow);
-  assert.ok(UNTIL.destroy <= (job - 5) * 60_000, 'starting the machine, and asking AWS afterwards, need time too');
+  assert.ok(UNTIL.questions >= UNTIL.destroy + 3 * 60_000, 'Terraform needs time to stop, and AWS to answer');
+  assert.ok(UNTIL.questions + 2 * 60_000 <= (job - 2) * 60_000, 'the last answer takes up to 2 minutes, and the job starts before the script');
   assert.ok(UNTIL.destroy - UNTIL.plan >= 15 * 60_000, 'time to remove a cluster');
 });
 

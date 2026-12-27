@@ -137,6 +137,7 @@ Resources:
                 Action:
                   - eks:DescribeCluster
                   - eks:DescribeNodegroup
+                  - eks:ListNodegroups
                 Resource:
                   - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
                   - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:nodegroup/notes-api/notes-api/*"
@@ -312,10 +313,17 @@ Resources:
                 Condition:
                   StringEquals:
                     iam:PassedToService: eks.amazonaws.com
+              # Before EKS creates nodes, it looks with the rights of this role whether its own service role exists. Only reading.
+              - Effect: Allow
+                Action: iam:GetRole
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/aws-service-role/eks-nodegroup.amazonaws.com/AWSServiceRoleForAmazonEKSNodegroup"
+              # Not with administrator rights for whoever creates it, so this role cannot get into the cluster.
               - Effect: Allow
                 Action: eks:CreateCluster
                 Resource: !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
                 Condition:
+                  Bool:
+                    eks:bootstrapClusterCreatorAdminPermissions: "false"
                   StringEquals:
                     aws:RequestTag/project: notes-api
                     aws:RequestTag/layer: temporary
@@ -362,6 +370,7 @@ Resources:
                 Action:
                   - eks:DescribeCluster
                   - eks:DescribeNodegroup
+                  - eks:ListNodegroups
                 Resource:
                   - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
                   - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:nodegroup/notes-api/notes-api/*"
