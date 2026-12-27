@@ -1,8 +1,13 @@
 // Runs scripts/environment.js against a pretend AWS, a pretend Terraform and a pretend GitHub.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createAws } from '../scripts/check-foundation.js';
-import { createEnvironment, createTerraform, decide, isExpired, readSchedule } from '../scripts/environment.js';
+import { createEnvironment, createTerraform, decide, isExpired, passOn, readSchedule, waitUntilOver } from '../scripts/environment.js';
 
 const NOW = Date.parse('2026-01-31T12:00:00Z');
 const LATER = '2026-01-31T13:00:00Z'; // 1 hour ahead, what "up" writes
@@ -30,8 +35,8 @@ const LISTS = {
 const tagsOf = ({ expiresAt }) => Object.entries({ project: 'notes-api', layer: 'temporary', 'expires-at': expiresAt })
   .filter(([, Value]) => Value !== undefined).map(([Key, Value]) => ({ Key, Value }));
 
-function pretend({ resources = [], state, schedule = 'active', extraTags = [], ...terraformDoes } = {}) {
-  const world = { resources, state, commands: [], sleeps: 0, logs: [] };
+function pretend({ resources = [], state, schedule = 'active', extraTags = [], now = () => NOW, ...terraformDoes } = {}) {
+  const world = { resources, state, commands: [], sleeps: 0, logs: [], passedOn: [] };
   const aws = (service, command, ...args) => {
     if (world.failure) throw world.failure;
     if (command in LISTS) {
@@ -68,10 +73,11 @@ function pretend({ resources = [], state, schedule = 'active', extraTags = [], .
     return (terraformDoes[command] ?? normal[command])(args, world);
   };
   const environment = createEnvironment({
-    account: 'ACCOUNT', aws, terraform, now: () => NOW,
+    account: 'ACCOUNT', aws, terraform, now,
     schedule: async () => { if (schedule instanceof Error) throw schedule; return schedule; },
     sleep: async () => { world.sleeps += 1; terraformDoes.onSleep?.(world); },
     log: (line) => world.logs.push(line),
+    passOn: (...output) => { if (terraformDoes.passOn) terraformDoes.passOn(); world.passedOn.push(output); },
   });
   const ran = () => world.commands.map((command) => command.split(' ')[0]);
   return { world, environment, ran };
@@ -213,6 +219,94 @@ test('up creates the environment for exactly 1 hour, and checks it', async () =>
   await environment.up();
   assert.deepEqual(ran(), ['apply', 'plan']);
   assert.deepEqual(new Set(world.resources.map(({ expiresAt }) => expiresAt)), new Set([LATER]));
+});
+
+test('up passes on exactly the time that it wrote into the tags', async () => {
+  let time = NOW;
+  const { world, environment } = pretend({ now: () => { time += 1500; return time; } });
+  await environment.up();
+  const [expiresAt, ...others] = new Set(world.resources.map((each) => each.expiresAt));
+  assert.deepEqual(others, []);
+  assert.deepEqual(world.passedOn, [['expires-at', expiresAt]]);
+});
+
+test('up passes on no time when it fails, and removes the environment when it cannot pass it on', async () => {
+  const failed = pretend({ plan: () => 2 });
+  await assert.rejects(failed.environment.up(), /what it created is removed/);
+  assert.deepEqual(failed.world.passedOn, []);
+
+  const { world, environment } = pretend({ passOn() { throw new Error('disk full'); } });
+  await assert.rejects(environment.up(), /what it created is removed: disk full/);
+  assert.deepEqual(world.resources, []);
+});
+
+test('what is passed on is a line in the file that GitHub names', () => {
+  const folder = mkdtempSync(join(tmpdir(), 'environment-'));
+  try {
+    const env = { GITHUB_OUTPUT: join(folder, 'output') };
+    passOn('expires-at', LATER, env);
+    passOn('expired', true, env);
+    assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), `expires-at=${LATER}\nexpired=true\n`);
+  } finally {
+    rmSync(folder, { recursive: true });
+  }
+});
+
+// A pretend clock, which only moves while waiting. early: how much too early the timer ends, once.
+async function waitFor(expiresAt, early = 0) {
+  let time = NOW;
+  const sleeps = [];
+  const logs = [];
+  await waitUntilOver(expiresAt, {
+    now: () => time, log: (line) => logs.push(line),
+    async sleep(duration) { sleeps.push(duration); time += duration - early; early = 0; },
+  });
+  return { sleeps, logs };
+}
+
+test('wait sleeps until 1 minute after the hour, and shows the time', async () => {
+  const { sleeps, logs } = await waitFor(LATER);
+  assert.deepEqual(sleeps, [61 * 60_000]);
+  assert.match(logs.join(), new RegExp(LATER));
+  // A timer can end a moment too early.
+  assert.deepEqual((await waitFor(LATER, 5)).sleeps, [61 * 60_000, 5]);
+  assert.deepEqual((await waitFor('2026-01-31T16:00:00Z')).sleeps, [241 * 60_000], 'exactly 4 hours ahead');
+});
+
+test('wait does not sleep when the hour is already over', async () => {
+  assert.deepEqual((await waitFor(EARLIER)).sleeps, []);
+  assert.deepEqual((await waitFor('2026-01-31T11:59:00Z')).sleeps, [], 'exactly 1 minute ago');
+  assert.deepEqual((await waitFor('2026-01-31T11:59:30Z')).sleeps, [30_000], 'only the rest of the minute');
+});
+
+test('wait is red at once without a time, with an unreadable one, and with one more than 4 hours ahead', async () => {
+  const sleep = () => assert.fail('it must not sleep');
+  for (const [expiresAt, expected] of [
+    [undefined, /no readable time/],
+    ['', /no readable time/],
+    ['soon', /no readable time/],
+    ['2026-01-31T13:00:00', /no readable time/],
+    ['2026-02-31T13:00:00Z', /no readable time/],
+    ['x\n::warning::y', /^Error: [^\n]*$/], // never a second line, which GitHub could read as a command
+    ['2026-01-31T16:00:01Z', /more than 4 hours ahead/],
+    ['2027-01-31T12:30:00Z', /more than 4 hours ahead/],
+  ]) {
+    await assert.rejects(waitUntilOver(expiresAt, { now: () => NOW, sleep, log() {} }), expected, String(expiresAt));
+  }
+});
+
+test('the command "wait" reads the time from EXPIRES_AT and needs nothing of AWS', () => {
+  const script = fileURLToPath(new URL('../scripts/environment.js', import.meta.url));
+  const run = (EXPIRES_AT) => {
+    const { AWS_ACCOUNT_ID, ...env } = process.env;
+    return spawnSync(process.execPath, [script, 'wait'], { env: { ...env, EXPIRES_AT }, encoding: 'utf8' });
+  };
+  const over = run(EARLIER);
+  assert.equal(over.status, 0, over.stdout + over.stderr);
+  assert.match(over.stdout, /WAIT PASSED/);
+  const missing = run('');
+  assert.equal(missing.status, 1);
+  assert.match(missing.stdout, /^::error::.*no readable time/m);
 });
 
 test('up refuses when remove-expired is not on, and says how to switch it on', async () => {

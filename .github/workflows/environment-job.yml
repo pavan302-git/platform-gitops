@@ -11,6 +11,10 @@ on:
     secrets:
       AWS_ACCOUNT_ID:
         required: true
+    outputs:
+      expires-at:
+        description: Only after "up". When the hour of the new environment is over
+        value: ${{ jobs.run.outputs.expires-at }}
 permissions:
   contents: read
 jobs:
@@ -59,6 +63,8 @@ jobs:
       actions: read # "up" looks whether remove-expired is switched on
       contents: read
       id-token: write # to sign in to AWS
+    outputs:
+      expires-at: ${{ steps.environment.outputs.expires-at }}
     env:
       AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
     steps:
@@ -88,6 +94,7 @@ jobs:
             echo "::error::The sign-in to AWS failed. README.md explains the message in the step above."
           fi
       - run: node scripts/environment.js "$OPERATION"
+        id: environment
         env:
           OPERATION: ${{ inputs.operation }}
           GITHUB_TOKEN: ${{ github.token }}

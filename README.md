@@ -65,14 +65,20 @@ Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 
 | Workflow | What it does |
 |---|---|
-| `up` | Creates the environment for **1 hour**, and checks it. If something fails, it removes what it created and stays red. It refuses if anything exists already, so running it again never extends the time |
+| `up` | Creates the environment for **1 hour**, checks it, waits, and removes it. If creating or checking fails, it removes what it created and stays red. It refuses if anything exists already, so running it again never extends the time |
 | `verify-environment` | Compares AWS with what should exist. It only reads |
 | `down` | Removes everything, then asks AWS whether anything is left. Green means that nothing is |
-| `remove-expired` | Runs by itself, every 30 minutes. Removes the environment when its hour is over |
+| `remove-expired` | The backup, scheduled every 30 minutes. Removes the environment when its hour is over |
 
-**It exists longer than 1 hour.** The hour is when it may be removed. The next scheduled run does it, usually
-within 30 minutes, but GitHub can start that run late or skip it. Then the next one tries again. Use `down`
-when you are finished, and do not rely on the schedule.
+**`up` runs for over an hour.** Its job `wait` sleeps until 1 minute after the hour, then its job `remove` removes
+the environment. The run is green only if the removal worked too. So the environment exists a few minutes
+longer than 1 hour.
+
+- **Finished earlier?** Run `down`. It works while `up` still waits. `up` then finds nothing to remove and ends
+  green. If you started a new environment in the meantime, it leaves that one alone.
+- **Do not cancel `up` while it waits:** then it removes nothing. If you did, or if `wait` or `remove` is red, run
+  `down`.
+- **The schedule is only the backup.** GitHub can start `remove-expired` late, or skip it for hours. Do not rely on it.
 
 If two runs wait for the same queue, GitHub cancels the older one. So if your `down` shows "cancelled",
 start it again.
@@ -112,6 +118,8 @@ start it again.
   update succeeds, `check-foundation` stays red.
 - **"up refuses: the workflow remove-expired is off":** GitHub switches a schedule off after 60 days without
   activity in the repository. Open Actions, `remove-expired`, Enable workflow. Then start `up` again.
+- **"cannot wait: ...":** the job `wait` of `up` got no usable time, so `up` does not remove the environment. Run
+  `down`.
 - **"Error acquiring the state lock":** another run holds the lock, or ended without releasing it. The message
   shows `Who`, for example `...@github-run-123`: the last part is the number of the run.
   1. Open that run: `https://github.com/pavan302-git/platform-gitops/actions/runs/123`.

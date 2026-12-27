@@ -1,12 +1,14 @@
 // Creates, checks and removes the environment in AWS. Only the workflows run it:
-// node scripts/environment.js up|verify|down|look|remove-expired
+// node scripts/environment.js up|verify|down|look|wait|remove-expired
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createAws } from './check-foundation.js';
 
-const HOUR = 3_600_000;
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const LONGEST = 4 * HOUR; // a time further ahead than this is wrong
 const STATE_KEY = 'environment.tfstate';
 const TAGS = { project: 'notes-api', layer: 'temporary' };
 // What environment/main.tf creates, as far as it can have tags.
@@ -22,13 +24,32 @@ const LISTS = {
 const bucketOf = (account) => `notes-api-terraform-state-${account}`;
 const asText = (time) => `${new Date(time).toISOString().slice(0, 19)}Z`;
 
+// Date.parse also reads other forms, and corrects days like 31 February. Only our own form counts.
+function readTime(text) {
+  const time = Date.parse(text);
+  return !Number.isNaN(time) && asText(time) === text ? time : undefined;
+}
+
 // In doubt, a time counts as expired: exactly now, missing, unreadable, or more than 4 hours ahead.
 export function isExpired(expiresAt, now) {
-  const time = Date.parse(expiresAt);
-  // Date.parse also reads other forms, and corrects days like 31 February. Only our own form counts.
-  if (Number.isNaN(time) || asText(time) !== expiresAt) return true;
-  return time <= now || time > now + 4 * HOUR;
+  const time = readTime(expiresAt);
+  return time === undefined || time <= now || time > now + LONGEST;
 }
+
+// Sleeps until 1 minute after the time, because the clock of the next machine can be a little behind.
+// Here a doubtful time is an error: waiting for it makes no sense, and the schedule removes the environment.
+export async function waitUntilOver(expiresAt, { now = Date.now, sleep = wait, log = console.log } = {}) {
+  const time = readTime(expiresAt);
+  // As JSON, because a second line in the log could be a command for GitHub.
+  if (time === undefined) throw new Error(`cannot wait: ${JSON.stringify(expiresAt ?? '')} is no readable time`);
+  if (time > now() + LONGEST) throw new Error(`cannot wait: ${expiresAt} is more than 4 hours ahead`);
+  log(`The environment expires at ${expiresAt}. Waiting until 1 minute after that.`);
+  // A timer can end a moment too early, so look at the clock again.
+  for (let left; (left = time + MINUTE - now()) > 0;) await sleep(left);
+}
+
+// Tells the workflow a result of this step.
+export const passOn = (name, value, env = process.env) => appendFileSync(env.GITHUB_OUTPUT, `${name}=${value}\n`);
 
 // tagged: what AWS lists with our tags. recorded: what Terraform's state contains. Either can exist without the other.
 export function decide({ tagged, recorded }, now) {
@@ -81,7 +102,7 @@ export async function readSchedule(env = process.env, request = fetch) {
   return (await answer.json()).state;
 }
 
-export function createEnvironment({ account, aws, terraform, schedule, now = Date.now, sleep = wait, log = console.log }) {
+export function createEnvironment({ account, aws, terraform, schedule, now = Date.now, sleep = wait, log = console.log, passOn: tell = passOn }) {
   // A list of tags can still contain what was deleted. So the types that we create are asked for directly,
   // and the list of tags only shows what nobody expects here. Not the tagging API: it also keeps deleted resources.
   function readTagged() {
@@ -179,7 +200,7 @@ export function createEnvironment({ account, aws, terraform, schedule, now = Dat
   async function up() {
     const state = await schedule();
     if (state !== 'active') {
-      throw new Error(`up refuses: the workflow remove-expired is off (${state}), so nothing would remove the environment. ` +
+      throw new Error(`up refuses: the workflow remove-expired is off (${state}), so nothing would remove the environment if this run stops early. ` +
         'Open Actions, remove-expired, Enable workflow. Then start up again');
     }
     const { tagged, recorded } = look();
@@ -188,8 +209,10 @@ export function createEnvironment({ account, aws, terraform, schedule, now = Dat
     }
 
     try {
-      runTerraform('apply', '-auto-approve', `-var=expires_at=${asText(now() + HOUR)}`);
+      const expiresAt = asText(now() + HOUR);
+      runTerraform('apply', '-auto-approve', `-var=expires_at=${expiresAt}`);
       await verify();
+      tell('expires-at', expiresAt);
     } catch (error) {
       log(`up failed: ${error.message}. Removing what it created.`);
       try {
@@ -227,7 +250,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     down: environment.down,
     'remove-expired': environment.removeExpired,
     // Before the queue: tells the workflow whether to join it.
-    look: () => appendFileSync(process.env.GITHUB_OUTPUT, `expired=${environment.decideNow() === 'remove'}\n`),
+    look: () => passOn('expired', environment.decideNow() === 'remove'),
+    // Between "up" and the removal. Needs no access to AWS.
+    wait: () => waitUntilOver(process.env.EXPIRES_AT),
   };
   const name = process.argv[2];
   try {

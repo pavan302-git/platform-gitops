@@ -1,4 +1,5 @@
-# Start this by hand, on main. Creates the environment for 1 hour, and checks it.
+# Start this by hand, on main. Creates the environment for 1 hour, checks it, waits, and removes it.
+# If this run stops early, remove-expired.yml is the backup.
 # The work is in environment-job.yml. Why two files: see check-foundation.yml.
 name: up
 on:
@@ -14,5 +15,34 @@ jobs:
     uses: ./.github/workflows/environment-job.yml
     with:
       operation: up
+    secrets:
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+
+  # No access to AWS, and outside the queue, so that "down" works in the meantime.
+  wait:
+    needs: up
+    # In "up", the job "look" is skipped. Without !cancelled(), GitHub could skip this job together with it.
+    if: ${{ !cancelled() && needs.up.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75 # the hour, 1 minute more, and some time for a slow start
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: node scripts/environment.js wait
+        env:
+          EXPIRES_AT: ${{ needs.up.outputs.expires-at }}
+
+  # The same as remove-expired.yml. It looks at the time itself, so it never removes a newer environment.
+  remove:
+    needs: wait
+    if: ${{ !cancelled() && needs.wait.result == 'success' }} # for the same reason as above
+    permissions:
+      actions: read
+      contents: read
+      id-token: write # to sign in to AWS
+    uses: ./.github/workflows/environment-job.yml
+    with:
+      operation: remove-expired
     secrets:
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
