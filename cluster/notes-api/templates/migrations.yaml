@@ -1,0 +1,27 @@
+# Runs before every new version. If it fails, Argo CD stops here, and the version that runs stays.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrations
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation # the last one stays, so that a human can look at it
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 120
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: migrations }
+    spec:
+      restartPolicy: Never
+      {{- include "pod.security" . | nindent 6 }}
+      containers:
+        - name: migrations
+          {{- include "container.common" . | nindent 10 }}
+          command: [node, src/migrate.js]
+          env:
+            {{- include "database.url" . | nindent 12 }}
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 192Mi }
