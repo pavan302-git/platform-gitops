@@ -18,6 +18,9 @@ argo-cd:
     cm:
       # Nobody can sign in, because there is no server.
       admin.enabled: false
+    params:
+      # Writes the health of each part into the application, with the reason. scripts/deploy.js shows it when something fails.
+      controller.resource.health.persist: true
   controller:
     resources:
       requests: { cpu: 100m, memory: 512Mi }
