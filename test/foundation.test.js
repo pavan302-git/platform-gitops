@@ -9,7 +9,8 @@ const values = {
   OwnerId: '11', NotesApiId: '22', PlatformGitopsId: '33', AlertEmail: 'ALERT-EMAIL',
   'AWS::AccountId': 'ACCOUNT', 'AWS::Region': 'us-east-2', 'AWS::StackName': 'STACK',
   GitHubProvider: 'GITHUB-PROVIDER', Registry: 'notes-api', Budget: 'BUDGET',
-  StateBucket: 'STATE-BUCKET', ClusterRole: 'notes-api-cluster', NodeRole: 'notes-api-node',
+  StateBucket: 'STATE-BUCKET', ClusterRole: 'notes-api-cluster', NodeRole: 'notes-api-node', SecretsRole: 'notes-api-secrets',
+  EnvironmentAccessPolicy: 'ACCESS-POLICY',
 };
 const template = readTemplate();
 const { Resources: resources } = fillIn(template, values);
@@ -39,8 +40,10 @@ test('the template contains exactly these resources', () => {
     PublishRole: 'AWS::IAM::Role',
     CheckRole: 'AWS::IAM::Role',
     EnvironmentRole: 'AWS::IAM::Role',
+    EnvironmentAccessPolicy: 'AWS::IAM::ManagedPolicy',
     ClusterRole: 'AWS::IAM::Role',
     NodeRole: 'AWS::IAM::Role',
+    SecretsRole: 'AWS::IAM::Role',
     EksServiceRole: 'AWS::IAM::ServiceLinkedRole',
     EksNodesServiceRole: 'AWS::IAM::ServiceLinkedRole',
     RdsServiceRole: 'AWS::IAM::ServiceLinkedRole',
@@ -69,14 +72,16 @@ test('only GitHub Actions is an identity provider, for the audience of AWS', () 
   });
 });
 
-test('there are exactly three roles for GitHub, for at most 1 hour, and two for AWS', () => {
+test('there are exactly three roles for GitHub, for at most 1 hour, two for AWS, and one for External Secrets', () => {
   const roles = Object.keys(resources).filter((name) => resources[name].Type === 'AWS::IAM::Role');
-  assert.deepEqual(roles.sort(), ['CheckRole', 'ClusterRole', 'EnvironmentRole', 'NodeRole', 'PublishRole']);
+  assert.deepEqual(roles.sort(), ['CheckRole', 'ClusterRole', 'EnvironmentRole', 'NodeRole', 'PublishRole', 'SecretsRole']);
   for (const name of ['CheckRole', 'EnvironmentRole', 'PublishRole']) {
     const role = resources[name].Properties;
     assert.equal(role.MaxSessionDuration, 3600);
-    // No other way to give rights, such as ManagedPolicyArns.
-    assert.deepEqual(Object.keys(role).sort(),
+    // No other way to give rights, such as ManagedPolicyArns. Only "environment" has one, because its rights do not fit into one policy.
+    const { ManagedPolicyArns, ...others } = role;
+    assert.deepEqual(ManagedPolicyArns, name === 'EnvironmentRole' ? ['ACCESS-POLICY'] : undefined, name);
+    assert.deepEqual(Object.keys(others).sort(),
       ['AssumeRolePolicyDocument', 'MaxSessionDuration', 'Policies', 'RoleName', 'Tags']);
   }
 });
@@ -176,10 +181,18 @@ const listBucket = { Effect: 'Allow', Action: 's3:ListBucket', Resource: 'arn:aw
 const STATE = 'arn:aws:s3:::STATE-BUCKET/environment.tfstate';
 const CLUSTER = 'arn:aws:eks:us-east-2:ACCOUNT:cluster/notes-api';
 const eks = [CLUSTER, 'arn:aws:eks:us-east-2:ACCOUNT:nodegroup/notes-api/notes-api/*'];
+// Everything in our cluster that has to do with access. An address ends in an internal id.
+const inCluster = ['access-entry', 'addon', 'podidentityassociation'].map((type) => `arn:aws:eks:us-east-2:ACCOUNT:${type}/notes-api/*`);
 const inRds = (...names) => names.map((name) => `arn:aws:rds:us-east-2:ACCOUNT:${name}`);
 const database = inRds('db:notes-api', 'subgrp:notes-api');
 const readCluster = { Effect: 'Allow', Action: ['eks:DescribeCluster', 'eks:DescribeNodegroup', 'eks:ListNodegroups'], Resource: eks };
 const readDatabase = { Effect: 'Allow', Action: ['rds:DescribeDBSubnetGroups', 'rds:ListTagsForResource'], Resource: database };
+
+const readAccess = {
+  Effect: 'Allow',
+  Action: ['eks:DescribeAccessEntry', 'eks:DescribeAddon', 'eks:DescribePodIdentityAssociation', 'eks:ListAssociatedAccessPolicies'],
+  Resource: inCluster,
+};
 
 test('check can only read: the foundation, networks, machines, the cluster, databases, and the state of Terraform', () => {
   assert.deepEqual(resources.CheckRole.Properties.Policies, [{
@@ -205,6 +218,7 @@ test('check can only read: the foundation, networks, machines, the cluster, data
         { Effect: 'Allow', Action: readsEverywhere, Resource: '*' },
         readVpcSettings,
         readCluster,
+        readAccess,
         readDatabase,
         { Effect: 'Allow', Action: 'rds:DescribeDBInstances', Resource: inRds('db:*')[0] },
         listBucket,
@@ -214,13 +228,14 @@ test('check can only read: the foundation, networks, machines, the cluster, data
   }]);
 });
 
+const withOurTags = {
+  StringEquals: { 'aws:RequestTag/project': 'notes-api', 'aws:RequestTag/layer': 'temporary' },
+  Null: { 'aws:RequestTag/expires-at': 'false' },
+};
+const onlyOurs = { StringEquals: { 'aws:ResourceTag/project': 'notes-api', 'aws:ResourceTag/layer': 'temporary' } };
+const inOurCluster = { ...withOurTags, StringEquals: { ...withOurTags.StringEquals, ...onlyOurs.StringEquals } };
+
 test('environment can only create, change and delete what has our tags', () => {
-  const withOurTags = {
-    StringEquals: { 'aws:RequestTag/project': 'notes-api', 'aws:RequestTag/layer': 'temporary' },
-    Null: { 'aws:RequestTag/expires-at': 'false' },
-  };
-  const onlyOurs = { StringEquals: { 'aws:ResourceTag/project': 'notes-api', 'aws:ResourceTag/layer': 'temporary' } };
-  const inOurCluster = { ...withOurTags, StringEquals: { ...withOurTags.StringEquals, ...onlyOurs.StringEquals } };
   assert.deepEqual(resources.EnvironmentRole.Properties.Policies, [{
     PolicyName: 'environment',
     PolicyDocument: {
@@ -348,11 +363,151 @@ test('environment can only create, change and delete what has our tags', () => {
   }]);
 });
 
+test('environment decides who gets into our cluster: itself as administrator, anybody else only as a reader', () => {
+  const { ManagedPolicyName, PolicyDocument, ...others } = resources.EnvironmentAccessPolicy.Properties;
+  assert.equal(ManagedPolicyName, 'notes-api-environment-access');
+  assert.deepEqual(Object.keys(others), ['Description'], 'only the role itself says that it has this policy');
+  assert.deepEqual(PolicyDocument, {
+    Version: '2012-10-17',
+    Statement: [
+      {
+        Effect: 'Allow',
+        Action: 'eks:CreateAccessEntry',
+        Resource: CLUSTER,
+        Condition: {
+          ...inOurCluster,
+          StringEquals: { ...inOurCluster.StringEquals, 'eks:accessEntryType': 'STANDARD' },
+          ArnLike: { 'eks:principalArn': 'arn:aws:iam::ACCOUNT:*' },
+          'ForAllValues:StringEquals': { 'eks:kubernetesGroups': 'notes-api-readers' },
+        },
+      },
+      {
+        Effect: 'Allow',
+        Action: 'eks:AssociateAccessPolicy',
+        // Only its own entry.
+        Resource: 'arn:aws:eks:us-east-2:ACCOUNT:access-entry/notes-api/role/ACCOUNT/notes-api-environment/*',
+        Condition: {
+          StringEquals: { 'eks:accessScope': 'cluster' },
+          ArnEquals: { 'eks:policyArn': 'arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy' },
+        },
+      },
+      { Effect: 'Allow', Action: ['eks:CreateAddon', 'eks:CreatePodIdentityAssociation'], Resource: CLUSTER, Condition: inOurCluster },
+      { Effect: 'Allow', Action: 'eks:TagResource', Resource: inCluster, Condition: withOurTags },
+      {
+        Effect: 'Allow',
+        Action: ['eks:DeleteAccessEntry', 'eks:DeleteAddon', 'eks:DeletePodIdentityAssociation', 'eks:DisassociateAccessPolicy'],
+        Resource: inCluster,
+      },
+      readAccess,
+      {
+        Effect: 'Allow',
+        Action: 'iam:PassRole',
+        Resource: 'arn:aws:iam::ACCOUNT:role/notes-api-secrets',
+        Condition: { StringEquals: { 'iam:PassedToService': 'pods.eks.amazonaws.com' } },
+      },
+      {
+        Effect: 'Allow',
+        Action: 'iam:GetRole',
+        Resource: ['check', 'environment', 'secrets'].map((name) => `arn:aws:iam::ACCOUNT:role/notes-api-${name}`),
+      },
+      { Effect: 'Allow', Action: 'ecr:DescribeImages', Resource: 'arn:aws:ecr:us-east-2:ACCOUNT:repository/notes-api' },
+    ],
+  });
+});
+
+test('a human with a role that has a path can get an entry, and GitHub can read and delete it', () => {
+  // How AWS compares: * stands for any characters, also for a slash.
+  const fits = (pattern, text) => new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*')}$`).test(text);
+  const { Statement: statements } = resources.EnvironmentAccessPolicy.Properties.PolicyDocument;
+  const principal = statements.find(({ Action }) => Action === 'eks:CreateAccessEntry').Condition.ArnLike['eks:principalArn'];
+  assert.ok(fits(principal, 'arn:aws:iam::ACCOUNT:role/some/path/a-role'));
+  assert.ok(!fits(principal, 'arn:aws:iam::OTHER:role/some/path/a-role'));
+  // AWS does not say whether the address of the entry keeps the path. If a right did not fit, every removal would be red.
+  for (const name of ['a-role', 'some/path/a-role']) {
+    const entry = `arn:aws:eks:us-east-2:ACCOUNT:access-entry/notes-api/role/ACCOUNT/${name}/an-id`;
+    for (const action of ['eks:DescribeAccessEntry', 'eks:DeleteAccessEntry', 'eks:TagResource']) {
+      const { Resource } = statements.find(({ Action }) => [Action].flat().includes(action));
+      assert.ok(Resource.some((pattern) => fits(pattern, entry)), `${action} ${name}`);
+      assert.ok(!Resource.some((pattern) => fits(pattern, entry.replace('/notes-api/', '/other/'))), action);
+    }
+    const [administrator] = statements.filter(({ Action }) => Action === 'eks:AssociateAccessPolicy');
+    assert.ok(!fits(administrator.Resource, entry), 'a human must never become administrator');
+  }
+});
+
+test('only External Secrets in our cluster can read passwords of databases, and it can do nothing else', () => {
+  const { Tags, ...role } = resources.SecretsRole.Properties;
+  assert.deepEqual(role, {
+    RoleName: 'notes-api-secrets',
+    AssumeRolePolicyDocument: {
+      Version: '2012-10-17',
+      Statement: [{
+        Effect: 'Allow',
+        Principal: { Service: 'pods.eks.amazonaws.com' },
+        Action: ['sts:AssumeRole', 'sts:TagSession'],
+        Condition: {
+          StringEquals: {
+            'aws:RequestTag/eks-cluster-arn': CLUSTER,
+            'aws:RequestTag/kubernetes-namespace': 'external-secrets',
+            'aws:RequestTag/kubernetes-service-account': 'external-secrets',
+          },
+        },
+      }],
+    },
+    Policies: [{
+      PolicyName: 'secrets',
+      PolicyDocument: {
+        Version: '2012-10-17',
+        Statement: [{
+          Effect: 'Allow',
+          Action: 'secretsmanager:GetSecretValue',
+          Resource: 'arn:aws:secretsmanager:us-east-2:ACCOUNT:secret:rds!db-*',
+        }],
+      },
+    }],
+  });
+});
+
+// Every policy of every role, also one that is added later.
+const allActions = (name) => {
+  const { Policies = [], ManagedPolicyArns = [] } = resources[name].Properties;
+  const documents = [...Policies.map((policy) => policy.PolicyDocument),
+    ...(ManagedPolicyArns.includes('ACCESS-POLICY') ? [resources.EnvironmentAccessPolicy.Properties.PolicyDocument] : [])];
+  return documents.flatMap(({ Statement }) => Statement.flatMap(({ Action }) => Action));
+};
+
+test('GitHub cannot read a password from AWS, and cannot change a role or a policy', () => {
+  for (const name of ['CheckRole', 'EnvironmentRole', 'PublishRole']) {
+    const actions = allActions(name);
+    assert.ok(actions.length > 0 && actions.every((action) => !action.includes('*')), name);
+    assert.ok(!actions.some((action) => /^secretsmanager:.*(GetSecretValue|Put|Update)/.test(action)), name);
+    const inIam = [...new Set(actions.filter((action) => action.startsWith('iam:')))].sort();
+    assert.deepEqual(inIam, name === 'EnvironmentRole' ? ['iam:GetRole', 'iam:ListAttachedRolePolicies', 'iam:PassRole'] : [], name);
+  }
+});
+
 test('the rights of a role fit into what AWS allows', () => {
   for (const { Type, Properties } of Object.values(resources)) {
     if (Type !== 'AWS::IAM::Role') continue;
     // AWS allows 10240 characters. The real account number and names are longer than the ones made up here.
     assert.ok(JSON.stringify(Properties.Policies ?? []).length < 9000, Properties.RoleName);
+  }
+});
+
+test('with names of the real length, every policy stays below the limit of AWS', () => {
+  const number = '1234'.repeat(3); // put together here: see private-data.test.js
+  const real = fillIn(template, {
+    ...values, 'AWS::AccountId': number, StateBucket: `notes-api-terraform-state-${number}`,
+    'AWS::StackName': 'notes-api-foundation', Budget: `Budget-${'x'.repeat(12)}`,
+  }).Resources;
+  const sizeOf = (document) => JSON.stringify(document).length; // AWS does not count spaces
+  for (const [name, { Type, Properties }] of Object.entries(real)) {
+    if (Type === 'AWS::IAM::ManagedPolicy') assert.ok(sizeOf(Properties.PolicyDocument) <= 6144, name);
+    if (Type !== 'AWS::IAM::Role') continue;
+    // All policies inside a role count together. The trust has its own limit.
+    const inside = (Properties.Policies ?? []).reduce((sum, { PolicyDocument }) => sum + sizeOf(PolicyDocument), 0);
+    assert.ok(inside <= 10_240, `${name}: ${inside}`);
+    assert.ok(sizeOf(Properties.AssumeRolePolicyDocument) <= 2048, name);
   }
 });
 
@@ -432,9 +587,10 @@ test('the email address is hidden in AWS and has no default', () => {
   assert.doesNotMatch(JSON.stringify(template.Outputs), /AlertEmail/);
 });
 
-test('every resource has our two tags, except the bucket policy and the service roles, which cannot have any', () => {
-  const { StateBucketPolicy, EksServiceRole, EksNodesServiceRole, RdsServiceRole, ...taggable } = resources;
+test('every resource has our two tags, except the two policies and the service roles, which cannot have any', () => {
+  const { StateBucketPolicy, EnvironmentAccessPolicy, EksServiceRole, EksNodesServiceRole, RdsServiceRole, ...taggable } = resources;
   assert.equal(StateBucketPolicy.Type, 'AWS::S3::BucketPolicy');
+  assert.equal(EnvironmentAccessPolicy.Type, 'AWS::IAM::ManagedPolicy');
   for (const { Type } of [EksServiceRole, EksNodesServiceRole, RdsServiceRole]) assert.equal(Type, 'AWS::IAM::ServiceLinkedRole');
   for (const [name, { Properties }] of Object.entries(taggable)) {
     assert.deepEqual(Properties.Tags ?? Properties.ResourceTags,

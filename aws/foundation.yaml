@@ -141,6 +141,17 @@ Resources:
                 Resource:
                   - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
                   - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:nodegroup/notes-api/notes-api/*"
+              # Who has access to the cluster. What this role can see inside the cluster is decided in cluster/base.
+              - Effect: Allow
+                Action:
+                  - eks:DescribeAccessEntry
+                  - eks:DescribeAddon
+                  - eks:DescribePodIdentityAssociation
+                  - eks:ListAssociatedAccessPolicies
+                Resource:
+                  - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:access-entry/notes-api/*"
+                  - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:addon/notes-api/*"
+                  - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:podidentityassociation/notes-api/*"
               - Effect: Allow
                 Action:
                   - rds:DescribeDBSubnetGroups
@@ -162,8 +173,8 @@ Resources:
         - { Key: project, Value: notes-api }
         - { Key: layer, Value: permanent }
 
-  # For one workflow file on main of platform-gitops: create and remove the environment.
-  # It can hand over the two roles below to EKS. It cannot create or change a role, and has no rights to this stack.
+  # For one workflow file on main of platform-gitops: create and remove the environment, and install the app in it.
+  # It can hand over three of the roles below to EKS. It cannot create or change a role or a policy, and has no rights to this stack.
   EnvironmentRole:
     Type: AWS::IAM::Role
     Properties:
@@ -328,7 +339,7 @@ Resources:
                 Resource:
                   - !Sub "arn:aws:iam::${AWS::AccountId}:role/${ClusterRole}"
                   - !Sub "arn:aws:iam::${AWS::AccountId}:role/${NodeRole}"
-              # Not with administrator rights for whoever creates it, so this role cannot get into the cluster.
+              # Not with administrator rights for whoever creates it. This role gets in through a visible entry: EnvironmentAccessPolicy.
               - Effect: Allow
                 Action: eks:CreateCluster
                 Resource: !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
@@ -465,9 +476,118 @@ Resources:
                   - s3:GetObject
                   - s3:PutObject
                 Resource: !Sub "arn:aws:s3:::${StateBucket}/environment.tfstate.tflock"
+      ManagedPolicyArns:
+        - !Ref EnvironmentAccessPolicy
       Tags:
         - { Key: project, Value: notes-api }
         - { Key: layer, Value: permanent }
+
+  # More rights of the role above, about who and what gets access to the cluster. Separate, because a role has room for 10240
+  # characters and the policy above needs most of them. It cannot have tags. Its names of roles are written out, because
+  # the role above needs this policy, so this policy cannot refer to it.
+  EnvironmentAccessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: notes-api-environment-access
+      Description: Who and what gets access to the temporary cluster of notes-api
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # An entry for anybody in this account, but alone it gives no rights. The only group it can name is the one of the
+          # readers: cluster/base. An entry without a group passes too.
+          - Effect: Allow
+            Action: eks:CreateAccessEntry
+            Resource: !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
+            Condition:
+              StringEquals:
+                aws:RequestTag/project: notes-api
+                aws:RequestTag/layer: temporary
+                aws:ResourceTag/project: notes-api
+                aws:ResourceTag/layer: temporary
+                eks:accessEntryType: STANDARD
+              "Null":
+                aws:RequestTag/expires-at: "false"
+              ArnLike:
+                eks:principalArn: !Sub "arn:aws:iam::${AWS::AccountId}:*"
+              ForAllValues:StringEquals:
+                eks:kubernetesGroups: notes-api-readers
+          # Administrator, and only for the entry of the role notes-api-environment itself.
+          - Effect: Allow
+            Action: eks:AssociateAccessPolicy
+            Resource: !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:access-entry/notes-api/role/${AWS::AccountId}/notes-api-environment/*"
+            Condition:
+              StringEquals:
+                eks:accessScope: cluster
+              ArnEquals:
+                eks:policyArn: arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy
+          # The program on each node that gives a pod its role in AWS, and which pod gets one. AWS has no limit by name here.
+          - Effect: Allow
+            Action:
+              - eks:CreateAddon
+              - eks:CreatePodIdentityAssociation
+            Resource: !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
+            Condition:
+              StringEquals:
+                aws:RequestTag/project: notes-api
+                aws:RequestTag/layer: temporary
+                aws:ResourceTag/project: notes-api
+                aws:ResourceTag/layer: temporary
+              "Null":
+                aws:RequestTag/expires-at: "false"
+          # AWS asks for this too when something is created with tags.
+          - Effect: Allow
+            Action: eks:TagResource
+            Resource:
+              - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:access-entry/notes-api/*"
+              - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:addon/notes-api/*"
+              - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:podidentityassociation/notes-api/*"
+            Condition:
+              StringEquals:
+                aws:RequestTag/project: notes-api
+                aws:RequestTag/layer: temporary
+              "Null":
+                aws:RequestTag/expires-at: "false"
+          # Everything of this kind in our cluster, without a condition: if AWS refused, the cluster would stay and cost money.
+          # AWS is reported to refuse instead of saying "there is none" when a condition looks at an entry that is already gone.
+          - Effect: Allow
+            Action:
+              - eks:DeleteAccessEntry
+              - eks:DeleteAddon
+              - eks:DeletePodIdentityAssociation
+              - eks:DisassociateAccessPolicy
+            Resource:
+              - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:access-entry/notes-api/*"
+              - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:addon/notes-api/*"
+              - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:podidentityassociation/notes-api/*"
+          - Effect: Allow
+            Action:
+              - eks:DescribeAccessEntry
+              - eks:DescribeAddon
+              - eks:DescribePodIdentityAssociation
+              - eks:ListAssociatedAccessPolicies
+            Resource:
+              - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:access-entry/notes-api/*"
+              - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:addon/notes-api/*"
+              - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:podidentityassociation/notes-api/*"
+          # Hand over the role that reads the password, and only to pods of EKS. This role itself cannot use it.
+          - Effect: Allow
+            Action: iam:PassRole
+            Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/${SecretsRole}"
+            Condition:
+              StringEquals:
+                iam:PassedToService: pods.eks.amazonaws.com
+          # A precaution: AWS does not document that EKS looks at the roles that get access or are handed over. But it did not
+          # document that for nodes either, and each failed run costs money. Only reading.
+          - Effect: Allow
+            Action: iam:GetRole
+            Resource:
+              - !Sub "arn:aws:iam::${AWS::AccountId}:role/notes-api-check"
+              - !Sub "arn:aws:iam::${AWS::AccountId}:role/notes-api-environment"
+              - !Sub "arn:aws:iam::${AWS::AccountId}:role/${SecretsRole}"
+          # Whether the version of the app that git names is still in the registry.
+          - Effect: Allow
+            Action: ecr:DescribeImages
+            Resource: !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${Registry}"
 
   # Only for the service EKS. GitHub can hand it over, but not use it.
   ClusterRole:
@@ -501,6 +621,39 @@ Resources:
         - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly
         - arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy
         - arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy
+      Tags:
+        - { Key: project, Value: notes-api }
+        - { Key: layer, Value: permanent }
+
+  # Reads the password of the database for the app. Only the pod of External Secrets in our cluster can use it: EKS adds these three
+  # facts about the pod when it asks. The name of the secret changes with every environment, but always starts like this.
+  # GitHub can hand it over, but not use it. In other words: GitHub's own role in AWS cannot read a password. But GitHub is
+  # administrator in the cluster, and whoever is that can get at it there.
+  SecretsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: notes-api-secrets # environment/main.tf uses this name
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+            Condition:
+              StringEquals:
+                aws:RequestTag/eks-cluster-arn: !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
+                aws:RequestTag/kubernetes-namespace: external-secrets
+                aws:RequestTag/kubernetes-service-account: external-secrets
+      Policies:
+        - PolicyName: secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:rds!db-*"
       Tags:
         - { Key: project, Value: notes-api }
         - { Key: layer, Value: permanent }

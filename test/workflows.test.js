@@ -172,11 +172,29 @@ test('the account number only travels as a secret, so GitHub masks it', () => {
   }
   for (const file of starters) {
     for (const [name, { uses, secrets }] of Object.entries(workflows[file].jobs)) {
-      const expected = `${file} ${name}` === 'up.yml wait' ? undefined : { AWS_ACCOUNT_ID: '${{ vars.AWS_ACCOUNT_ID }}' };
+      const expected = `${file} ${name}` === 'up.yml wait' ? undefined : {
+        AWS_ACCOUNT_ID: '${{ vars.AWS_ACCOUNT_ID }}',
+        ...(file !== 'check-foundation.yml' && { AWS_READER_ARN: '${{ secrets.AWS_READER_ARN }}' }),
+      };
       assert.deepEqual(secrets, expected, `${file} ${name}`);
       assert.equal(uses !== undefined, expected !== undefined, `${file} ${name}`);
     }
   }
+});
+
+test('the identity of the human is a secret, not required, and only goes to the steps that run Terraform', () => {
+  for (const file of readdirSync(folder)) {
+    const text = readFileSync(new URL(file, folder), 'utf8');
+    assert.doesNotMatch(text, /inputs\.\w*reader|vars\.\w*READER/i, file);
+    const { on } = workflows[file];
+    if (!on.workflow_call || file === 'check-foundation-job.yml') continue;
+    assert.deepEqual(on.workflow_call.secrets, { AWS_ACCOUNT_ID: { required: true }, AWS_READER_ARN: { required: false } }, file);
+  }
+  const receives = jobs.filter(({ env }) => env?.TF_VAR_reader_arn).map(({ file, name, env }) => [file, name, env.TF_VAR_reader_arn]);
+  assert.deepEqual(receives, [
+    ['environment-job.yml', 'run', '${{ secrets.AWS_READER_ARN }}'],
+    ['verify-environment-job.yml', 'verify-environment', '${{ secrets.AWS_READER_ARN }}'],
+  ]);
 });
 
 test('every action is pinned by its full commit', () => {

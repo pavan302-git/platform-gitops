@@ -67,6 +67,43 @@ run "network" {
     error_message = "Only the public subnets may give out public addresses. The nodes cannot join without one."
   }
 
+  # Who gets into the cluster: exactly GitHub as administrator, and the role that checks as a reader.
+  assert {
+    condition     = endswith(aws_eks_access_entry.github.principal_arn, ":role/notes-api-environment")
+    error_message = "The administrator must be the role that creates the environment."
+  }
+
+  assert {
+    condition     = aws_eks_access_policy_association.github.principal_arn == aws_eks_access_entry.github.principal_arn && aws_eks_access_policy_association.github.policy_arn == "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy" && aws_eks_access_policy_association.github.access_scope[0].type == "cluster"
+    error_message = "Only GitHub may be administrator of the cluster."
+  }
+
+  assert {
+    condition     = endswith(aws_eks_access_entry.check.principal_arn, ":role/notes-api-check") && aws_eks_access_entry.check.kubernetes_groups == toset(["notes-api-readers"])
+    error_message = "The role that checks must be a reader, nothing more."
+  }
+
+  assert {
+    condition     = length(aws_eks_access_entry.human) == 0
+    error_message = "Without the setting reader_arn, nobody else gets access."
+  }
+
+  assert {
+    condition     = alltrue([for entry in [aws_eks_access_entry.github, aws_eks_access_entry.check] : entry.type == "STANDARD"])
+    error_message = "AWS allows only entries of the type STANDARD here."
+  }
+
+  # The password: only the pod of External Secrets gets the role that can read it.
+  assert {
+    condition     = endswith(aws_eks_pod_identity_association.secrets.role_arn, ":role/notes-api-secrets") && aws_eks_pod_identity_association.secrets.namespace == "external-secrets" && aws_eks_pod_identity_association.secrets.service_account == "external-secrets"
+    error_message = "Exactly External Secrets must get the role from aws/foundation.yaml."
+  }
+
+  assert {
+    condition     = aws_eks_addon.pod_identity.addon_name == "eks-pod-identity-agent"
+    error_message = "Without this program on the nodes, no pod gets a role."
+  }
+
   # The database: private, encrypted, nothing stays behind.
   assert {
     condition     = aws_db_instance.this.engine == "postgres" && aws_db_instance.this.engine_version == "17" && aws_db_instance.this.instance_class == "db.t4g.micro" && aws_db_instance.this.allocated_storage == 20 && aws_db_instance.this.max_allocated_storage == null && !aws_db_instance.this.multi_az
@@ -124,6 +161,25 @@ run "the_parts_are_connected" {
   assert {
     condition     = aws_vpc_security_group_ingress_rule.database.referenced_security_group_id == aws_eks_cluster.this.vpc_config[0].cluster_security_group_id
     error_message = "Only the cluster may reach the database."
+  }
+
+  assert {
+    condition     = length(aws_eks_access_entry.github.kubernetes_groups) == 0
+    error_message = "The administrator must not be in a group too."
+  }
+}
+
+run "a_human_can_read_too" {
+  command = plan
+
+  variables {
+    # With a path, as the roles of the AWS sign-in page have one.
+    reader_arn = join("", ["arn:aws:iam::123456", "789012:role/some/path/a-human"])
+  }
+
+  assert {
+    condition     = length(aws_eks_access_entry.human) == 1 && aws_eks_access_entry.human[0].principal_arn == var.reader_arn && aws_eks_access_entry.human[0].kubernetes_groups == toset(["notes-api-readers"]) && aws_eks_access_entry.human[0].type == "STANDARD"
+    error_message = "The human must be a reader, nothing more."
   }
 }
 

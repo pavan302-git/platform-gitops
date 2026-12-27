@@ -46,6 +46,7 @@ const BY_NAME = {
 // While AWS works on something, it can refuse to delete it.
 const BUSY = ['PENDING', 'CREATING', 'UPDATING', 'MODIFYING', 'DELETING'];
 const directly = (read) => read();
+const OUR_ROLE = /:role\/notes-api-(check|cluster|environment|node|publish|secrets)$/;
 
 const bucketOf = (account) => `notes-api-terraform-state-${account}`;
 const asText = (time) => `${new Date(time).toISOString().slice(0, 19)}Z`;
@@ -77,6 +78,28 @@ export async function waitUntilOver(expiresAt, { now = Date.now, sleep = wait, l
 // Tells the workflow a result of this step.
 export const passOn = (name, value, env = process.env) => appendFileSync(env.GITHUB_OUTPUT, `${name}=${value}\n`);
 
+// Who may look into the cluster, from the GitHub secret AWS_READER_ARN. Checked before anything is created, because AWS would
+// refuse it only after 8 minutes. The message never shows the value: the log is public.
+export function problemOfReader(arn, account) {
+  if (!arn) return undefined; // allowed: then nobody but GitHub gets access
+  const start = `arn:aws:iam::${account}:`;
+  if (arn === `${start}root`) return 'is the root user, and AWS gives that no access to a cluster. Use the address of an IAM user or role';
+  // What "aws sts get-caller-identity" prints. It names this one session, and leaves out the path of the role.
+  if (arn.startsWith('arn:aws:sts:')) {
+    return 'is the address of a session, not of the role. This prints the right one: aws iam get-role --role-name <name> --query Role.Arn --output text';
+  }
+  if (!arn.startsWith(start) || !/^(user|role)\/[\w+=,.@/-]+$/.test(arn.slice(start.length))) {
+    return 'must look like arn:aws:iam::<your account number>:user/<name>, or role/<name>, with nothing before or after it';
+  }
+  return OUR_ROLE.test(arn) ? 'is a role of this project, not you' : undefined;
+}
+
+// GitHub hides a secret only where it appears as a whole. AWS also writes the name alone, in the address of the entry.
+export function namesToHide(arn = '') {
+  const [, path] = /:(?:user|role)\/(.+)$/.exec(arn) ?? [];
+  return path ? [...new Set([path, path.split('/').at(-1)])] : [];
+}
+
 // tagged: what AWS lists as ours. recorded: what Terraform's state contains. Either can exist without the other.
 // problems: questions without an answer. They can hide something, so then only an expired time that was read is certain.
 export function decide({ tagged, recorded, problems = [] }, now) {
@@ -104,7 +127,7 @@ export function createTerraform(account, env = process.env, run = spawnSync, clo
       '--hostname', `github-run-${env.GITHUB_RUN_ID}`,
       ...(process.getuid ? ['--user', `${process.getuid()}:${process.getgid()}`] : []),
       // Only the names: the values are secret and must not be in a command line.
-      '-e', 'AWS_ACCESS_KEY_ID', '-e', 'AWS_SECRET_ACCESS_KEY', '-e', 'AWS_SESSION_TOKEN',
+      '-e', 'AWS_ACCESS_KEY_ID', '-e', 'AWS_SECRET_ACCESS_KEY', '-e', 'AWS_SESSION_TOKEN', '-e', 'TF_VAR_reader_arn',
       '--mount', `type=bind,src=${file('../environment')},dst=/environment`, '--workdir', '/environment',
       image, ...args,
       // At the limit, Docker passes this signal on. Terraform then stops waiting for AWS, saves the state and releases the lock.
@@ -139,7 +162,7 @@ export async function readSchedule(env = process.env, request = fetch) {
 }
 
 export function createEnvironment({
-  account, aws: callAws, terraform, schedule, now = Date.now, clock = () => performance.now(), sleep = wait, log = console.log, passOn: tell = passOn,
+  account, aws: callAws, terraform, schedule, reader, now = Date.now, clock = () => performance.now(), sleep = wait, log = console.log, passOn: tell = passOn,
 }) {
   let until = Infinity; // no question to AWS starts after this
   function aws(...command) {
@@ -250,13 +273,17 @@ export function createEnvironment({
   function readRelated(tagged, attempt) {
     const found = [];
     const add = (type, ids) => found.push(...ids.map((id) => ({ type, id, canHaveTags: false })));
+    const addInterface = ({ NetworkInterfaceId: id, Description = '' }) => found.push({
+      type: 'network-interface', id, canHaveTags: false,
+      // A load balancer costs money and is not on any list here. Its interface has its name: "ELB net/k8s-...".
+      ...(Description.startsWith('ELB ') && { status: Description }),
+    });
 
     for (const { id: vpc } of tagged.filter(({ type }) => type === 'vpc')) {
       const nodes = attempt(() => readNodes(vpc));
       add('instance', nodes.map(({ InstanceId }) => InstanceId));
       for (const { Ebs } of nodes.flatMap(({ BlockDeviceMappings = [] }) => BlockDeviceMappings)) if (Ebs) disks.add(Ebs.VolumeId);
-      add('network-interface', attempt(() => ask('ec2', 'describe-network-interfaces', 'NetworkInterfaces', '--filters', `Name=vpc-id,Values=${vpc}`))
-        .map(({ NetworkInterfaceId }) => NetworkInterfaceId));
+      attempt(() => ask('ec2', 'describe-network-interfaces', 'NetworkInterfaces', '--filters', `Name=vpc-id,Values=${vpc}`)).forEach(addInterface);
       add('security-group', attempt(() => readGroups(vpc)).filter(({ GroupId, GroupName }) =>
         GroupName !== 'default' && !tagged.some(({ id }) => id === GroupId)).map(({ GroupId }) => GroupId));
     }
@@ -454,6 +481,8 @@ export function createEnvironment({
   }
 
   async function up() {
+    const problem = problemOfReader(reader, account);
+    if (problem) throw new Error(`up refuses: the GitHub secret AWS_READER_ARN ${problem}. See "Your access" in README.md`);
     const state = await schedule();
     if (state !== 'active') {
       throw new Error(`up refuses: the workflow remove-expired is off (${state}), so nothing would remove the environment if this run stops early. ` +
@@ -508,8 +537,10 @@ export function createEnvironment({
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const account = process.env.AWS_ACCOUNT_ID;
+  const reader = process.env.TF_VAR_reader_arn; // Terraform reads it under this name
+  for (const name of namesToHide(reader)) console.log(`::add-mask::${name}`);
   const environment = createEnvironment({
-    account, aws: createAws(), terraform: createTerraform(account), schedule: readSchedule,
+    account, aws: createAws(), terraform: createTerraform(account), schedule: readSchedule, reader,
   });
   const operations = {
     up: environment.up,

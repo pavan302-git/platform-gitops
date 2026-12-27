@@ -17,3 +17,4 @@ jobs:
       operation: remove-expired
     secrets:
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      AWS_READER_ARN: ${{ secrets.AWS_READER_ARN }}

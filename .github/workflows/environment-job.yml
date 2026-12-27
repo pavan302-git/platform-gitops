@@ -11,6 +11,8 @@ on:
     secrets:
       AWS_ACCOUNT_ID:
         required: true
+      AWS_READER_ARN: # your identity in AWS. Without it, only GitHub gets into the cluster
+        required: false
     outputs:
       expires-at:
         description: Only from "up", also if it breaks off. When the hour of the new environment is over
@@ -70,6 +72,7 @@ jobs:
       expires-at: ${{ steps.environment.outputs.expires-at }}
     env:
       AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      TF_VAR_reader_arn: ${{ secrets.AWS_READER_ARN }} # Terraform reads it under this name
     steps:
       - name: Check the variable AWS_ACCOUNT_ID
         run: |
