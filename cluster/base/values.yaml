@@ -1,0 +1,6 @@
+# Every place that we create. Argo CD itself is in the first one.
+namespaces:
+  - argocd
+  - external-secrets
+  - envoy-gateway-system
+  - notes-api

@@ -1,0 +1,4 @@
+# scripts/deploy.js fills these in. They are not in git, because they contain the account number or change with every environment.
+registry: "" # the address of the image, without the version
+databaseHost: ""
+databaseSecret: "" # the name of the secret with the password, not the password

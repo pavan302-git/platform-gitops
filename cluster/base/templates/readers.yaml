@@ -1,0 +1,29 @@
+# The group of the human and of the role notes-api-check: see environment/main.tf.
+# No secrets, no settings, no logs, and nothing that changes something. Never add a * here.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: notes-api-readers
+rules:
+  - apiGroups: [""]
+    resources: [events, namespaces, nodes, pods]
+    verbs: [get, list, watch]
+  - apiGroups: [argoproj.io]
+    resources: [applications, appprojects]
+    verbs: [get, list, watch]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses, gateways, httproutes]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: notes-api-readers
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: notes-api-readers
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: notes-api-readers
