@@ -108,3 +108,30 @@ jobs:
       - name: Stop what still runs
         if: always() && steps.checkout.outcome == 'success' # the script comes with the checkout
         run: bash scripts/stop-terraform.sh
+
+  # Only for up: installs everything in the new cluster. It never removes anything. If it is red, the environment stays until
+  # its hour is over, so that you can look at it. It is outside the queue above, so "down" works in the meantime.
+  deploy:
+    needs: run
+    # In "up", the job "look" is skipped. Without !cancelled(), this job would be skipped together with it.
+    if: ${{ !cancelled() && inputs.operation == 'up' && needs.run.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20 # scripts/deploy.js stops before that, so that it can still say what is wrong
+    permissions:
+      contents: read
+      id-token: write # to sign in to AWS
+    env:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        id: sign-in
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/notes-api-environment
+          aws-region: us-east-2
+          role-duration-seconds: 1800 # longer than this job
+          retry-max-attempts: 3
+      - run: node scripts/deploy.js deploy

@@ -1,4 +1,4 @@
-# Start this by hand, on main. Creates the environment for 1 hour, checks it, waits, and removes it.
+# Start this by hand, on main. Creates the environment for 1 hour, installs notes-api in it, waits, and removes it.
 # If this run stops early, remove-expired.yml is the backup.
 # The work is in environment-job.yml. Why two files: see check-foundation.yml.
 name: up
@@ -22,7 +22,7 @@ jobs:
   # No access to AWS, and outside the queue, so that "down" works in the meantime.
   wait:
     needs: up
-    # Also when "up" is red but passed on a time: then something can be left. The run stays red. If "up" refused, or
+    # Also when "up" is red but passed on a time: then something can be left, or only "deploy" failed. The run stays red. If "up" refused, or
     # removed everything itself, there is no time.
     # In "up", the job "look" is skipped. Without !cancelled(), GitHub could skip this job together with it.
     if: ${{ !cancelled() && (needs.up.result == 'success' || needs.up.outputs.expires-at != '') }}
