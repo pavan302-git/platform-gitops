@@ -93,7 +93,7 @@ Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 the environment. The run is green only if the removal worked too. So the environment exists about 15 minutes
 longer than 1 hour.
 
-**How long it takes.** Measured in the first real run, which stopped before the nodes: the cluster 8 minutes, the database
+**How long it takes.** Measured in the first two real runs, which both stopped before the nodes: the cluster 8 minutes, the database
 5 at the same time, and removing both without nodes 3. Still estimates: the nodes, creating everything (about 15 minutes),
 and removing with nodes (about 12).
 
