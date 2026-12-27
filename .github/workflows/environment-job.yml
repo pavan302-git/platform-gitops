@@ -21,7 +21,9 @@ jobs:
   # Only for remove-expired: is there something to remove? It stays outside the queue below, because GitHub
   # keeps only one waiting run, and every half hour this one could push out a "down" that waits.
   look:
-    if: inputs.operation == 'remove-expired'
+    # up.yml calls this file twice, and this job is skipped the first time. Without !cancelled(), GitHub could skip
+    # it the second time too, and "up" would be green without removing anything.
+    if: ${{ !cancelled() && inputs.operation == 'remove-expired' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

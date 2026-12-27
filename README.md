@@ -77,8 +77,11 @@ longer than 1 hour.
 - **Finished earlier?** Run `down`. It works while `up` still waits. `up` then finds nothing to remove and ends
   green. If you started a new environment in the meantime, it leaves that one alone.
 - **Do not cancel `up` while it waits:** then it removes nothing. If you did, or if `wait` or `remove` is red, run
-  `down`.
+  `down`. It ignores the time, so it also removes a newer environment that was started since.
 - **The schedule is only the backup.** GitHub can start `remove-expired` late, or skip it for hours. Do not rely on it.
+- **Was it really removed?** Open the job `remove` in the run of `up`. Its part `run` was executed, and the log says
+  "Nothing with our tags is left in AWS." After an early `down`, `run` is skipped, and the log of `look` says
+  "Decision: nothing".
 
 If two runs wait for the same queue, GitHub cancels the older one. So if your `down` shows "cancelled",
 start it again.
@@ -119,7 +122,7 @@ start it again.
 - **"up refuses: the workflow remove-expired is off":** GitHub switches a schedule off after 60 days without
   activity in the repository. Open Actions, `remove-expired`, Enable workflow. Then start `up` again.
 - **"cannot wait: ...":** the job `wait` of `up` got no usable time, so `up` does not remove the environment. Run
-  `down`.
+  `down`, but not if a newer environment was started since: `down` would remove that one too.
 - **"Error acquiring the state lock":** another run holds the lock, or ended without releasing it. The message
   shows `Who`, for example `...@github-run-123`: the last part is the number of the run.
   1. Open that run: `https://github.com/pavan302-git/platform-gitops/actions/runs/123`.
@@ -127,7 +130,7 @@ start it again.
   3. Only if it has ended, also after you cancelled it: in the S3 console, open the bucket
      `notes-api-terraform-state-...` and delete the object `environment.tfstate.tflock`. Only this one,
      never `environment.tfstate`.
-  4. Run `down`. If you do nothing, `remove-expired` does it after the hour.
+  4. Run `down`. Do not wait for `remove-expired`: GitHub can start it late or skip it.
 - **"AWS still has: ..., Terraform does not know them":** the state is lost, or a machine died before Terraform
   saved it. The message lists the type and the id of each resource. Remove them by hand:
   1. In the AWS console, choose the region us-east-2. Open VPC, Your VPCs, and the VPC with that id. If the

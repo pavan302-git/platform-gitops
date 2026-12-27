@@ -109,7 +109,7 @@ test('up and removal share one queue, and nothing cancels a running one', () => 
   const { look, run } = workflows['environment-job.yml'].jobs;
   assert.deepEqual(run.concurrency, { group: 'environment', 'cancel-in-progress': false });
   // GitHub keeps only one waiting run. So the schedule looks at the time first, outside the queue.
-  assert.equal(look.if, "inputs.operation == 'remove-expired'");
+  assert.equal(look.if, "${{ !cancelled() && inputs.operation == 'remove-expired' }}");
   assert.equal(run.needs, 'look');
   assert.equal(run.if, "${{ !cancelled() && (inputs.operation != 'remove-expired' || needs.look.outputs.expired == 'true') }}");
   for (const { file, name, concurrency } of jobs) {
