@@ -18,7 +18,10 @@ import { checkImage, readVersion } from './version.js';
 const MINUTE = 60_000;
 const NAME = 'notes-api'; // of the cluster, the database, the registry and the application
 // When each part must be over, counted from the start of this script. GitHub stops the job after 20 minutes.
-export const UNTIL = { argo: 6 * MINUTE, tools: 11 * MINUTE, app: 15 * MINUTE, test: 16 * MINUTE + 30_000, diagnosis: 18 * MINUTE };
+// The end, if every part uses all its time: app 15:00, gateway 0:45, tunnel and test 1:00, closing the tunnel 0:30, diagnosis 0:45. Together 18:00.
+export const UNTIL = {
+  argo: 6 * MINUTE, tools: 11 * MINUTE, app: 15 * MINUTE, gateway: 15 * MINUTE + 45_000, test: 16 * MINUTE + 45_000, diagnosis: 18 * MINUTE,
+};
 const LONGEST_COMMAND = 90_000;
 const TOKEN_AGE = 10 * MINUTE; // AWS accepts it for 14 minutes
 const LIMIT = 10; // requests of one client in 60 seconds: docs/api.md of notes-api
@@ -27,7 +30,9 @@ const APPLICATIONS = ['external-secrets', 'envoy-gateway', NAME];
 const PLACES = ['argocd', 'external-secrets', 'envoy-gateway-system', NAME];
 
 // GitHub hides a private value only where it appears as a whole. So it must go before a text is cut. Kubernetes cuts long messages
-// too, so a beginning of the account number at the very end goes as well. Dots can follow it.
+// too, so a beginning of the account number at the very end goes as well. Dots can follow it. That only works at the end: clean every message
+// before other text follows it. The name of the human is only known in verify-environment. The job "deploy" does not get it, so there
+// it would stay.
 function hide(text, env) {
   const account = env.AWS_ACCOUNT_ID ?? '';
   let hidden = text;
@@ -177,7 +182,7 @@ export function stateOf(application) {
     done, broken: ['Failed', 'Error'].includes(operation?.phase),
     text: safe([
       `${sync?.status ?? 'unknown'}, ${health?.status ?? 'unknown'}, ${operation?.phase ?? 'not started'}`,
-      ...(done ? [] : [operation?.message, health?.message, ...conditions.map(({ message }) => message)]),
+      ...(done ? [] : [operation?.message, health?.message, ...conditions.map(({ message }) => message)].map((message) => safe(message))),
     ].filter(Boolean).join('. ')),
   };
 }
@@ -194,16 +199,17 @@ export function createDeploy({
   account, aws, kubectl, renderChart = render, send = ask, test = testGateway, version = readVersion,
   sleep = pause, clock = () => performance.now(), log = console.log,
 }) {
-  const list = (kinds, ...more) => JSON.parse(kubectl(['get', kinds, '--output', 'json', ...more])).items;
+  const list = (timeout, kinds, ...more) => JSON.parse(kubectl(['get', kinds, '--output', 'json', ...more], { timeout })).items;
 
   // Asks until the answer is right. A question without an answer is asked again, but at the limit it is an error, never a pass.
+  // look gets the time that it may use, so that a question that hangs does not use up the time of the next part.
   async function until(limit, what, look) {
     for (;;) {
       let state;
       try {
-        state = look();
+        state = look(Math.max(1000, Math.min(LONGEST_COMMAND, limit - clock())));
       } catch (error) {
-        state = { text: error.message };
+        state = { text: safe(error.message) };
       }
       if (state.done) return;
       if (state.broken) throw new Error(`${what}: ${state.text}`);
@@ -213,8 +219,8 @@ export function createDeploy({
   }
 
   // Can be repeated. Right after the cluster exists, it can refuse GitHub for some seconds.
-  const apply = (limit, what, text) => until(limit, `installing ${what}`, () => {
-    kubectl(['apply', '--server-side', '--force-conflicts', '--filename', '-'], { input: text, timeout: Math.min(LONGEST_COMMAND, limit - clock()) });
+  const apply = (limit, what, text) => until(limit, `installing ${what}`, (timeout) => {
+    kubectl(['apply', '--server-side', '--force-conflicts', '--filename', '-'], { input: text, timeout });
     return { done: true };
   });
 
@@ -229,8 +235,8 @@ export function createDeploy({
     return { registry: `${account}.dkr.ecr.us-east-2.amazonaws.com/${NAME}`, databaseHost, databaseSecret };
   }
 
-  const waitForApplications = (limit, names) => until(limit, names.join(' and '), () => {
-    const found = list('applications.argoproj.io', '--namespace', 'argocd');
+  const waitForApplications = (limit, names) => until(limit, names.join(' and '), (timeout) => {
+    const found = list(timeout, 'applications.argoproj.io', '--namespace', 'argocd');
     const states = names.map((name) => ({ name, ...stateOf(found.find(({ metadata }) => metadata.name === name)) }));
     return {
       done: states.every(({ done }) => done), broken: states.some(({ broken }) => broken),
@@ -238,8 +244,8 @@ export function createDeploy({
     };
   });
 
-  const isProgrammed = () => {
-    const [gateway] = list('gateways.gateway.networking.k8s.io', '--namespace', NAME);
+  const isProgrammed = (timeout) => {
+    const [gateway] = list(timeout, 'gateways.gateway.networking.k8s.io', '--namespace', NAME);
     const programmed = conditionOf(gateway, 'Programmed');
     return { done: programmed?.status === 'True', text: `the gateway is not ready. ${safe(programmed?.message)}`.trim() };
   };
@@ -306,22 +312,22 @@ export function createDeploy({
     say('What Argo CD says', (get) => items(get, 'applications.argoproj.io', '--namespace', 'argocd').flatMap((application) => [
       `${application.metadata.name}: ${stateOf(application).text}`,
       ...(application.status?.operationState?.syncResult?.resources ?? []).filter(({ status, hookPhase }) => status === 'SyncFailed' || ['Failed', 'Error'].includes(hookPhase))
-        .map(({ kind, name, message }) => `${application.metadata.name}: ${kind} ${name}: ${message}`),
+        .map(({ kind, name, message }) => `${application.metadata.name}: ${kind} ${name}: ${safe(message)}`),
       ...(application.status?.resources ?? []).filter(({ health }) => health && health.status !== 'Healthy')
-        .map(({ kind, name, health }) => `${application.metadata.name}: ${kind} ${name} is ${health.status}: ${health.message ?? ''}`),
+        .map(({ kind, name, health }) => `${application.metadata.name}: ${kind} ${name} is ${health.status}: ${safe(health.message)}`),
     ]));
     say('Pods that are not ready', (get) => items(get, 'pods', '--all-namespaces')
       .filter(({ metadata, status }) => PLACES.includes(metadata.namespace) && status.phase !== 'Succeeded' && conditionOf({ status }, 'Ready')?.status !== 'True')
       .map(({ metadata, status }) => {
         const reasons = [...(status.initContainerStatuses ?? []), ...(status.containerStatuses ?? [])]
           .flatMap(({ name, state = {}, lastState = {} }) => [state.waiting, state.terminated, lastState.terminated].filter(Boolean)
-            .map(({ reason, message, exitCode }) => `${name}: ${[reason, message, exitCode !== undefined && `code ${exitCode}`].filter(Boolean).join(' ')}`));
-        return `${metadata.namespace} ${metadata.name} is ${status.phase}. ${[conditionOf({ status }, 'PodScheduled')?.message, ...reasons].filter(Boolean).join('; ')}`;
+            .map(({ reason, message, exitCode }) => `${name}: ${[safe(reason), safe(message), exitCode !== undefined && `code ${exitCode}`].filter(Boolean).join(' ')}`));
+        return `${metadata.namespace} ${metadata.name} is ${status.phase}. ${[safe(conditionOf({ status }, 'PodScheduled')?.message), ...reasons].filter(Boolean).join('; ')}`;
       }));
     say('The last warnings', (get) => items(get, 'events', '--all-namespaces', '--field-selector', 'type=Warning')
       .map((event) => ({ ...event, time: event.series?.lastObservedTime ?? event.lastTimestamp ?? event.eventTime ?? '' }))
       .sort((one, other) => one.time.localeCompare(other.time)).slice(-15)
-      .map(({ time, involvedObject: { namespace, kind, name }, reason, message }) => `${time} ${namespace} ${kind} ${name}: ${reason}: ${message}`));
+      .map(({ time, involvedObject: { namespace, kind, name }, reason, message }) => `${time} ${namespace} ${kind} ${name}: ${safe(reason)}: ${safe(message)}`));
     // Of the containers, only this log: notes-api never writes the address of its database into it.
     say('The migrations', (get) => get('logs', 'job/migrations', '--namespace', NAME, '--tail', '20').split('\n').filter(Boolean));
   }
@@ -331,8 +337,8 @@ export function createDeploy({
     const settings = readSettings(tag);
     await apply(UNTIL.argo, 'the namespaces and the quotas', renderChart('base'));
     await apply(UNTIL.argo, 'Argo CD', renderChart('argo-cd'));
-    await until(UNTIL.argo, 'Argo CD', () => {
-      const waiting = list('deployments,statefulsets,jobs', '--namespace', 'argocd').filter((each) => !isRunning(each));
+    await until(UNTIL.argo, 'Argo CD', (timeout) => {
+      const waiting = list(timeout, 'deployments,statefulsets,jobs', '--namespace', 'argocd').filter((each) => !isRunning(each));
       return { done: waiting.length === 0, text: `${waiting.map(({ metadata }) => metadata.name).join(', ')} not ready` };
     });
     log('Argo CD runs.');
@@ -347,11 +353,15 @@ export function createDeploy({
 
     await apply(UNTIL.app, NAME, asText(objects.filter(isApp)));
     await waitForApplications(UNTIL.app, APPLICATIONS);
-    // Argo CD takes main as it is now, and this run the commit that it started with.
-    const running = list('pods', '--namespace', NAME, '--selector', `app.kubernetes.io/name=${NAME}`).map(({ spec }) => spec.containers[0].image);
-    if (!running.includes(`${settings.registry}:${tag}`)) throw new Error(`another version runs, not ${tag}: main has changed since this run started`);
+    // With a limit of their own: the applications can turn green at the last moment, and one refused question must not make this red.
+    await until(UNTIL.gateway, 'the version', (timeout) => {
+      const running = list(timeout, 'pods', '--namespace', NAME, '--selector', `app.kubernetes.io/name=${NAME}`).map(({ spec }) => spec.containers[0].image);
+      const isOurs = running.includes(`${settings.registry}:${tag}`);
+      // Argo CD takes main as it is now, and this run the commit that it started with.
+      return { done: isOurs, broken: !isOurs, text: `another version runs, not ${tag}: main has changed since this run started` };
+    });
     log(`notes-api runs, in the version ${tag}.`);
-    await until(UNTIL.app, 'the gateway', isProgrammed);
+    await until(UNTIL.gateway, 'the gateway', isProgrammed);
 
     await testThroughTunnel();
     log('The test through the gateway passed.');
@@ -362,16 +372,16 @@ export function createDeploy({
       await install();
     } catch (error) {
       diagnose();
-      throw new Error(`${error.message}. The environment stays until its hour is over. To end it sooner, run down`);
+      throw new Error(`${safe(error.message, 2000)}. The environment stays until its hour is over. To end it sooner, run down`);
     }
   }
 
   // For verify-environment, with rights that only read.
   async function check() {
-    await until(clock() + MINUTE, 'the app or the gateway is not ready, or deploy still runs. It', () => {
-      const applications = list('applications.argoproj.io', '--namespace', 'argocd');
-      const pods = list('pods', '--namespace', NAME, '--selector', `app.kubernetes.io/name=${NAME}`);
-      const gateway = isProgrammed();
+    await until(clock() + MINUTE, 'the app or the gateway is not ready, or deploy still runs. It', (timeout) => {
+      const applications = list(timeout, 'applications.argoproj.io', '--namespace', 'argocd');
+      const pods = list(timeout, 'pods', '--namespace', NAME, '--selector', `app.kubernetes.io/name=${NAME}`);
+      const gateway = isProgrammed(timeout);
       const ready = pods.filter((pod) => conditionOf(pod, 'Ready')?.status === 'True').length;
       const problems = [
         ...APPLICATIONS.map((name) => ({ name, ...stateOf(applications.find(({ metadata }) => metadata.name === name)) }))

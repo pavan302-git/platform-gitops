@@ -22,7 +22,7 @@ const READY = { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }
 // states: what Argo CD says about an application, once it is installed. answers: what else the cluster says, by kind.
 // refuses: a kubectl command that fails, as often as the number says. Time only passes while the script sleeps.
 function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image = {}, tunnels = [], send, test: through = async () => {}, version = () => TAG } = {}) {
-  const world = { time: 0, applied: [], asked: [], logs: [], open: 0, opened: [], tested: 0 };
+  const world = { time: 0, applied: [], asked: [], asks: [], logs: [], open: 0, opened: [], tested: 0 };
   const installed = new Set();
   const aws = (service, command, ...args) => {
     world.asked.push([service, command, ...args].join(' '));
@@ -33,9 +33,10 @@ function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image
     assert.equal(command, 'describe-db-instances');
     return { DBInstances: [{ Endpoint: { Address: 'DATABASE' }, MasterUserSecret: { SecretArn: 'arn:aws:secretsmanager:us-east-2:ACCOUNT:secret:rds!db-some-id-AbC123' }, ...database }] };
   };
-  const kubectl = (args, { input } = {}) => {
+  const kubectl = (args, { input, timeout } = {}) => {
     const command = args.join(' ');
     world.asked.push(command);
+    world.asks.push({ command, time: world.time, timeout });
     const [name] = Object.entries(refuses).find(([part, number]) => command.includes(part) && number > 0) ?? [];
     if (name) {
       refuses[name] -= 1;
@@ -151,6 +152,33 @@ test('a password that does not arrive ends deploy at the limit, with the reason'
   assert.doesNotMatch(log(), /SecretStore|Service/);
 });
 
+test('a message that was cut inside the account number is cleaned before other text follows it', async () => {
+  const account = '1234'.repeat(3);
+  const cut = `no access to arn:aws:iam::${account.slice(0, 9)}`;
+  const before = process.env.AWS_ACCOUNT_ID;
+  process.env.AWS_ACCOUNT_ID = account;
+  try {
+    const { text } = stateOf({ status: { operationState: { message: cut }, health: { status: 'Degraded', message: `${cut}...` }, conditions: [{ message: cut }, { message: 'the end' }] } });
+    assert.match(text, /no access to .*\*\*\*\. .*the end$/);
+    assert.doesNotMatch(text, /1234/);
+
+    const crashed = { phase: 'Pending', conditions: [{ type: 'PodScheduled', status: 'False', message: cut }], containerStatuses: [{ name: 'app', state: { terminated: { reason: 'Error', message: cut, exitCode: 1 } } }] };
+    const part = { kind: 'Job', name: 'migrations' };
+    const { deploy, log } = pretend({
+      states: { 'notes-api': { operationState: { phase: 'Failed', message: cut, syncResult: { resources: [{ ...part, status: 'SyncFailed', message: cut }] } }, resources: [{ ...part, health: { status: 'Degraded', message: cut } }] } },
+      answers: { pods: [pod('app-1', 'notes-api', crashed)], events: [{ involvedObject: { kind: 'Pod', name: 'app-1' }, reason: cut, message: cut }] },
+    });
+    await assert.rejects(deploy(), (error) => { assert.doesNotMatch(error.message, /1234/); return true; });
+    assert.match(log(), /app: Error no access to .* code 1/);
+    assert.doesNotMatch(log(), /1234/);
+    // The same for an answer of AWS, and for one of kubectl.
+    const refused = pretend({ image: new Error(`could not check: ${cut}`) });
+    await assert.rejects(refused.deploy(), (error) => { assert.match(error.message, /no access.*The environment stays/); assert.doesNotMatch(error.message, /1234/); return true; });
+  } finally {
+    if (before === undefined) delete process.env.AWS_ACCOUNT_ID; else process.env.AWS_ACCOUNT_ID = before;
+  }
+});
+
 test('Argo CD writes the health of each part into the application, where the diagnosis looks for it', () => {
   const settings = read(render('argo-cd')).find(({ kind, metadata }) => kind === 'ConfigMap' && metadata.name === 'argocd-cmd-params-cm');
   assert.equal(settings.data['controller.resource.health.persist'], 'true');
@@ -228,7 +256,21 @@ test('deploy waits for the gateway, and is red if it never gets ready', async ()
   for (const [answer, expected] of [[gateway('False', 'No addresses have been assigned'), /the gateway took too long: the gateway is not ready\. No addresses/], [[], /the gateway took too long/]]) {
     const { deploy, world } = pretend({ answers: { 'gateways.gateway.networking.k8s.io': answer } });
     await assert.rejects(deploy(), expected);
-    assert.deepEqual([world.opened, world.time <= UNTIL.app], [[], true]);
+    assert.deepEqual([world.opened, world.time <= UNTIL.gateway], [[], true]);
+  }
+});
+
+test('applications that turn green at the last moment leave the gateway its own time', async () => {
+  // The last question about them is 10 seconds before the limit.
+  const states = { get 'notes-api'() { return late.world.time >= UNTIL.app - 10_000 ? GREEN : { ...GREEN, health: { status: 'Progressing' } }; } };
+  const late = pretend({ states, refuses: { 'get pods': 1, 'get gateways': 1 } });
+  await late.deploy();
+  assert.equal(late.world.tested, 1);
+  assert.ok(late.world.opened[0] > UNTIL.app && late.world.opened[0] < UNTIL.gateway, `${late.world.opened}`);
+  // A question that hangs cannot use up the time of the next part.
+  for (const { command, time, timeout } of late.world.asks.filter((each) => each.command.startsWith('get '))) {
+    const limit = [UNTIL.argo, UNTIL.tools, UNTIL.app, UNTIL.gateway].find((each) => time < each);
+    assert.ok(timeout > 0 && time + timeout <= (/gateways|get pods/.test(command) ? UNTIL.gateway : /applications/.test(command) ? UNTIL.app : limit), `${command} at ${time} for ${timeout}`);
   }
 });
 
@@ -419,8 +461,10 @@ test('closing a tunnel waits for its end, and always removes its container', { t
 });
 
 test('the limits leave time for the diagnosis, before GitHub stops the job after 20 minutes', () => {
-  const { argo, tools, app, test: through, diagnosis } = UNTIL;
-  assert.ok(argo < tools && tools < app && app < through && through + MINUTE < diagnosis && diagnosis <= 18 * MINUTE);
+  const { argo, tools, app, gateway: ready, test: through, diagnosis } = UNTIL;
+  assert.ok(argo < tools && tools < app && app < ready && ready < through && through + MINUTE < diagnosis && diagnosis <= 18 * MINUTE);
+  // 15:00 + 0:45 for the gateway + 1:00 for the tunnel and the test + 0:30 to close the tunnel + 0:45 for the diagnosis = 18:00
+  assert.deepEqual([app, ready - app, through - ready, diagnosis - through - 30_000], [15 * MINUTE, 45_000, MINUTE, 45_000]);
 });
 
 test('verify-environment checks the app and the gateway, and only reads', async () => {
