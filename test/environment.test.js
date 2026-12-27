@@ -236,7 +236,7 @@ test('the decision uses the tags, the state, or both', () => {
 test('remove-expired removes only what is expired', async () => {
   for (const [expiresAt, commands] of [[LATER, []], [EARLIER, ['destroy']], [undefined, ['destroy']]]) {
     const { world, environment, ran } = pretend({ resources: inAws(expiresAt), state: inState(expiresAt) });
-    assert.equal(environment.decideNow(), commands.length ? 'remove' : 'keep');
+    assert.equal(await environment.decideNow(), commands.length ? 'remove' : 'keep');
     assert.deepEqual(ran(), [], 'looking changes nothing');
     await environment.removeExpired();
     assert.deepEqual(ran(), commands);
@@ -249,7 +249,7 @@ test('remove-expired removes only what is expired', async () => {
 
 test('remove-expired looks again after the queue, because "up" can have made a new environment', async () => {
   const { world, environment, ran } = pretend({ resources: inAws(EARLIER), state: inState(EARLIER) });
-  assert.equal(environment.decideNow(), 'remove');
+  assert.equal(await environment.decideNow(), 'remove');
   Object.assign(world, { resources: inAws(LATER), state: inState(LATER) });
   await environment.removeExpired();
   assert.deepEqual(ran(), []);
@@ -272,7 +272,7 @@ test('when AWS does not answer, every operation is red and Terraform changes not
   await assert.rejects(environment.down(), /could not check/);
 });
 
-test('an answer that is not a list of tags, or a state of another form, is not "nothing"', () => {
+test('an answer that is not a list of tags, or a state of another form, is not "nothing"', async () => {
   const none = {
     'describe-vpcs': { Vpcs: [] }, 'describe-subnets': { Subnets: [] }, 'describe-route-tables': { RouteTables: [] },
     'describe-internet-gateways': { InternetGateways: [] }, 'describe-tags': { Tags: [] },
@@ -285,29 +285,29 @@ test('an answer that is not a list of tags, or a state of another form, is not "
     'describe-db-instances': 'DBInstanceNotFound', 'describe-db-subnet-groups': 'DBSubnetGroupNotFoundFault',
   };
   const read = (answers) => createEnvironment({
-    account: 'ACCOUNT', now: () => NOW, log() {},
+    account: 'ACCOUNT', now: () => NOW, log() {}, sleep: async () => {},
     aws(_, command) {
       if (answers[command]) return answers[command];
       if (command in named) throw refusal(named[command]);
       return {};
     },
   }).decideNow();
-  assert.equal(read(none), 'nothing');
+  assert.equal(await read(none), 'nothing');
   for (const command of Object.keys(named)) {
-    assert.throws(() => read({ ...none, [command]: {} }), new RegExp(`did not answer ${command} with a`), command);
+    await assert.rejects(read({ ...none, [command]: {} }), new RegExp(`did not answer ${command} with a`), command);
   }
   const group = { 'list-nodegroups': { nodegroups: ['notes-api'] }, 'describe-nodegroup': {} };
-  assert.throws(() => read({ ...none, ...group }), /did not answer describe-nodegroup with a nodegroup/);
+  await assert.rejects(read({ ...none, ...group }), /did not answer describe-nodegroup with a nodegroup/);
   for (const [answer, expected] of [
     ...Object.keys(none).map((command) => [{ ...none, [command]: {} }, new RegExp(`did not answer ${command} with a list`)]),
     [{ ...none, 'list-objects-v2': { Contents: [{ Key: 'environment.tfstate' }] }, cp: {} }, /unknown form/],
     [{ ...none, 'list-objects-v2': { Contents: [{ Key: 'environment.tfstate' }] }, cp: { version: 5, resources: [] } }, /unknown form/],
   ]) {
-    assert.throws(() => read(answer), expected);
+    await assert.rejects(read(answer), expected);
   }
 });
 
-test('an empty bucket, for which the AWS command line prints nothing, means that there is no state', () => {
+test('an empty bucket, for which the AWS command line prints nothing, means that there is no state', async () => {
   const lists = {
     'describe-volumes': 'Volumes', 'describe-db-snapshots': 'DBSnapshots', 'list-secrets': 'SecretList',
     'describe-db-instance-automated-backups': 'DBInstanceAutomatedBackups',
@@ -322,7 +322,7 @@ test('an empty bucket, for which the AWS command line prints nothing, means that
     if (command in errors) return { status: 254, stderr: `An error occurred (${errors[command]}) when calling X: No.` };
     return { status: 0, stdout: command === 'list-objects-v2' ? '' : JSON.stringify({ [lists[command]]: [] }) };
   });
-  assert.equal(createEnvironment({ account: 'ACCOUNT', aws, now: () => NOW, log() {} }).decideNow(), 'nothing');
+  assert.equal(await createEnvironment({ account: 'ACCOUNT', aws, now: () => NOW, log() {} }).decideNow(), 'nothing');
 });
 
 test('only resources with both of our tags are ours', async () => {
@@ -333,7 +333,7 @@ test('only resources with both of our tags are ours', async () => {
       other('natgateway-other', 'project', 'other'), other('natgateway-other', 'layer', 'temporary'),
     ],
   });
-  assert.equal(environment.decideNow(), 'nothing');
+  assert.equal(await environment.decideNow(), 'nothing');
   await environment.down();
 
   const unexpected = [other('natgateway-ours', 'project', 'notes-api'), other('natgateway-ours', 'layer', 'temporary')];
@@ -344,7 +344,7 @@ test('a deleted VPC that is still in the list of tags does not count', async () 
   const { environment } = pretend({
     extraTags: tagsOf({ expiresAt: EARLIER }).map((tag) => ({ ResourceId: 'vpc-deleted', ResourceType: 'vpc', ...tag })),
   });
-  assert.equal(environment.decideNow(), 'nothing');
+  assert.equal(await environment.decideNow(), 'nothing');
   await environment.down();
 });
 
@@ -572,7 +572,7 @@ for (const [name, [{ resources = [], changes = {}, left = {} }, expected]] of Ob
       assert.match(error.message, expected);
       return true;
     });
-    assert.notEqual(environment.decideNow(), 'nothing');
+    assert.notEqual(await environment.decideNow(), 'nothing');
     await assert.rejects(environment.up(), /up refuses: something exists already/);
   });
 }
@@ -585,36 +585,127 @@ test('what belongs to others, or is already gone, does not count as left', async
       oldSecrets: ['arn-of-rds!db-gone'], // the list of AWS can be 5 minutes old
     },
   });
-  assert.equal(environment.decideNow(), 'nothing');
+  assert.equal(await environment.decideNow(), 'nothing');
   await environment.down();
   // A secret that waits for its deletion cannot be read and costs nothing.
   const deleted = { ...nothingRelated(), secrets: ['rds!db-ours'], settings: { DeletedDate: '2026-01-31' } };
   await pretend({ left: deleted }).environment.down();
 });
 
-test('nodes, disks and secrets have no time, so they never make a running environment expire', () => {
+test('nodes, disks and secrets have no time, so they never make a running environment expire', async () => {
   const { environment } = pretend({ resources: inAws(LATER), state: inState(LATER) });
-  assert.equal(environment.decideNow(), 'keep');
+  assert.equal(await environment.decideNow(), 'keep');
   // The time of the cluster and of the database counts, like every other one.
   for (const type of ['cluster', 'nodegroup', 'db-instance']) {
     const resources = network.map((each) => ({ ...each, expiresAt: each.type === type ? EARLIER : LATER }));
-    assert.equal(pretend({ resources, state: inState(LATER) }).environment.decideNow(), 'remove', type);
+    assert.equal(await pretend({ resources, state: inState(LATER) }).environment.decideNow(), 'remove', type);
   }
 });
 
-test('"could not check" is red for each question to AWS, and never stops the removal itself', async () => {
-  for (const broken of [
-    'describe-cluster', 'list-nodegroups', 'describe-db-instances', 'describe-db-subnet-groups', 'describe-volumes',
-    'describe-db-snapshots', 'describe-db-instance-automated-backups', 'list-secrets',
-  ]) {
-    const { environment, ran } = pretend({ resources: inAws(LATER), state: inState(LATER), broken });
-    assert.throws(() => environment.decideNow(), /could not check/, broken);
-    await assert.rejects(environment.down(), /could not check/, broken);
-    assert.deepEqual(ran(), ['destroy'], broken);
+// Every command that looking at a complete environment needs.
+const QUESTIONS = [
+  ...Object.keys(LISTS), 'describe-tags', 'describe-cluster', 'list-nodegroups', 'describe-nodegroup', 'describe-db-instances',
+  'describe-db-subnet-groups', 'describe-instances', 'describe-network-interfaces', 'describe-volumes', 'describe-db-snapshots',
+  'describe-db-instance-automated-backups', 'list-secrets', 'describe-secret', 'list-objects-v2', 'cp',
+];
+
+test('the list of questions is complete', async () => {
+  const { environment, world } = pretend({ resources: inAws(LATER), state: inState(LATER) });
+  const asked = new Set();
+  world.onAsk = (command) => asked.add(command);
+  assert.equal(await environment.decideNow(), 'keep');
+  assert.deepEqual([...asked].sort(), [...QUESTIONS].sort());
+});
+
+for (const broken of QUESTIONS) {
+  test(`without an answer to ${broken}, what is expired is still removed, and a running environment is not`, async () => {
+    const expired = pretend({ resources: inAws(EARLIER), state: inState(EARLIER), broken });
+    assert.equal(await expired.environment.decideNow(), 'remove');
+    assert.equal(expired.world.sleeps, 0, 'one expired time is enough');
+    assert.match(expired.world.logs.join('\n'), /could not check.*AccessDenied/);
+    await expired.environment.removeExpired().catch(() => {}); // red or not is the matter of "down"
+    assert.deepEqual(expired.ran(), ['destroy']);
+
+    const running = pretend({ resources: inAws(LATER), state: inState(LATER), broken });
+    await assert.rejects(running.environment.decideNow(), /could not decide.*could not check/);
+    assert.equal(running.world.sleeps, 5);
+    await assert.rejects(running.environment.removeExpired(), /could not decide.*could not check/);
+    await assert.rejects(running.environment.up(), /could not check/);
+    assert.deepEqual([running.ran(), running.world.passedOn], [[], []]);
+
+    // Answers after a moment.
+    const late = pretend({ resources: inAws(LATER), state: inState(LATER), onSleep(all) { all.broken = 'none'; } });
+    late.world.broken = broken;
+    assert.equal(await late.environment.decideNow(), 'keep');
+    assert.equal(late.world.sleeps, 1);
+  });
+}
+
+test('without an answer, "nothing" is not certain either', async () => {
+  // These are also asked when nothing exists.
+  for (const broken of QUESTIONS.filter((command) => ![
+    'describe-nodegroup', 'describe-instances', 'describe-network-interfaces', 'describe-secret', 'cp',
+  ].includes(command))) {
+    await assert.rejects(pretend({ broken }).environment.decideNow(), /could not decide.*could not check/, broken);
   }
-  for (const broken of ['describe-nodegroup', 'describe-instances', 'describe-network-interfaces', 'describe-security-groups', 'describe-secret']) {
-    const { environment } = pretend({ resources: inAws(LATER), state: inState(LATER), broken });
-    assert.throws(() => environment.decideNow(), /could not check/, broken);
+});
+
+test('failed questions never turn missing times into "expired"', () => {
+  const problems = ['could not check: RequestTimeout'];
+  const node = { id: 'i-0', canHaveTags: false };
+  const association = { id: 'aws_route_table_association.public', canHaveTags: false };
+  const vpc = (expiresAt) => ({ id: 'vpc-0', expiresAt });
+  for (const [name, tagged, recorded, expected, complete] of [
+    ['nothing was read', [], [], 'unknown', 'nothing'],
+    ['only things without times were read', [node], [], 'unknown', 'remove'],
+    ['only an association in the state', [], [association], 'unknown', 'remove'],
+    ['a good time', [vpc(LATER), node], [], 'unknown', 'keep'],
+    ['an expired time', [vpc(EARLIER)], [], 'remove', 'remove'],
+    ['an expired time only in the state', [], [{ ...vpc(EARLIER), canHaveTags: true }], 'remove', 'remove'],
+    ['different times', [vpc(LATER), vpc(EARLIER)], [], 'remove', 'remove'],
+    ['AWS answered, and the time is not there', [vpc(undefined)], [], 'remove', 'remove'],
+  ]) {
+    assert.equal(decide({ tagged, recorded, problems }, NOW), expected, name);
+    assert.equal(decide({ tagged, recorded, problems: [] }, NOW), complete, name);
+  }
+});
+
+test('looking ends in time when AWS hangs, so the job can still say why it is red', async () => {
+  const workflow = readFileSync(new URL('../.github/workflows/environment-job.yml', import.meta.url), 'utf8');
+  const [, job] = /^ {2}look:[^]*?timeout-minutes: (\d+)/m.exec(workflow);
+  for (const seconds of [1, 20, 120]) {
+    let time = 0;
+    const { environment, world } = pretend({
+      resources: inAws(LATER), state: inState(LATER), broken: 'describe-vpcs', clock: () => time, onSleep(_, duration) { time += duration; },
+    });
+    world.onAsk = () => { time += seconds * 1000; };
+    await assert.rejects(environment.decideNow(), /could not decide/);
+    assert.ok(time <= (job - 3) * 60_000, `${seconds}: ${time}`);
+  }
+});
+
+test('the clock is checked before each command, also when one question needs two', async () => {
+  for (const [first, second] of [['list-nodegroups', 'describe-nodegroup'], ['list-objects-v2', 'cp']]) {
+    let time = 0;
+    const asked = [];
+    const { environment, world } = pretend({ resources: inAws(LATER), state: inState(LATER), clock: () => time });
+    world.onAsk = (command) => { asked.push(command); if (command === first) time = 60 * 60_000; };
+    await assert.rejects(environment.decideNow(), /no time left/);
+    assert.ok(!asked.includes(second), second);
+  }
+});
+
+test('"could not check" makes down red, but never stops the removal itself', async () => {
+  for (const broken of QUESTIONS.filter((command) => ![
+    'describe-nodegroup', 'describe-instances', 'describe-network-interfaces', 'describe-secret', 'list-objects-v2', 'cp',
+  ].includes(command))) {
+    const { environment, ran } = pretend({ resources: inAws(LATER), state: inState(LATER), broken });
+    await assert.rejects(environment.down(), (error) => {
+      assert.match(error.message, /could not check/);
+      assert.doesNotMatch(error.message, /by hand/, 'nothing is known to be left');
+      return true;
+    }, broken);
+    assert.deepEqual(ran(), ['destroy'], broken);
   }
 });
 
@@ -697,6 +788,30 @@ test('down gives up after 3 tries in a row while AWS is not working on anything,
   assert.equal(ran().length, 5);
 });
 
+test('AWS that is seen working only later also makes the earlier tries not count', async () => {
+  let waits = 0;
+  const { environment, ran } = pretend({
+    resources: inAws(LATER), state: inState(LATER),
+    destroy(_, all) {
+      if (ran().length < 5) return 1;
+      Object.assign(all, { resources: [], left: nothingRelated(), state: EMPTY_STATE });
+      return 0;
+    },
+    // After the second failure nothing is busy at first. During the wait AWS starts to work, and is done with the next one.
+    onSleep(all) { waits += 1; all.changes = waits === 2 ? { cluster: { status: 'UPDATING' } } : {}; },
+  });
+  await environment.down();
+  assert.equal(ran().length, 5);
+});
+
+test('README explains the message for what Terraform does not know, with the same words', async () => {
+  const { environment } = pretend({ resources: inAws(LATER) });
+  const words = 'Terraform reported success';
+  await assert.rejects(environment.down(), new RegExp(`^Error: AWS still has: vpc vpc-0.*\\. ${words}.*README.md says how to remove them by hand$`));
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  assert.ok(readme.includes(`- **"AWS still has: ... ${words}":**`));
+});
+
 test('while it is not known whether AWS is done, down waits and asks again, and then goes on', async () => {
   for (const broken of ['describe-cluster', 'list-nodegroups', 'describe-db-instances']) {
     let sleeps = 0;
@@ -712,7 +827,8 @@ test('while it is not known whether AWS is done, down waits and asks again, and 
     });
     await environment.down();
     assert.deepEqual(ran(), ['destroy', 'destroy'], broken);
-    assert.match(world.logs.join('\n'), /unknown/);
+    assert.match(world.logs.join('\n'), /not known whether AWS is done with: (cluster|nodegroup|db-instance) notes-api\b/);
+    assert.doesNotMatch(world.logs.join('\n'), /still working on/);
   }
 });
 
@@ -722,7 +838,11 @@ test('down that never learns whether AWS is done ends in time, and still says wh
     resources: inAws(LATER), state: inState(LATER), broken: 'describe-cluster',
     clock: () => time, onSleep(_, duration) { time += duration; }, destroy: () => 1,
   });
-  await assert.rejects(environment.down(), /AWS still has: vpc vpc-0.*nodegroup notes-api.*could not check.*terraform destroy failed/);
+  await assert.rejects(environment.down(), (error) => {
+    assert.match(error.message, /AWS still has: vpc vpc-0.*nodegroup notes-api.*could not check.*terraform destroy failed.*not known whether AWS is done with: cluster notes-api$/);
+    assert.doesNotMatch(error.message, /still working on/);
+    return true;
+  });
   assert.deepEqual(ran(), ['destroy']);
   assert.ok(time < UNTIL.questions);
 });
@@ -774,7 +894,7 @@ test('a slow AWS before the removal does not use up the time of the removal', as
 test('a cluster without a group of nodes is found and removed, although AWS can refuse to describe a group that does not exist', async () => {
   const only = network.filter(({ type }) => ['vpc', 'cluster'].includes(type));
   const { environment, ran } = pretend({ resources: inAws(EARLIER, only), state: inState(EARLIER) });
-  assert.equal(environment.decideNow(), 'remove');
+  assert.equal(await environment.decideNow(), 'remove');
   await environment.removeExpired();
   assert.deepEqual(ran(), ['destroy']);
 });

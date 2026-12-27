@@ -306,7 +306,9 @@ test('environment can only create, change and delete what has our tags', () => {
         { Effect: 'Allow', Action: 'eks:CreateNodegroup', Resource: CLUSTER, Condition: inOurCluster },
         { Effect: 'Allow', Action: 'eks:TagResource', Resource: eks, Condition: withOurTags },
         { Effect: 'Allow', Action: ['eks:DeleteCluster', 'eks:DeleteNodegroup'], Resource: eks, Condition: onlyOurs },
-        readCluster,
+        { Effect: 'Allow', Action: ['eks:DescribeCluster', 'eks:ListNodegroups'], Resource: CLUSTER },
+        // Wider than the name, but only for reading: Terraform asks for the group until it is gone.
+        { Effect: 'Allow', Action: 'eks:DescribeNodegroup', Resource: 'arn:aws:eks:us-east-2:ACCOUNT:nodegroup/notes-api/*' },
         {
           Effect: 'Allow',
           Action: ['rds:AddTagsToResource', 'rds:CreateDBInstance', 'rds:CreateDBSubnetGroup'],

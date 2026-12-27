@@ -14,6 +14,7 @@ const LONGEST = 4 * HOUR; // a time further ahead than this is wrong
 // questions: the last one to AWS must start before that. It takes 2 minutes at most, and the job starts before this script.
 export const UNTIL = { apply: 25 * MINUTE, plan: 28 * MINUTE, destroy: 43 * MINUTE, questions: 46 * MINUTE };
 const TRIES = 3;
+const LOOKING = 5 * MINUTE; // the job "look" has 10 minutes, and the last question takes 2 at most
 const STATE_KEY = 'environment.tfstate';
 const TAGS = { project: 'notes-api', layer: 'temporary' };
 const NAME = 'notes-api'; // of the cluster, its nodes and the database. aws/foundation.yaml allows no other.
@@ -77,11 +78,14 @@ export async function waitUntilOver(expiresAt, { now = Date.now, sleep = wait, l
 export const passOn = (name, value, env = process.env) => appendFileSync(env.GITHUB_OUTPUT, `${name}=${value}\n`);
 
 // tagged: what AWS lists as ours. recorded: what Terraform's state contains. Either can exist without the other.
-export function decide({ tagged, recorded }, now) {
-  if (tagged.length === 0 && recorded.length === 0) return 'nothing';
+// problems: questions without an answer. They can hide something, so then only an expired time that was read is certain.
+export function decide({ tagged, recorded, problems = [] }, now) {
   // An association in the state cannot have tags, and a node does not get ours. So they say nothing about the time.
   const times = [...tagged, ...recorded].filter(({ canHaveTags = true }) => canHaveTags).map(({ expiresAt }) => expiresAt);
-  return times.length === 0 || times.some((time) => isExpired(time, now)) ? 'remove' : 'keep';
+  if (times.some((time) => isExpired(time, now))) return 'remove';
+  if (problems.length > 0) return 'unknown';
+  if (tagged.length === 0 && recorded.length === 0) return 'nothing';
+  return times.length === 0 ? 'remove' : 'keep';
 }
 
 // Runs Terraform in the image that .github/tools/Dockerfile pins by digest, and returns its exit code.
@@ -135,8 +139,14 @@ export async function readSchedule(env = process.env, request = fetch) {
 }
 
 export function createEnvironment({
-  account, aws, terraform, schedule, now = Date.now, clock = () => performance.now(), sleep = wait, log = console.log, passOn: tell = passOn,
+  account, aws: callAws, terraform, schedule, now = Date.now, clock = () => performance.now(), sleep = wait, log = console.log, passOn: tell = passOn,
 }) {
+  let until = Infinity; // no question to AWS starts after this
+  function aws(...command) {
+    if (clock() >= until) throw new Error('could not check everything: no time left');
+    return callAws(...command);
+  }
+
   function ask(service, command, name, ...options) {
     const { [name]: list } = aws(service, command, ...options);
     if (!Array.isArray(list)) throw new Error(`could not check: AWS did not answer ${command} with a list`);
@@ -154,7 +164,8 @@ export function createEnvironment({
   }
 
   function readByName(type) {
-    // The rights for a group of nodes need its internal id. If there is no group, AWS could refuse instead of saying so.
+    // The address of a group ends in an internal id. AWS does not document which one it checks if there is no group,
+    // so it could refuse instead of saying so.
     if (type === 'nodegroup') {
       const groups = unlessNone('ResourceNotFoundException', () => ask('eks', 'list-nodegroups', 'nodegroups', '--cluster-name', NAME));
       if (!groups?.includes(NAME)) return undefined;
@@ -167,18 +178,32 @@ export function createEnvironment({
     return found;
   }
   // Goes on after a question that failed, but only starts one before the given time. problems: what is not known because of that.
-  function patiently(until) {
+  function patiently(end) {
     const problems = [];
     const attempt = (read, otherwise = []) => {
+      until = end;
       try {
-        if (clock() >= until) throw new Error('could not check everything: no time left');
         return read();
       } catch (error) {
         if (!problems.includes(error.message)) problems.push(error.message);
         return otherwise;
+      } finally {
+        until = Infinity;
       }
     };
     return { attempt, problems };
+  }
+
+  // Asks up to 6 times, but starts no round that would not end in time.
+  async function askInRounds(read, isEnough, end) {
+    for (let round = 1; ; round += 1) {
+      const start = clock();
+      const { attempt, problems } = patiently(end);
+      const answer = { ...read(attempt), problems };
+      const nextEnd = clock() + 10_000 + (clock() - start);
+      if (isEnough(answer) || round === 6 || nextEnd >= end) return answer;
+      await sleep(10_000);
+    }
   }
   const statusOf = (found) => found?.status ?? found?.DBInstanceStatus;
 
@@ -203,7 +228,7 @@ export function createEnvironment({
       .map(([id, { type, tags }]) => ({ type, id, expiresAt: tags['expires-at'] }));
 
     const named = Object.keys(BY_NAME).flatMap((type) => {
-      const found = attempt(() => readByName(type), undefined);
+      const found = attempt(() => readByName(type), null); // not undefined, which would mean the default
       if (!found) return [];
       return [{
         type, id: NAME, status: statusOf(found),
@@ -278,7 +303,7 @@ export function createEnvironment({
       })));
   }
 
-  const look = () => ({ tagged: readAll(), recorded: readRecorded() });
+  const look = (attempt = directly) => ({ tagged: readAll(attempt), recorded: attempt(readRecorded) });
   const list = (found) => found.map(({ type, id, status }) => (type ? `${type} ${id}${status ? ` (${status})` : ''}` : id)).join(', ') || 'nothing';
 
   // AWS can need some seconds until its list is up to date, so a wrong answer is asked again.
@@ -304,8 +329,16 @@ export function createEnvironment({
     const busy = ['cluster', 'nodegroup', 'db-instance']
       .map((type) => ({ type, id: NAME, status: attempt(() => statusOf(readByName(type)), 'unknown') }))
       .filter(({ status }) => status === 'unknown' || BUSY.includes(status?.toUpperCase()));
-    if (busy.length > 0) log([`AWS is still working on: ${list(busy)}`, ...problems].join('. '));
+    if (busy.length > 0) log([explainBusy(busy), ...problems].join('. '));
     return busy;
+  }
+  function explainBusy(busy) {
+    const working = busy.filter(({ status }) => status !== 'unknown');
+    const unknown = busy.filter(({ status }) => status === 'unknown').map(({ type, id }) => ({ type, id }));
+    return [
+      ...(working.length > 0 ? [`AWS was still working on: ${list(working)}`] : []),
+      ...(unknown.length > 0 ? [`It is not known whether AWS is done with: ${list(unknown)}`] : []),
+    ].join('. ');
   }
 
   // Returns the problem, if there is one. Each round removes what it can, so nothing waits longer than it must.
@@ -327,24 +360,12 @@ export function createEnvironment({
       if (tries === TRIES) return `${problem}. It failed ${TRIES} times, although AWS was not working on anything`;
       do {
         if (clock() + 30_000 >= UNTIL.destroy) {
-          return busy.length > 0 ? `${problem}. AWS was still working on: ${list(busy)}` : problem;
+          return busy.length > 0 ? `${problem}. ${explainBusy(busy)}` : problem;
         }
         await sleep(30_000);
         busy = readBusy();
+        if (busy.length > 0) tries = 0;
       } while (busy.length > 0);
-    }
-  }
-
-  // Asks up to 6 times, but starts no round that would not end in time.
-  async function readLeft() {
-    for (let round = 1; ; round += 1) {
-      const start = clock();
-      const { attempt, problems } = patiently(UNTIL.questions);
-      const left = readAll(attempt);
-      const isClean = left.length === 0 && problems.length === 0;
-      const nextEnd = clock() + 10_000 + (clock() - start);
-      if (isClean || round === 6 || nextEnd >= UNTIL.questions) return { left, problems };
-      await sleep(10_000);
     }
   }
 
@@ -355,12 +376,16 @@ export function createEnvironment({
     before.forEach((each) => log(each));
     const problem = await destroy();
     // Terraform only knows its state, so AWS has the last word. Also after a failure, to say what is left.
-    const { left, problems } = await readLeft();
+    const { left, problems } = await askInRounds(
+      (each) => ({ left: readAll(each) }), (answer) => answer.left.length === 0 && answer.problems.length === 0, UNTIL.questions,
+    );
     if (left.length > 0 || problems.length > 0 || problem) {
       throw new Error([
         ...(left.length > 0 ? [`AWS still has: ${list(left)}`] : []),
         ...problems,
-        problem ?? 'Terraform reported success. README.md says how to remove by hand what is left',
+        ...(problem ? [problem] : []),
+        ...(left.length > 0 && !problem
+          ? ['Terraform reported success, so it does not know them. README.md says how to remove them by hand'] : []),
       ].join('. '));
     }
     log('Nothing of ours is left in AWS.');
@@ -463,16 +488,19 @@ export function createEnvironment({
     }
   }
 
-  function decideNow() {
-    const found = look();
+  // One failed question must not stop the removal of what is expired. But without an expired time, everything must be known.
+  async function decideNow() {
+    const found = await askInRounds(look, (answer) => decide(answer, now()) !== 'unknown', clock() + LOOKING);
     const decision = decide(found, now());
     log(`AWS has: ${list(found.tagged)}. The state has: ${list(found.recorded)}. Decision: ${decision}.`);
+    if (decision === 'unknown') throw new Error(`could not decide whether to remove something: ${found.problems.join('. ')}`);
+    found.problems.forEach((each) => log(each));
     return decision;
   }
 
   // Looks again, because the environment can be another one after waiting in the queue.
   async function removeExpired() {
-    if (decideNow() === 'remove') await down();
+    if (await decideNow() === 'remove') await down();
   }
 
   return { up, verify, down, decideNow, removeExpired };
@@ -489,7 +517,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     down: environment.down,
     'remove-expired': environment.removeExpired,
     // Before the queue: tells the workflow whether to join it.
-    look: () => passOn('expired', environment.decideNow() === 'remove'),
+    look: async () => passOn('expired', await environment.decideNow() === 'remove'),
     // Between "up" and the removal. Needs no access to AWS.
     wait: () => waitUntilOver(process.env.EXPIRES_AT),
   };

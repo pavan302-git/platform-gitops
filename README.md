@@ -165,8 +165,8 @@ start it again.
      `notes-api-terraform-state-...` and delete the object `environment.tfstate.tflock`. Only this one,
      never `environment.tfstate`.
   4. Run `down`. Do not wait for `remove-expired`: GitHub can start it late or skip it.
-- **"AWS still has: ..., Terraform does not know them":** the state is lost, or a machine died before Terraform
-  saved it. The message lists the type and the id of each resource. Run `down` once more first: some things
+- **"AWS still has: ... Terraform reported success":** Terraform does not know them. The state is lost, or a machine died before
+  Terraform saved it. The message lists the type and the id of each resource. Run `down` once more first: some things
   disappear by themselves after some minutes. If it is still red, remove them by hand, in this order, because the first
   ones cost the most and block the others:
   1. In the AWS console, choose the region us-east-2.
@@ -183,8 +183,10 @@ start it again.
   7. Run `down`. It must be green.
 - **"AWS still has: network-interface ..., security-group ...":** EKS can leave these behind. They do not have our tags, so
   GitHub may not delete them, and they block the network. They cost nothing. Do steps 4, 6 and 7 above.
-- **"could not check":** AWS did not answer, or refused to. Nothing is known, so the run is red. Run it
-  again. If it stays, the message shows the reason.
+- **"could not check":** AWS did not answer, or refused to. So something is not known, and the run is red. `down` removes
+  anyway, and also lists what it found: other things can be left too. Run it again. If it stays, the message shows the reason.
+- **"could not decide whether to remove something":** `remove-expired`, or the job `remove` of `up`, asked for up to 5 minutes, and
+  still does not know everything. It found no time that is over, so it removed nothing. If the hour is over, run `down`.
 
 ## What the budget does, and does not
 
