@@ -12,6 +12,8 @@ const values = {
   StateBucket: 'STATE-BUCKET', ClusterRole: 'notes-api-cluster', NodeRole: 'notes-api-node', SecretsRole: 'notes-api-secrets',
   EnvironmentAccessPolicy: 'ACCESS-POLICY',
 };
+// The same order on every computer, whatever its language.
+const byText = (one, other) => (one < other ? -1 : Number(one > other));
 const template = readTemplate();
 const { Resources: resources } = fillIn(template, values);
 
@@ -60,7 +62,7 @@ test('the template contains exactly these resources', () => {
 
 test('a resource has only a type and properties, so no condition can leave it out', () => {
   for (const [name, resource] of Object.entries(resources)) {
-    assert.deepEqual(Object.keys(resource).sort(), ['Properties', 'Type'], name);
+    assert.deepEqual(Object.keys(resource).sort(byText), ['Properties', 'Type'], name);
   }
 });
 
@@ -74,14 +76,14 @@ test('only GitHub Actions is an identity provider, for the audience of AWS', () 
 
 test('there are exactly three roles for GitHub, for at most 1 hour, two for AWS, and one for External Secrets', () => {
   const roles = Object.keys(resources).filter((name) => resources[name].Type === 'AWS::IAM::Role');
-  assert.deepEqual(roles.sort(), ['CheckRole', 'ClusterRole', 'EnvironmentRole', 'NodeRole', 'PublishRole', 'SecretsRole']);
+  assert.deepEqual(roles.sort(byText), ['CheckRole', 'ClusterRole', 'EnvironmentRole', 'NodeRole', 'PublishRole', 'SecretsRole']);
   for (const name of ['CheckRole', 'EnvironmentRole', 'PublishRole']) {
     const role = resources[name].Properties;
     assert.equal(role.MaxSessionDuration, 3600);
     // No other way to give rights, such as ManagedPolicyArns. Only "environment" has one, because its rights do not fit into one policy.
     const { ManagedPolicyArns, ...others } = role;
     assert.deepEqual(ManagedPolicyArns, name === 'EnvironmentRole' ? ['ACCESS-POLICY'] : undefined, name);
-    assert.deepEqual(Object.keys(others).sort(),
+    assert.deepEqual(Object.keys(others).sort(byText),
       ['AssumeRolePolicyDocument', 'MaxSessionDuration', 'Policies', 'RoleName', 'Tags']);
   }
 });
@@ -247,7 +249,7 @@ test('environment can only create, change and delete what has our tags', () => {
           Action: [
             ...readsEverywhere, 'autoscaling:DescribeScalingActivities', 'ec2:DescribeNetworkInterfaces',
             'ec2:DescribeVolumes', 'secretsmanager:ListSecrets',
-          ].sort(),
+          ].sort(byText),
           Resource: '*',
         },
         readVpcSettings,
@@ -481,7 +483,7 @@ test('GitHub cannot read a password from AWS, and cannot change a role or a poli
     const actions = allActions(name);
     assert.ok(actions.length > 0 && actions.every((action) => !action.includes('*')), name);
     assert.ok(!actions.some((action) => /^secretsmanager:.*(GetSecretValue|Put|Update)/.test(action)), name);
-    const inIam = [...new Set(actions.filter((action) => action.startsWith('iam:')))].sort();
+    const inIam = [...new Set(actions.filter((action) => action.startsWith('iam:')))].sort(byText);
     assert.deepEqual(inIam, name === 'EnvironmentRole' ? ['iam:GetRole', 'iam:ListAttachedRolePolicies', 'iam:PassRole'] : [], name);
   }
 });

@@ -16,6 +16,8 @@ const NOW = Date.parse('2026-01-31T12:00:00Z');
 const LATER = '2026-01-31T13:00:00Z'; // 1 hour ahead, what "up" writes
 const EARLIER = '2026-01-31T11:00:00Z';
 const VERSION = 'a1'.repeat(20);
+// The same order on every computer, whatever its language.
+const byText = (one, other) => (one < other ? -1 : Number(one > other));
 
 const BY_NAME = ['cluster', 'nodegroup', 'db-instance', 'db-subnet-group'];
 const network = [
@@ -627,7 +629,7 @@ test('the list of questions is complete', async () => {
   const asked = new Set();
   world.onAsk = (command) => asked.add(command);
   assert.equal(await environment.decideNow(), 'keep');
-  assert.deepEqual([...asked].sort(), [...QUESTIONS].sort());
+  assert.deepEqual([...asked].sort(byText), [...QUESTIONS].sort(byText));
 });
 
 for (const broken of QUESTIONS) {

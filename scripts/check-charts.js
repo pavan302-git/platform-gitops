@@ -36,7 +36,9 @@ const nameOf = ({ kind, metadata }) => `${kind} ${metadata.name}`;
 const podOf = ({ kind, spec }) => (kind === 'Pod' ? spec : kind === 'CronJob' ? spec.jobTemplate.spec.template.spec : spec?.template?.spec);
 const containersOf = (object) => [...(podOf(object)?.initContainers ?? []), ...(podOf(object)?.containers ?? [])];
 const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
-const sorted = (list) => [...new Set(list)].sort();
+// The same order on every computer, whatever its language.
+const byText = (one, other) => (one < other ? -1 : Number(one > other));
+const sorted = (list) => [...new Set(list)].sort(byText);
 
 // "192Mi" in MiB. Missing or in another unit: not a number, so that every comparison fails.
 export function mebibytes(text) {
@@ -133,7 +135,7 @@ const RULES = {
     const problems = [];
     let before = -Infinity;
     for (const step of order) {
-      const waves = step.map(([kind, name]) => Number(find(kind, name)?.metadata.annotations?.[WAVE] ?? NaN));
+      const waves = step.map(([kind, name]) => Number(find(kind, name)?.metadata.annotations?.[WAVE] ?? Number.NaN));
       if (!waves.every((wave) => wave === waves[0] && wave > before)) problems.push(`notes-api: ${step.map((each) => each.join(' '))} is missing or comes too early`);
       [before] = waves;
     }
