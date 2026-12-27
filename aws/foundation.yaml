@@ -117,12 +117,14 @@ Resources:
                 Action: budgets:ViewBudget
                 Resource: !Sub "arn:aws:budgets::${AWS::AccountId}:budget/${Budget}"
               # The rest is for verify-environment. AWS can only allow these reads for all resources, so this
-              # role sees every network in the account. The provider of Terraform asks for each of them.
+              # role sees every network and machine in the account. The provider of Terraform asks for each of them.
               - Effect: Allow
                 Action:
+                  - ec2:DescribeInstances
                   - ec2:DescribeInternetGateways
                   - ec2:DescribeNetworkAcls
                   - ec2:DescribeRouteTables
+                  - ec2:DescribeSecurityGroupRules
                   - ec2:DescribeSecurityGroups
                   - ec2:DescribeSubnets
                   - ec2:DescribeTags
@@ -131,6 +133,24 @@ Resources:
               - Effect: Allow
                 Action: ec2:DescribeVpcAttribute
                 Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*"
+              - Effect: Allow
+                Action:
+                  - eks:DescribeCluster
+                  - eks:DescribeNodegroup
+                Resource:
+                  - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
+                  - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:nodegroup/notes-api/notes-api/*"
+              - Effect: Allow
+                Action:
+                  - rds:DescribeDBSubnetGroups
+                  - rds:ListTagsForResource
+                Resource:
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:notes-api"
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:subgrp:notes-api"
+              # The provider asks with the internal id of the database, so AWS cannot limit this one by name.
+              - Effect: Allow
+                Action: rds:DescribeDBInstances
+                Resource: !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:*"
               - Effect: Allow
                 Action: s3:ListBucket
                 Resource: !Sub "arn:aws:s3:::${StateBucket}"
@@ -142,7 +162,7 @@ Resources:
         - { Key: layer, Value: permanent }
 
   # For one workflow file on main of platform-gitops: create and remove the environment.
-  # It has no rights to IAM, and none to this stack.
+  # It can hand over the two roles below to EKS. It cannot create or change a role, and has no rights to this stack.
   EnvironmentRole:
     Type: AWS::IAM::Role
     Properties:
@@ -166,16 +186,23 @@ Resources:
             Statement:
               # Not limited by a tag: AWS can only allow these reads for all resources. They change nothing.
               # DescribeNetworkInterfaces: before Terraform deletes a subnet, it looks for what is left in it.
+              # DescribeScalingActivities: only there AWS says why it could not start a node.
+              # ListSecrets shows names, never a password.
               - Effect: Allow
                 Action:
+                  - autoscaling:DescribeScalingActivities
+                  - ec2:DescribeInstances
                   - ec2:DescribeInternetGateways
                   - ec2:DescribeNetworkAcls
                   - ec2:DescribeNetworkInterfaces
                   - ec2:DescribeRouteTables
+                  - ec2:DescribeSecurityGroupRules
                   - ec2:DescribeSecurityGroups
                   - ec2:DescribeSubnets
                   - ec2:DescribeTags
+                  - ec2:DescribeVolumes
                   - ec2:DescribeVpcs
+                  - secretsmanager:ListSecrets
                 Resource: "*"
               - Effect: Allow
                 Action: ec2:DescribeVpcAttribute
@@ -193,13 +220,25 @@ Resources:
                     aws:RequestTag/expires-at: "false"
               - Effect: Allow
                 Action:
+                  - ec2:AuthorizeSecurityGroupIngress
                   - ec2:CreateInternetGateway
                   - ec2:CreateRouteTable
                   - ec2:CreateSubnet
                 Resource:
                   - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:internet-gateway/*"
                   - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:route-table/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:security-group-rule/*"
                   - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/project: notes-api
+                    aws:RequestTag/layer: temporary
+                  "Null":
+                    aws:RequestTag/expires-at: "false"
+              # Separate for the same reason: together, a rule could also be added to a firewall group that is not ours.
+              - Effect: Allow
+                Action: ec2:CreateSecurityGroup
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*"
                 Condition:
                   StringEquals:
                     aws:RequestTag/project: notes-api
@@ -210,6 +249,7 @@ Resources:
               - Effect: Allow
                 Action:
                   - ec2:CreateRouteTable
+                  - ec2:CreateSecurityGroup
                   - ec2:CreateSubnet
                 Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*"
                 Condition:
@@ -222,31 +262,171 @@ Resources:
                 Resource:
                   - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:internet-gateway/*"
                   - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:route-table/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:security-group-rule/*"
                   - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*"
                   - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*"
                 Condition:
                   StringEquals:
-                    ec2:CreateAction: [CreateInternetGateway, CreateRouteTable, CreateSubnet, CreateVpc]
+                    ec2:CreateAction:
+                      - AuthorizeSecurityGroupIngress
+                      - CreateInternetGateway
+                      - CreateRouteTable
+                      - CreateSecurityGroup
+                      - CreateSubnet
+                      - CreateVpc
               - Effect: Allow
                 Action:
                   - ec2:AssociateRouteTable
                   - ec2:AttachInternetGateway
+                  - ec2:AuthorizeSecurityGroupIngress
                   - ec2:CreateRoute
                   - ec2:DeleteInternetGateway
                   - ec2:DeleteRouteTable
+                  - ec2:DeleteSecurityGroup
                   - ec2:DeleteSubnet
                   - ec2:DeleteVpc
                   - ec2:DetachInternetGateway
                   - ec2:DisassociateRouteTable
+                  - ec2:ModifySubnetAttribute
+                  - ec2:ModifyVpcAttribute
+                  - ec2:RevokeSecurityGroupEgress
+                  - ec2:RevokeSecurityGroupIngress
                 Resource:
                   - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:internet-gateway/*"
                   - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:route-table/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*"
                   - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*"
                   - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*"
                 Condition:
                   StringEquals:
                     aws:ResourceTag/project: notes-api
                     aws:ResourceTag/layer: temporary
+              # The cluster. All rights from here on are for the name notes-api, unless a comment says something else.
+              # Hand over exactly these two roles, and only to EKS. This cannot create or change a role.
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/${ClusterRole}"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/${NodeRole}"
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: eks.amazonaws.com
+              - Effect: Allow
+                Action: eks:CreateCluster
+                Resource: !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/project: notes-api
+                    aws:RequestTag/layer: temporary
+                  "Null":
+                    aws:RequestTag/expires-at: "false"
+              # Only in a cluster that is ours.
+              - Effect: Allow
+                Action: eks:CreateNodegroup
+                Resource: !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/project: notes-api
+                    aws:RequestTag/layer: temporary
+                    aws:ResourceTag/project: notes-api
+                    aws:ResourceTag/layer: temporary
+                  "Null":
+                    aws:RequestTag/expires-at: "false"
+              # AWS asks for this too when something is created with tags. EKS and RDS cannot limit it to that moment, as EC2
+              # does above. So this role could change the time of our own cluster and database.
+              - Effect: Allow
+                Action: eks:TagResource
+                Resource:
+                  - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
+                  - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:nodegroup/notes-api/notes-api/*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/project: notes-api
+                    aws:RequestTag/layer: temporary
+                  "Null":
+                    aws:RequestTag/expires-at: "false"
+              - Effect: Allow
+                Action:
+                  - eks:DeleteCluster
+                  - eks:DeleteNodegroup
+                Resource:
+                  - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
+                  - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:nodegroup/notes-api/notes-api/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/project: notes-api
+                    aws:ResourceTag/layer: temporary
+              # Reading by name, without a tag: also something without our tags must be found.
+              - Effect: Allow
+                Action:
+                  - eks:DescribeCluster
+                  - eks:DescribeNodegroup
+                Resource:
+                  - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
+                  - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:nodegroup/notes-api/notes-api/*"
+              # The database and its group of subnets.
+              - Effect: Allow
+                Action:
+                  - rds:AddTagsToResource
+                  - rds:CreateDBInstance
+                  - rds:CreateDBSubnetGroup
+                Resource:
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:notes-api"
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:subgrp:notes-api"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/project: notes-api
+                    aws:RequestTag/layer: temporary
+                  "Null":
+                    aws:RequestTag/expires-at: "false"
+              # A new database also uses these two groups of default settings, which belong to AWS and have no tags.
+              - Effect: Allow
+                Action: rds:CreateDBInstance
+                Resource:
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:og:default:postgres-17"
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:pg:default.postgres17"
+              - Effect: Allow
+                Action:
+                  - rds:DeleteDBInstance
+                  - rds:DeleteDBSubnetGroup
+                Resource:
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:notes-api"
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:subgrp:notes-api"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/project: notes-api
+                    aws:ResourceTag/layer: temporary
+              - Effect: Allow
+                Action:
+                  - rds:DescribeDBSubnetGroups
+                  - rds:ListTagsForResource
+                Resource:
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:notes-api"
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:subgrp:notes-api"
+              # Not limited to our name. The provider asks with the internal id of the database, and AWS chooses the names of
+              # snapshots and backups. They change nothing.
+              - Effect: Allow
+                Action:
+                  - rds:DescribeDBInstanceAutomatedBackups
+                  - rds:DescribeDBInstances
+                  - rds:DescribeDBSnapshots
+                Resource:
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:auto-backup:*"
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:*"
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:snapshot:*"
+              # RDS creates the secret with the password, in the name of this role. Names with "rds!" are reserved for RDS.
+              # There is no right to read the password: DescribeSecret only shows the settings.
+              - Effect: Allow
+                Action:
+                  - secretsmanager:CreateSecret
+                  - secretsmanager:DescribeSecret
+                  - secretsmanager:TagResource
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:rds!db-*"
+              # RDS looks at the key for the secret, which belongs to AWS and has no tags. This only shows the settings of a key.
+              - Effect: Allow
+                Action: kms:DescribeKey
+                Resource: !Sub "arn:aws:kms:${AWS::Region}:${AWS::AccountId}:key/*"
               # The state. Deleting is only possible for the lock.
               - Effect: Allow
                 Action: s3:ListBucket
@@ -265,6 +445,59 @@ Resources:
       Tags:
         - { Key: project, Value: notes-api }
         - { Key: layer, Value: permanent }
+
+  # Only for the service EKS. GitHub can hand it over, but not use it.
+  ClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: notes-api-cluster # environment/main.tf uses this name
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: eks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEKSClusterPolicy
+      Tags:
+        - { Key: project, Value: notes-api }
+        - { Key: layer, Value: permanent }
+
+  # Only for machines in EC2: the nodes. They join the cluster, set up the network of the pods and download images.
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: notes-api-node # environment/main.tf uses this name
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly
+        - arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy
+        - arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy
+      Tags:
+        - { Key: project, Value: notes-api }
+        - { Key: layer, Value: permanent }
+
+  # AWS defines what these three can do, and only the named service can use them. They cannot have tags here.
+  # AWS would create each one at the first use, but then GitHub would need the right to create roles.
+  EksServiceRole:
+    Type: AWS::IAM::ServiceLinkedRole
+    Properties:
+      AWSServiceName: eks.amazonaws.com
+
+  EksNodesServiceRole:
+    Type: AWS::IAM::ServiceLinkedRole
+    Properties:
+      AWSServiceName: eks-nodegroup.amazonaws.com
+
+  RdsServiceRole:
+    Type: AWS::IAM::ServiceLinkedRole
+    Properties:
+      AWSServiceName: rds.amazonaws.com
 
   # What Terraform knows about the environment. A bucket that is not empty blocks deleting the stack: README.md
   StateBucket:

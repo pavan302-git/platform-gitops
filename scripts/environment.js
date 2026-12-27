@@ -9,17 +9,39 @@ import { createAws } from './check-foundation.js';
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const LONGEST = 4 * HOUR; // a time further ahead than this is wrong
+// When Terraform must stop, counted from the start of this script. The sign-in to AWS lasts 60 minutes and GitHub stops
+// the job after 50, so removing must be possible before that. Creating normally takes about 15 minutes, removing about 12.
+export const UNTIL = { apply: 25 * MINUTE, plan: 28 * MINUTE, destroy: 44 * MINUTE };
 const STATE_KEY = 'environment.tfstate';
 const TAGS = { project: 'notes-api', layer: 'temporary' };
+const NAME = 'notes-api'; // of the cluster, its nodes and the database. aws/foundation.yaml allows no other.
+const NODES = 2;
 // What environment/main.tf creates, as far as it can have tags.
-const NETWORK = { vpc: 1, subnet: 4, 'internet-gateway': 1, 'route-table': 1 };
+const COMPLETE = {
+  vpc: 1, subnet: 4, 'internet-gateway': 1, 'route-table': 1, 'security-group': 1, 'security-group-rule': 1,
+  cluster: 1, nodegroup: 1, 'db-instance': 1, 'db-subnet-group': 1,
+};
 // How to ask AWS for each of them: the command, the name of the list in the answer, and the name of the id.
 const LISTS = {
   vpc: ['describe-vpcs', 'Vpcs', 'VpcId'],
   subnet: ['describe-subnets', 'Subnets', 'SubnetId'],
   'internet-gateway': ['describe-internet-gateways', 'InternetGateways', 'InternetGatewayId'],
   'route-table': ['describe-route-tables', 'RouteTables', 'RouteTableId'],
+  'security-group': ['describe-security-groups', 'SecurityGroups', 'GroupId'],
+  'security-group-rule': ['describe-security-group-rules', 'SecurityGroupRules', 'SecurityGroupRuleId'],
 };
+// EKS and RDS are asked by name: the error that means "there is none", where it is in the answer, and the command.
+const BY_NAME = {
+  cluster: ['ResourceNotFoundException', ({ cluster }) => cluster, 'eks', 'describe-cluster', '--name', NAME],
+  nodegroup: ['ResourceNotFoundException', ({ nodegroup }) => nodegroup,
+    'eks', 'describe-nodegroup', '--cluster-name', NAME, '--nodegroup-name', NAME],
+  'db-instance': ['DBInstanceNotFound', ({ DBInstances }) => DBInstances?.[0],
+    'rds', 'describe-db-instances', '--db-instance-identifier', NAME],
+  'db-subnet-group': ['DBSubnetGroupNotFoundFault', ({ DBSubnetGroups }) => DBSubnetGroups?.[0],
+    'rds', 'describe-db-subnet-groups', '--db-subnet-group-name', NAME],
+};
+// While AWS works on something, it can refuse to delete it.
+const BUSY = ['PENDING', 'CREATING', 'UPDATING', 'MODIFYING', 'DELETING'];
 
 const bucketOf = (account) => `notes-api-terraform-state-${account}`;
 const asText = (time) => `${new Date(time).toISOString().slice(0, 19)}Z`;
@@ -51,19 +73,22 @@ export async function waitUntilOver(expiresAt, { now = Date.now, sleep = wait, l
 // Tells the workflow a result of this step.
 export const passOn = (name, value, env = process.env) => appendFileSync(env.GITHUB_OUTPUT, `${name}=${value}\n`);
 
-// tagged: what AWS lists with our tags. recorded: what Terraform's state contains. Either can exist without the other.
+// tagged: what AWS lists as ours. recorded: what Terraform's state contains. Either can exist without the other.
 export function decide({ tagged, recorded }, now) {
   if (tagged.length === 0 && recorded.length === 0) return 'nothing';
-  // An association in the state cannot have tags, so it says nothing about the time.
-  const times = [...tagged, ...recorded.filter(({ canHaveTags }) => canHaveTags)].map(({ expiresAt }) => expiresAt);
+  // An association in the state cannot have tags, and a node does not get ours. So they say nothing about the time.
+  const times = [...tagged, ...recorded].filter(({ canHaveTags = true }) => canHaveTags).map(({ expiresAt }) => expiresAt);
   return times.length === 0 || times.some((time) => isExpired(time, now)) ? 'remove' : 'keep';
 }
 
 // Runs Terraform in the image that .github/tools/Dockerfile pins by digest, and returns its exit code.
-export function createTerraform(account, env = process.env, run = spawnSync) {
+// clock: how long this script has been running.
+export function createTerraform(account, env = process.env, run = spawnSync, clock = () => performance.now()) {
   const file = (path) => fileURLToPath(new URL(path, import.meta.url));
   const image = /^FROM (\S+@sha256:[0-9a-f]{64}) AS terraform$/m.exec(readFileSync(file('../.github/tools/Dockerfile'), 'utf8'))[1];
-  const terraform = (...args) => {
+  const terraform = (until, ...args) => {
+    const left = Math.floor(until - clock());
+    if (left <= 0) throw new Error(`no time left for terraform ${args[0]}`); // for spawnSync, 0 means "no limit"
     const { status, error } = run('docker', [
       'run', '--rm', '--init', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
       // The last step of the workflow stops it by this name, so that a cancelled run releases the lock.
@@ -75,7 +100,11 @@ export function createTerraform(account, env = process.env, run = spawnSync) {
       '-e', 'AWS_ACCESS_KEY_ID', '-e', 'AWS_SECRET_ACCESS_KEY', '-e', 'AWS_SESSION_TOKEN',
       '--mount', `type=bind,src=${file('../environment')},dst=/environment`, '--workdir', '/environment',
       image, ...args,
-    ], { stdio: 'inherit' });
+      // At the limit, Docker passes this signal on. Terraform then stops waiting for AWS, saves the state and releases the lock.
+    ], { stdio: 'inherit', timeout: left, killSignal: 'SIGTERM' });
+    if (error?.code === 'ETIMEDOUT') {
+      throw new Error(`terraform ${args[0]} took too long. It was stopped ${until / MINUTE} minutes after the start`);
+    }
     if (error) throw new Error(`Terraform did not start: ${error.message}`);
     return status;
   };
@@ -83,11 +112,11 @@ export function createTerraform(account, env = process.env, run = spawnSync) {
   let ready = false;
   return (command, ...args) => {
     const common = ['-input=false', '-no-color'];
-    if (!ready && terraform('init', ...common, '-lockfile=readonly', `-backend-config=bucket=${bucketOf(account)}`) !== 0) {
+    if (!ready && terraform(UNTIL[command], 'init', ...common, '-lockfile=readonly', `-backend-config=bucket=${bucketOf(account)}`) !== 0) {
       throw new Error('terraform init failed, see above');
     }
     ready = true;
-    return terraform(command, ...common, ...args);
+    return terraform(UNTIL[command], command, ...common, ...args);
   };
 }
 
@@ -102,30 +131,114 @@ export async function readSchedule(env = process.env, request = fetch) {
   return (await answer.json()).state;
 }
 
-export function createEnvironment({ account, aws, terraform, schedule, now = Date.now, sleep = wait, log = console.log, passOn: tell = passOn }) {
+export function createEnvironment({
+  account, aws, terraform, schedule, now = Date.now, clock = () => performance.now(), sleep = wait, log = console.log, passOn: tell = passOn,
+}) {
+  function ask(service, command, name, ...options) {
+    const { [name]: list } = aws(service, command, ...options);
+    if (!Array.isArray(list)) throw new Error(`could not check: AWS did not answer ${command} with a list`);
+    return list;
+  }
+
+  // Only this one error of AWS means that there is nothing. Any other is "could not check".
+  function unlessNone(code, read) {
+    try {
+      return read();
+    } catch (error) {
+      if (error.code === code) return undefined;
+      throw error;
+    }
+  }
+
+  function readByName(type) {
+    const [none, pick, ...command] = BY_NAME[type];
+    const answer = unlessNone(none, () => aws(...command));
+    if (answer === undefined) return undefined;
+    const found = pick(answer);
+    if (!found) throw new Error(`could not check: AWS did not answer ${command[1]} with a ${type}`);
+    return found;
+  }
+  const statusOf = (found) => found?.status ?? found?.DBInstanceStatus;
+
   // A list of tags can still contain what was deleted. So the types that we create are asked for directly,
   // and the list of tags only shows what nobody expects here. Not the tagging API: it also keeps deleted resources.
   function readTagged() {
-    const ask = (command, name, ...filters) => {
-      const { [name]: list } = aws('ec2', command, '--filters', ...filters);
-      if (!Array.isArray(list)) throw new Error(`could not check: AWS did not answer ${command} with a list`);
-      return list;
-    };
     const ours = Object.entries(TAGS).map(([key, value]) => `Name=tag:${key},Values=${value}`);
     const expected = Object.entries(LISTS).flatMap(([type, [command, name, idName]]) =>
-      ask(command, name, ...ours).map((each) => ({
+      ask('ec2', command, name, '--filters', ...ours).map((each) => ({
         type, id: each[idName], expiresAt: each.Tags.find(({ Key }) => Key === 'expires-at')?.Value,
       })));
 
     const others = new Map();
-    for (const { ResourceId: id, ResourceType: type, Key, Value } of ask('describe-tags', 'Tags', 'Name=key,Values=project,layer,expires-at')) {
+    for (const { ResourceId: id, ResourceType: type, Key, Value } of ask(
+      'ec2', 'describe-tags', 'Tags', '--filters', 'Name=key,Values=project,layer,expires-at',
+    )) {
       if (Object.hasOwn(LISTS, type)) continue;
       if (!others.has(id)) others.set(id, { type, tags: {} });
       others.get(id).tags[Key] = Value;
     }
     const unexpected = [...others].filter(([, { tags }]) => Object.entries(TAGS).every(([key, value]) => tags[key] === value))
       .map(([id, { type, tags }]) => ({ type, id, expiresAt: tags['expires-at'] }));
-    return [...expected, ...unexpected];
+
+    const named = Object.keys(BY_NAME).flatMap((type) => {
+      const found = readByName(type);
+      if (!found) return [];
+      return [{
+        type, id: NAME, status: statusOf(found),
+        canHaveTags: type !== 'db-subnet-group', // it has them, but this answer does not show them
+        expiresAt: found.tags?.['expires-at'] ?? found.TagList?.find(({ Key }) => Key === 'expires-at')?.Value,
+      }];
+    });
+    return [...expected, ...unexpected, ...named];
+  }
+
+  const readNodes = (vpc) => ask('ec2', 'describe-instances', 'Reservations', '--filters', `Name=vpc-id,Values=${vpc}`,
+    // Without "terminated": AWS shows a machine for about an hour after it is gone.
+    'Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped').flatMap(({ Instances }) => Instances);
+  const readGroups = (vpc) => ask('ec2', 'describe-security-groups', 'SecurityGroups', '--filters', `Name=vpc-id,Values=${vpc}`);
+
+  // What EKS and RDS create for us. It does not have our tags, so it is found through our network and our names.
+  // The VPC cannot disappear before the machines, interfaces and firewall groups in it.
+  const disks = new Set(); // of the nodes seen so far, because a disk alone says nothing about our network
+  function readRelated(tagged) {
+    const found = [];
+    const add = (type, ids) => found.push(...ids.map((id) => ({ type, id, canHaveTags: false })));
+
+    for (const { id: vpc } of tagged.filter(({ type }) => type === 'vpc')) {
+      const nodes = readNodes(vpc);
+      add('instance', nodes.map(({ InstanceId }) => InstanceId));
+      for (const { Ebs } of nodes.flatMap(({ BlockDeviceMappings = [] }) => BlockDeviceMappings)) if (Ebs) disks.add(Ebs.VolumeId);
+      add('network-interface', ask('ec2', 'describe-network-interfaces', 'NetworkInterfaces', '--filters', `Name=vpc-id,Values=${vpc}`)
+        .map(({ NetworkInterfaceId }) => NetworkInterfaceId));
+      add('security-group', readGroups(vpc).filter(({ GroupId, GroupName }) =>
+        GroupName !== 'default' && !tagged.some(({ id }) => id === GroupId)).map(({ GroupId }) => GroupId));
+    }
+
+    // This tag comes from EKS. AWS does not document it for disks, so those of the nodes are remembered too.
+    const filters = [`Name=tag:eks:cluster-name,Values=${NAME}`, ...(disks.size > 0 ? [`Name=volume-id,Values=${[...disks].join()}`] : [])];
+    add('volume', [...new Set(filters.flatMap((filter) =>
+      ask('ec2', 'describe-volumes', 'Volumes', '--filters', filter).map(({ VolumeId }) => VolumeId)))]);
+
+    const ofDatabase = ['--db-instance-identifier', NAME];
+    add('db-snapshot', (unlessNone('DBSnapshotNotFound', () =>
+      ask('rds', 'describe-db-snapshots', 'DBSnapshots', ...ofDatabase)) ?? []).map((each) => each.DBSnapshotIdentifier));
+    add('db-backup', (unlessNone('DBInstanceAutomatedBackupNotFound', () =>
+      ask('rds', 'describe-db-instance-automated-backups', 'DBInstanceAutomatedBackups', ...ofDatabase)) ?? []).map((each) => each.DbiResourceId));
+
+    add('secret', ask('secretsmanager', 'list-secrets', 'SecretList').filter(({ Name, Tags = [] }) => {
+      const owner = Tags.find(({ Key }) => Key === 'aws:rds:primaryDBInstanceArn')?.Value;
+      return Name.startsWith('rds!db-') && (owner === undefined || owner.endsWith(`:db:${NAME}`));
+    }).filter(({ ARN }) => {
+      // The list can be 5 minutes old, so ask for the secret itself.
+      const secret = unlessNone('ResourceNotFoundException', () => aws('secretsmanager', 'describe-secret', '--secret-id', ARN));
+      return secret && !secret.DeletedDate;
+    }).map(({ Name }) => Name));
+    return found;
+  }
+
+  function readAll() {
+    const tagged = readTagged();
+    return [...tagged, ...readRelated(tagged)];
   }
 
   function readRecorded() {
@@ -142,14 +255,14 @@ export function createEnvironment({ account, aws, terraform, schedule, now = Dat
       })));
   }
 
-  const look = () => ({ tagged: readTagged(), recorded: readRecorded() });
-  const list = (found) => found.map(({ type, id }) => (type ? `${type} ${id}` : id)).join(', ') || 'nothing';
+  const look = () => ({ tagged: readAll(), recorded: readRecorded() });
+  const list = (found) => found.map(({ type, id, status }) => (type ? `${type} ${id}${status ? ` (${status})` : ''}` : id)).join(', ') || 'nothing';
 
   // AWS can need some seconds until its list is up to date, so a wrong answer is asked again.
-  async function readTaggedUntil(isRight) {
+  async function readUntil(isRight, read) {
     for (let attempt = 1; ; attempt += 1) {
-      const tagged = readTagged();
-      if (isRight(tagged) || attempt === 6) return tagged;
+      const answer = read();
+      if (isRight(answer) || attempt === 6) return answer;
       await sleep(10_000);
     }
   }
@@ -161,40 +274,109 @@ export function createEnvironment({ account, aws, terraform, schedule, now = Dat
     }
   }
 
-  async function down() {
-    let problem;
-    try {
-      // The time plays no role here, but Terraform wants a value.
-      runTerraform('destroy', '-auto-approve', `-var=expires_at=${asText(now())}`);
-    } catch (error) {
-      problem = error.message;
-      log(problem);
+  // What AWS is still creating, changing or deleting. It can refuse to delete that now, but not later.
+  const readBusy = () => ['cluster', 'nodegroup', 'db-instance']
+    .map((type) => ({ type, id: NAME, status: statusOf(readByName(type)) }))
+    .filter(({ status }) => BUSY.includes(status?.toUpperCase()));
+
+  // Returns the problem, if there is one. Each round removes what it can, so nothing waits longer than it must.
+  async function destroy() {
+    for (;;) {
+      try {
+        // The time plays no role here, but Terraform wants a value.
+        runTerraform('destroy', '-auto-approve', `-var=expires_at=${asText(now())}`);
+        return undefined;
+      } catch (error) {
+        log(error.message);
+        let busy = readBusy();
+        if (busy.length === 0) return error.message;
+        log(`AWS is still working on: ${list(busy)}. Waiting, then removing again.`);
+        while (busy.length > 0) {
+          if (clock() >= UNTIL.destroy) return `${error.message}. AWS was still working on: ${list(busy)}`;
+          await sleep(30_000);
+          busy = readBusy();
+        }
+      }
     }
+  }
+
+  async function down() {
+    // Only to remember the disks of the nodes. Not knowing them must not stop the removal.
+    try {
+      readAll();
+    } catch (error) {
+      log(error.message);
+    }
+    const problem = await destroy();
     // Terraform only knows its state, so AWS has the last word. Also after a failure, to say what is left.
-    const left = await readTaggedUntil((tagged) => tagged.length === 0);
+    const left = await readUntil((found) => found.length === 0, readAll);
     if (left.length > 0) {
       throw new Error(`AWS still has: ${list(left)}. ${problem ?? 'Terraform does not know them. README.md says how to remove them by hand'}`);
     }
     if (problem) throw new Error(problem);
-    log('Nothing with our tags is left in AWS.');
+    log('Nothing of ours is left in AWS.');
+  }
+
+  // What Terraform does not compare: whether everything runs, and the firewall groups that EKS made.
+  // For the database also what matters most, straight from AWS.
+  function readProblems(vpc) {
+    const nodes = readByName('nodegroup');
+    const database = readByName('db-instance');
+    const running = readNodes(vpc).filter(({ State }) => State?.Name === 'running').length;
+    const isOpen = ({ IpPermissions }) => !Array.isArray(IpPermissions) || IpPermissions.some((rule) =>
+      [rule.IpRanges, rule.Ipv6Ranges, rule.PrefixListIds].some((from) => from?.length > 0));
+    const open = readGroups(vpc).filter(isOpen).map(({ GroupId }) => GroupId);
+    const status = (type, found, expected) => [statusOf(found) === expected, `the ${type} is ${statusOf(found) ?? 'missing'}, not ${expected}`];
+    return [
+      status('cluster', readByName('cluster'), 'ACTIVE'),
+      status('nodegroup', nodes, 'ACTIVE'),
+      [!nodes?.health?.issues?.length, `the nodes have a problem: ${JSON.stringify(nodes?.health?.issues)}`],
+      [running === NODES, `${running} nodes are running, not ${NODES}`],
+      [open.length === 0, `these firewall groups let in addresses, not only groups: ${open.join(', ')}`],
+      status('db-instance', database, 'available'),
+      [database?.PubliclyAccessible === false, 'the database is not private'],
+      [database?.StorageEncrypted === true, 'the database is not encrypted'],
+      [database?.BackupRetentionPeriod === 0, 'the database keeps backups'],
+      [database?.MasterUserSecret?.SecretArn !== undefined, 'the password of the database is not in Secrets Manager'],
+    ].filter(([isRight]) => !isRight).map(([, problem]) => problem);
   }
 
   async function verify() {
     const count = (tagged, type) => tagged.filter((each) => each.type === type).length;
-    const isComplete = (tagged) => tagged.length === Object.values(NETWORK).reduce((sum, number) => sum + number, 0)
-      && Object.entries(NETWORK).every(([type, number]) => count(tagged, type) === number);
-    const tagged = await readTaggedUntil(isComplete);
+    const isComplete = (tagged) => tagged.length === Object.values(COMPLETE).reduce((sum, number) => sum + number, 0)
+      && Object.entries(COMPLETE).every(([type, number]) => count(tagged, type) === number);
+    const tagged = await readUntil(isComplete, readTagged);
     if (!isComplete(tagged)) throw new Error(`the environment is not as it should be. AWS has: ${list(tagged)}`);
 
-    const [expiresAt, ...others] = new Set(tagged.map((each) => each.expiresAt));
+    const [expiresAt, ...others] = new Set(tagged.filter(({ canHaveTags = true }) => canHaveTags).map((each) => each.expiresAt));
     if (others.length > 0) throw new Error(`the resources have different times in expires-at: ${[expiresAt, ...others].join(', ')}`);
     if (isExpired(expiresAt, now())) throw new Error(`expires-at is ${expiresAt}, so remove-expired should remove everything`);
+
+    const { id: vpc } = tagged.find(({ type }) => type === 'vpc');
+    const problems = await readUntil((found) => found.length === 0, () => readProblems(vpc));
+    if (problems.length > 0) throw new Error(`the environment is not ready: ${problems.join('; ')}`);
 
     // Without a lock, because the role that only reads cannot write one.
     const status = terraform('plan', '-detailed-exitcode', '-lock=false', `-var=expires_at=${expiresAt}`);
     if (status === 2) throw new Error('AWS is not as environment/ describes it: Terraform would change what is shown above');
     if (status !== 0) throw new Error('could not check: terraform plan failed, see above');
     log(`The environment is complete. It expires at ${expiresAt}.`);
+  }
+
+  // Terraform only sees that the nodes do not come. AWS knows why, for example that the account may not start so many.
+  function explainNodes() {
+    try {
+      const nodes = readByName('nodegroup');
+      const reasons = (nodes?.health?.issues ?? []).map(({ message }) => message);
+      for (const { name } of nodes?.resources?.autoScalingGroups ?? []) {
+        reasons.push(...ask('autoscaling', 'describe-scaling-activities', 'Activities', '--auto-scaling-group-name', name)
+          .filter(({ StatusCode }) => StatusCode === 'Failed').map(({ StatusMessage }) => StatusMessage));
+      }
+      // As JSON, because a second line in the log could be a command for GitHub.
+      return reasons.length > 0 ? `. AWS says about the nodes: ${JSON.stringify([...new Set(reasons)].slice(0, 3))}` : '';
+    } catch (error) {
+      return `. About the nodes: ${error.message}`;
+    }
   }
 
   async function up() {
@@ -210,17 +392,25 @@ export function createEnvironment({ account, aws, terraform, schedule, now = Dat
 
     try {
       const expiresAt = asText(now() + HOUR);
+      // Before anything exists. So the jobs "wait" and "remove" also run if this one breaks off.
+      tell('expires-at', expiresAt);
       runTerraform('apply', '-auto-approve', `-var=expires_at=${expiresAt}`);
       await verify();
-      tell('expires-at', expiresAt);
     } catch (error) {
-      log(`up failed: ${error.message}. Removing what it created.`);
+      const reason = `${error.message}${explainNodes()}`;
+      log(`up failed: ${reason}. Removing what it created.`);
       try {
         await down();
       } catch (second) {
-        throw new Error(`up failed: ${error.message}. Removing it failed too: ${second.message}`);
+        throw new Error(`up failed: ${reason}. Removing it failed too: ${second.message}`);
       }
-      throw new Error(`up failed, and what it created is removed: ${error.message}`);
+      // Nothing is left to wait for. If this fails, "wait" only waits for nothing.
+      try {
+        tell('expires-at', '');
+      } catch (second) {
+        log(second.message);
+      }
+      throw new Error(`up failed, and what it created is removed: ${reason}`);
     }
   }
 

@@ -7,14 +7,17 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createAws } from '../scripts/check-foundation.js';
-import { createEnvironment, createTerraform, decide, isExpired, passOn, readSchedule, waitUntilOver } from '../scripts/environment.js';
+import { createEnvironment, createTerraform, decide, isExpired, passOn, readSchedule, UNTIL, waitUntilOver } from '../scripts/environment.js';
 
 const NOW = Date.parse('2026-01-31T12:00:00Z');
 const LATER = '2026-01-31T13:00:00Z'; // 1 hour ahead, what "up" writes
 const EARLIER = '2026-01-31T11:00:00Z';
 
-const network = [['vpc', 1], ['subnet', 4], ['internet-gateway', 1], ['route-table', 1]]
-  .flatMap(([type, number]) => Array.from({ length: number }, (_, index) => ({ type, id: `${type}-${index}` })));
+const BY_NAME = ['cluster', 'nodegroup', 'db-instance', 'db-subnet-group'];
+const network = [
+  ['vpc', 1], ['subnet', 4], ['internet-gateway', 1], ['route-table', 1], ['security-group', 1], ['security-group-rule', 1],
+  ...BY_NAME.map((type) => [type, 1]),
+].flatMap(([type, number]) => Array.from({ length: number }, (_, index) => ({ type, id: `${type}-${index}` })));
 const inAws = (expiresAt, resources = network) => resources.map((each) => ({ ...each, expiresAt }));
 const inState = (expiresAt) => ({
   version: 4,
@@ -31,23 +34,114 @@ const LISTS = {
   'describe-subnets': ['subnet', 'Subnets', 'SubnetId'],
   'describe-internet-gateways': ['internet-gateway', 'InternetGateways', 'InternetGatewayId'],
   'describe-route-tables': ['route-table', 'RouteTables', 'RouteTableId'],
+  'describe-security-groups': ['security-group', 'SecurityGroups', 'GroupId'],
+  'describe-security-group-rules': ['security-group-rule', 'SecurityGroupRules', 'SecurityGroupRuleId'],
 };
+const OUR_TAGS = ['--filters', 'Name=tag:project,Values=notes-api', 'Name=tag:layer,Values=temporary'];
+const IN_OUR_VPC = 'Name=vpc-id,Values=vpc-0';
+const refusal = (code) => Object.assign(new Error(`could not check: An error occurred (${code})`), { code });
+
+// What EKS and RDS create for us, without our tags.
+const related = () => ({
+  nodes: ['i-0', 'i-1'].map((InstanceId, index) => ({
+    InstanceId, State: { Name: 'running' }, BlockDeviceMappings: [{ Ebs: { VolumeId: `vol-${index}` } }],
+  })),
+  interfaces: ['eni-0'],
+  groups: [
+    { GroupId: 'sg-default', GroupName: 'default', IpPermissions: [{ UserIdGroupPairs: [{ GroupId: 'sg-default' }] }] },
+    { GroupId: 'sg-eks', GroupName: 'eks-cluster-sg-notes-api-1', IpPermissions: [{ UserIdGroupPairs: [{ GroupId: 'sg-eks' }], IpRanges: [] }] },
+    { GroupId: 'security-group-0', GroupName: 'notes-api-database', IpPermissions: [] },
+  ],
+  volumes: ['vol-0', 'vol-1'],
+  tagOnVolumes: true, // whether the disks have the tag of EKS
+  snapshots: [],
+  backups: [],
+  secrets: ['rds!db-ours'],
+});
+const nothingRelated = () => ({ nodes: [], interfaces: [], groups: [], volumes: [], snapshots: [], backups: [], secrets: [] });
+const secret = (Name, owner = 'notes-api') => ({
+  Name, ARN: `arn-of-${Name}`, Tags: [{ Key: 'aws:rds:primaryDBInstanceArn', Value: `arn:aws:rds:us-east-2:ACCOUNT:db:${owner}` }],
+});
 const tagsOf = ({ expiresAt }) => Object.entries({ project: 'notes-api', layer: 'temporary', 'expires-at': expiresAt })
   .filter(([, Value]) => Value !== undefined).map(([Key, Value]) => ({ Key, Value }));
 
-function pretend({ resources = [], state, schedule = 'active', extraTags = [], now = () => NOW, ...terraformDoes } = {}) {
-  const world = { resources, state, commands: [], sleeps: 0, logs: [], passedOn: [] };
+// changes: what an answer of EKS or RDS says differently, by type. left: what is related to us in AWS.
+// broken: AWS refuses this one command.
+function pretend({
+  resources = [], state, schedule = 'active', extraTags = [], now = () => NOW, clock = () => 0, changes = {}, broken,
+  left = resources.length > 1 ? related() : nothingRelated(), ...terraformDoes
+} = {}) {
+  const world = { resources, state, changes, left, commands: [], sleeps: 0, logs: [], passedOn: [] };
+  const byName = {
+    'describe-cluster': ['cluster', ['--name', 'notes-api'], 'ResourceNotFoundException',
+      (tags, change) => ({ cluster: { status: 'ACTIVE', tags, ...change } })],
+    'describe-nodegroup': ['nodegroup', ['--cluster-name', 'notes-api', '--nodegroup-name', 'notes-api'], 'ResourceNotFoundException',
+      (tags, change) => ({ nodegroup: { status: 'ACTIVE', tags, health: { issues: [] }, resources: { autoScalingGroups: [{ name: 'eks-1' }] }, ...change } })],
+    'describe-db-instances': ['db-instance', ['--db-instance-identifier', 'notes-api'], 'DBInstanceNotFound',
+      (_, change, TagList) => ({
+        DBInstances: [{
+          DBInstanceStatus: 'available', TagList, PubliclyAccessible: false, StorageEncrypted: true, BackupRetentionPeriod: 0,
+          MasterUserSecret: { SecretArn: 'arn-of-rds!db-ours' }, ...change,
+        }],
+      })],
+    'describe-db-subnet-groups': ['db-subnet-group', ['--db-subnet-group-name', 'notes-api'], 'DBSubnetGroupNotFoundFault',
+      () => ({ DBSubnetGroups: [{ DBSubnetGroupName: 'notes-api' }] })],
+  };
+  const relatedTo = {
+    'describe-instances': ([filters, vpc, states]) => {
+      assert.deepEqual([filters, vpc, states],
+        ['--filters', IN_OUR_VPC, 'Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped']);
+      return { Reservations: world.left.nodes.map((node) => ({ Instances: [node] })) };
+    },
+    'describe-network-interfaces': (args) => {
+      assert.deepEqual(args, ['--filters', IN_OUR_VPC]);
+      return { NetworkInterfaces: world.left.interfaces.map((NetworkInterfaceId) => ({ NetworkInterfaceId })) };
+    },
+    'describe-volumes': ([, filter]) => {
+      const ids = filter === 'Name=tag:eks:cluster-name,Values=notes-api'
+        ? world.left.volumes.filter(() => world.left.tagOnVolumes)
+        : world.left.volumes.filter((id) => /^Name=volume-id,Values=(.*)$/.exec(filter)[1].split(',').includes(id));
+      return { Volumes: ids.map((VolumeId) => ({ VolumeId })) };
+    },
+    'describe-db-snapshots': (args) => {
+      assert.deepEqual(args, ['--db-instance-identifier', 'notes-api']);
+      return { DBSnapshots: world.left.snapshots.map((DBSnapshotIdentifier) => ({ DBSnapshotIdentifier })) };
+    },
+    'describe-db-instance-automated-backups': (args) => {
+      assert.deepEqual(args, ['--db-instance-identifier', 'notes-api']);
+      return { DBInstanceAutomatedBackups: world.left.backups.map((DbiResourceId) => ({ DbiResourceId })) };
+    },
+    'list-secrets': () => ({ SecretList: world.left.secrets.map((each) => (typeof each === 'string' ? secret(each) : each)) }),
+    'describe-secret': ([, arn]) => {
+      if (world.left.oldSecrets?.includes(arn)) throw refusal('ResourceNotFoundException');
+      return { ARN: arn, ...world.left.settings };
+    },
+    'describe-scaling-activities': (args) => {
+      assert.deepEqual(args, ['--auto-scaling-group-name', 'eks-1']);
+      return { Activities: world.activities ?? [] };
+    },
+  };
   const aws = (service, command, ...args) => {
     if (world.failure) throw world.failure;
+    if (command === broken) throw refusal('AccessDenied');
+    if (command in byName) {
+      const [type, expected, none, answer] = byName[command];
+      assert.deepEqual(args, expected);
+      const found = world.resources.find((each) => each.type === type);
+      if (!found) throw refusal(none);
+      return answer(Object.fromEntries(tagsOf(found).map(({ Key, Value }) => [Key, Value])), world.changes[type], tagsOf(found));
+    }
+    if (command in relatedTo) return relatedTo[command](args);
+    if (command === 'describe-security-groups' && args[1] === IN_OUR_VPC) return { SecurityGroups: world.left.groups };
     if (command in LISTS) {
-      assert.deepEqual(args, ['--filters', 'Name=tag:project,Values=notes-api', 'Name=tag:layer,Values=temporary']);
+      assert.deepEqual(args, OUR_TAGS);
       const [type, name, idName] = LISTS[command];
       return { [name]: world.resources.filter((each) => each.type === type).map((each) => ({ [idName]: each.id, Tags: tagsOf(each) })) };
     }
     if (command === 'describe-tags') {
       assert.deepEqual(args, ['--filters', 'Name=key,Values=project,layer,expires-at']);
       return {
-        Tags: [...extraTags, ...world.resources.flatMap((each) =>
+        Tags: [...extraTags, ...world.resources.filter(({ type }) => !BY_NAME.includes(type)).flatMap((each) =>
           tagsOf(each).map((tag) => ({ ResourceId: each.id, ResourceType: each.type, ...tag })))],
       };
     }
@@ -58,12 +152,12 @@ function pretend({ resources = [], state, schedule = 'active', extraTags = [], n
   const normal = {
     apply(args) {
       const expiresAt = args.find((arg) => arg.startsWith('-var=expires_at=')).split('=')[2];
-      Object.assign(world, { resources: inAws(expiresAt), state: inState(expiresAt) });
+      Object.assign(world, { resources: inAws(expiresAt), state: inState(expiresAt), left: related() });
       return 0;
     },
     plan: () => 0,
     destroy() {
-      if (world.state?.resources.length) world.resources = [];
+      if (world.state?.resources.length) Object.assign(world, { resources: [], left: nothingRelated() });
       world.state = EMPTY_STATE;
       return 0;
     },
@@ -73,9 +167,9 @@ function pretend({ resources = [], state, schedule = 'active', extraTags = [], n
     return (terraformDoes[command] ?? normal[command])(args, world);
   };
   const environment = createEnvironment({
-    account: 'ACCOUNT', aws, terraform, now,
+    account: 'ACCOUNT', aws, terraform, now, clock,
     schedule: async () => { if (schedule instanceof Error) throw schedule; return schedule; },
-    sleep: async () => { world.sleeps += 1; terraformDoes.onSleep?.(world); },
+    sleep: async (duration) => { world.sleeps += 1; terraformDoes.onSleep?.(world, duration); },
     log: (line) => world.logs.push(line),
     passOn: (...output) => { if (terraformDoes.passOn) terraformDoes.passOn(); world.passedOn.push(output); },
   });
@@ -173,21 +267,50 @@ test('an answer that is not a list of tags, or a state of another form, is not "
   const none = {
     'describe-vpcs': { Vpcs: [] }, 'describe-subnets': { Subnets: [] }, 'describe-route-tables': { RouteTables: [] },
     'describe-internet-gateways': { InternetGateways: [] }, 'describe-tags': { Tags: [] },
+    'describe-security-groups': { SecurityGroups: [] }, 'describe-security-group-rules': { SecurityGroupRules: [] },
+    'describe-volumes': { Volumes: [] }, 'describe-db-snapshots': { DBSnapshots: [] },
+    'describe-db-instance-automated-backups': { DBInstanceAutomatedBackups: [] }, 'list-secrets': { SecretList: [] },
   };
+  const named = {
+    'describe-cluster': 'ResourceNotFoundException', 'describe-nodegroup': 'ResourceNotFoundException',
+    'describe-db-instances': 'DBInstanceNotFound', 'describe-db-subnet-groups': 'DBSubnetGroupNotFoundFault',
+  };
+  const read = (answers) => createEnvironment({
+    account: 'ACCOUNT', now: () => NOW, log() {},
+    aws(_, command) {
+      if (answers[command]) return answers[command];
+      if (command in named) throw refusal(named[command]);
+      return {};
+    },
+  }).decideNow();
+  assert.equal(read(none), 'nothing');
+  for (const command of Object.keys(named)) {
+    assert.throws(() => read({ ...none, [command]: {} }), new RegExp(`did not answer ${command} with a`), command);
+  }
   for (const [answer, expected] of [
     ...Object.keys(none).map((command) => [{ ...none, [command]: {} }, new RegExp(`did not answer ${command} with a list`)]),
     [{ ...none, 'list-objects-v2': { Contents: [{ Key: 'environment.tfstate' }] }, cp: {} }, /unknown form/],
     [{ ...none, 'list-objects-v2': { Contents: [{ Key: 'environment.tfstate' }] }, cp: { version: 5, resources: [] } }, /unknown form/],
   ]) {
-    const environment = createEnvironment({ account: 'ACCOUNT', aws: (_, command) => answer[command], now: () => NOW, log() {} });
-    assert.throws(() => environment.decideNow(), expected);
+    assert.throws(() => read(answer), expected);
   }
 });
 
 test('an empty bucket, for which the AWS command line prints nothing, means that there is no state', () => {
-  const lists = { 'describe-tags': 'Tags', ...Object.fromEntries(Object.entries(LISTS).map(([command, [, name]]) => [command, name])) };
-  const aws = createAws((_, [, command]) =>
-    ({ status: 0, stdout: command === 'list-objects-v2' ? '' : JSON.stringify({ [lists[command]]: [] }) }));
+  const lists = {
+    'describe-volumes': 'Volumes', 'describe-db-snapshots': 'DBSnapshots', 'list-secrets': 'SecretList',
+    'describe-db-instance-automated-backups': 'DBInstanceAutomatedBackups',
+    'describe-tags': 'Tags', ...Object.fromEntries(Object.entries(LISTS).map(([command, [, name]]) => [command, name])),
+  };
+  // These four are asked by name, and AWS answers with an error when there is none.
+  const errors = {
+    'describe-cluster': 'ResourceNotFoundException', 'describe-nodegroup': 'ResourceNotFoundException',
+    'describe-db-instances': 'DBInstanceNotFound', 'describe-db-subnet-groups': 'DBSubnetGroupNotFoundFault',
+  };
+  const aws = createAws((_, [, command]) => {
+    if (command in errors) return { status: 254, stderr: `An error occurred (${errors[command]}) when calling X: No.` };
+    return { status: 0, stdout: command === 'list-objects-v2' ? '' : JSON.stringify({ [lists[command]]: [] }) };
+  });
   assert.equal(createEnvironment({ account: 'ACCOUNT', aws, now: () => NOW, log() {} }).decideNow(), 'nothing');
 });
 
@@ -230,10 +353,36 @@ test('up passes on exactly the time that it wrote into the tags', async () => {
   assert.deepEqual(world.passedOn, [['expires-at', expiresAt]]);
 });
 
+test('up passes on the time before it creates anything, so that the removal also runs when it breaks off', async () => {
+  let passedOnBefore;
+  const { environment } = pretend({ apply(_, world) { passedOnBefore = [...world.passedOn]; throw new Error('broken off'); } });
+  await assert.rejects(environment.up());
+  assert.deepEqual(passedOnBefore, [['expires-at', LATER]]);
+});
+
+test('a refused up passes on nothing, so nobody waits for a running environment and removes it', async () => {
+  for (const [name, found] of Object.entries({
+    'something exists': { resources: inAws(LATER), state: inState(LATER) },
+    'the schedule is off': { schedule: 'disabled_manually' },
+    'AWS does not answer': { broken: 'describe-cluster' },
+  })) {
+    const { environment, world, ran } = pretend(found);
+    await assert.rejects(environment.up(), undefined, name);
+    assert.deepEqual([world.passedOn, ran()], [[], []], name);
+  }
+});
+
 test('up passes on no time when it fails, and removes the environment when it cannot pass it on', async () => {
+  // GitHub uses the last value: an empty one is none.
+  const lastOf = ({ passedOn }) => passedOn.at(-1);
   const failed = pretend({ plan: () => 2 });
   await assert.rejects(failed.environment.up(), /what it created is removed/);
-  assert.deepEqual(failed.world.passedOn, []);
+  assert.deepEqual(lastOf(failed.world), ['expires-at', '']);
+
+  // But if something is left, "remove" must try again after the hour.
+  const stuck = pretend({ plan: () => 2, destroy: () => 1 });
+  await assert.rejects(stuck.environment.up(), /Removing it failed too/);
+  assert.deepEqual(lastOf(stuck.world), ['expires-at', LATER]);
 
   const { world, environment } = pretend({ passOn() { throw new Error('disk full'); } });
   await assert.rejects(environment.up(), /what it created is removed: disk full/);
@@ -356,7 +505,8 @@ test('when up fails, it removes what it created and stays red', async () => {
 test('down fails when AWS still lists one resource, although Terraform reports success', async () => {
   const left = inAws(LATER, [{ type: 'subnet', id: 'subnet-left' }]);
   const { environment, world } = pretend({
-    resources: inAws(LATER), state: inState(LATER), destroy(_, all) { all.resources = left; return 0; },
+    resources: inAws(LATER), state: inState(LATER),
+    destroy(_, all) { Object.assign(all, { resources: left, left: nothingRelated() }); return 0; },
   });
   await assert.rejects(environment.down(), /AWS still has: subnet subnet-left/);
   assert.equal(world.sleeps, 5, 'it asked more than once');
@@ -365,7 +515,8 @@ test('down fails when AWS still lists one resource, although Terraform reports s
 test('down passes with nothing to remove, and when the list of AWS is a moment late', async () => {
   await pretend().environment.down();
   const { environment, world } = pretend({
-    resources: inAws(LATER), state: inState(LATER), destroy: () => 0, onSleep(all) { all.resources = []; },
+    resources: inAws(LATER), state: inState(LATER), destroy: () => 0,
+    onSleep(all) { Object.assign(all, { resources: [], left: nothingRelated() }); },
   });
   await environment.down();
   assert.equal(world.sleeps, 1);
@@ -374,6 +525,189 @@ test('down passes with nothing to remove, and when the list of AWS is a moment l
 test('down is red when Terraform fails, also if AWS lists nothing, and names the lock', async () => {
   const { environment } = pretend({ destroy: () => 1 });
   await assert.rejects(environment.down(), /terraform destroy failed.*locked.*README/);
+});
+
+// One case for each kind that the contract names. Terraform reports success, and exactly this is left.
+const leftovers = {
+  'the cluster': [{ resources: ['cluster'] }, /cluster notes-api \(ACTIVE\)/],
+  'a cluster that is still being deleted': [{ resources: ['cluster'], changes: { cluster: { status: 'DELETING' } } }, /cluster notes-api \(DELETING\)/],
+  'the group of nodes': [{ resources: ['nodegroup'] }, /nodegroup notes-api/],
+  'a node': [{ resources: ['vpc'], left: { nodes: [{ InstanceId: 'i-9', State: { Name: 'shutting-down' } }] } }, /instance i-9/],
+  'a disk with the tag of EKS': [{ left: { volumes: ['vol-9'], tagOnVolumes: true } }, /volume vol-9/],
+  'a disk without any tag, that a node had': [{ left: { volumes: ['vol-1'], tagOnVolumes: false } }, /volume vol-1/],
+  'a network interface of EKS': [{ resources: ['vpc'], left: { interfaces: ['eni-9'] } }, /network-interface eni-9/],
+  'a firewall group of EKS': [{ resources: ['vpc'], left: { groups: [{ GroupId: 'sg-9', GroupName: 'eks-cluster-sg-1' }] } }, /security-group sg-9/],
+  'the database': [{ resources: ['db-instance'] }, /db-instance notes-api \(available\)/],
+  'a database that is still being deleted': [
+    { resources: ['db-instance'], changes: { 'db-instance': { DBInstanceStatus: 'deleting' } } }, /db-instance notes-api \(deleting\)/],
+  'the subnets of the database': [{ resources: ['db-subnet-group'] }, /db-subnet-group notes-api/],
+  'a snapshot': [{ left: { snapshots: ['snapshot-9'] } }, /db-snapshot snapshot-9/],
+  'a backup': [{ left: { backups: ['db-9'] } }, /db-backup db-9/],
+  'the secret with the password': [{ left: { secrets: ['rds!db-ours'] } }, /secret rds!db-ours/],
+  'a secret of RDS that names no database': [{ left: { secrets: [{ Name: 'rds!db-9', ARN: 'x' }] } }, /secret rds!db-9/],
+};
+for (const [name, [{ resources = [], changes = {}, left = {} }, expected]] of Object.entries(leftovers)) {
+  test(`down is red, and the next runs too, when AWS still has ${name}`, async () => {
+    const rest = network.filter(({ type }) => resources.includes(type));
+    const { environment } = pretend({
+      resources: inAws(LATER), state: inState(LATER),
+      destroy(_, world) {
+        Object.assign(world, { resources: inAws(LATER, rest), changes, left: { ...nothingRelated(), ...left }, state: EMPTY_STATE });
+        return 0;
+      },
+    });
+    await assert.rejects(environment.down(), (error) => {
+      assert.match(error.message, /^AWS still has: /);
+      assert.match(error.message, expected);
+      return true;
+    });
+    assert.notEqual(environment.decideNow(), 'nothing');
+    await assert.rejects(environment.up(), /up refuses: something exists already/);
+  });
+}
+
+test('what belongs to others, or is already gone, does not count as left', async () => {
+  const { environment } = pretend({
+    left: {
+      ...nothingRelated(), volumes: ['vol-other'], tagOnVolumes: false,
+      secrets: [secret('rds!db-other', 'other'), { Name: 'other', ARN: 'x' }, 'rds!db-gone'],
+      oldSecrets: ['arn-of-rds!db-gone'], // the list of AWS can be 5 minutes old
+    },
+  });
+  assert.equal(environment.decideNow(), 'nothing');
+  await environment.down();
+  // A secret that waits for its deletion cannot be read and costs nothing.
+  const deleted = { ...nothingRelated(), secrets: ['rds!db-ours'], settings: { DeletedDate: '2026-01-31' } };
+  await pretend({ left: deleted }).environment.down();
+});
+
+test('nodes, disks and secrets have no time, so they never make a running environment expire', () => {
+  const { environment } = pretend({ resources: inAws(LATER), state: inState(LATER) });
+  assert.equal(environment.decideNow(), 'keep');
+  // The time of the cluster and of the database counts, like every other one.
+  for (const type of ['cluster', 'nodegroup', 'db-instance']) {
+    const resources = network.map((each) => ({ ...each, expiresAt: each.type === type ? EARLIER : LATER }));
+    assert.equal(pretend({ resources, state: inState(LATER) }).environment.decideNow(), 'remove', type);
+  }
+});
+
+test('"could not check" is red for each question to AWS, and never stops the removal itself', async () => {
+  for (const broken of [
+    'describe-cluster', 'describe-nodegroup', 'describe-db-instances', 'describe-db-subnet-groups', 'describe-volumes',
+    'describe-db-snapshots', 'describe-db-instance-automated-backups', 'list-secrets',
+  ]) {
+    const { environment, ran } = pretend({ resources: inAws(LATER), state: inState(LATER), broken });
+    assert.throws(() => environment.decideNow(), /could not check/, broken);
+    await assert.rejects(environment.down(), /could not check/, broken);
+    assert.deepEqual(ran(), ['destroy'], broken);
+  }
+  for (const broken of ['describe-instances', 'describe-network-interfaces', 'describe-security-groups', 'describe-secret']) {
+    const { environment } = pretend({ resources: inAws(LATER), state: inState(LATER), broken });
+    assert.throws(() => environment.decideNow(), /could not check/, broken);
+  }
+});
+
+test('down waits while AWS still works on something, and then removes again', async () => {
+  for (const [type, change, done] of [
+    ['cluster', { status: 'CREATING' }, { status: 'ACTIVE' }],
+    ['cluster', { status: 'DELETING' }, { status: 'FAILED' }],
+    ['nodegroup', { status: 'CREATING' }, { status: 'CREATE_FAILED' }],
+    ['db-instance', { DBInstanceStatus: 'creating' }, { DBInstanceStatus: 'available' }],
+  ]) {
+    let rounds = 0;
+    const { environment, world, ran } = pretend({
+      resources: inAws(LATER), state: inState(LATER), changes: { [type]: change },
+      destroy(_, all) {
+        if (all.changes[type] === change) return 1;
+        Object.assign(all, { resources: [], left: nothingRelated() });
+        return 0;
+      },
+      onSleep(all) { rounds += 1; if (rounds === 3) all.changes = { [type]: done }; },
+    });
+    await environment.down();
+    assert.deepEqual(ran(), ['destroy', 'destroy'], type);
+    assert.equal(world.sleeps, 3, type);
+    assert.match(world.logs.join('\n'), new RegExp(`still working on: ${type} notes-api`));
+  }
+});
+
+test('down stops waiting before its sign-in ends, and is red', async () => {
+  let time = 0;
+  const { environment, ran } = pretend({
+    resources: inAws(LATER), state: inState(LATER), changes: { cluster: { status: 'CREATING' } },
+    clock: () => time, onSleep(_, duration) { time += duration; }, destroy: () => 1,
+  });
+  await assert.rejects(environment.down(), /AWS still has: .*cluster notes-api \(CREATING\).*terraform destroy failed.*was still working on: cluster/);
+  assert.deepEqual(ran(), ['destroy']);
+  assert.ok(time <= UNTIL.destroy + 60_000);
+});
+
+test('up says why AWS did not start the nodes, and removes the rest', async () => {
+  const { environment, world } = pretend({
+    apply(_, all) {
+      Object.assign(all, {
+        resources: inAws(LATER), state: inState(LATER), left: related(),
+        changes: { nodegroup: { status: 'CREATING', health: { issues: [{ message: 'the issue' }] } } },
+        activities: [
+          { StatusCode: 'Failed', StatusMessage: 'You have requested more vCPU capacity\n::warning::than your limit' },
+          { StatusCode: 'Successful', StatusMessage: 'not this one' },
+        ],
+      });
+      return 1;
+    },
+  });
+  await assert.rejects(environment.up(), (error) => {
+    assert.match(error.message, /what it created is removed: terraform apply failed.*the issue.*more vCPU capacity/);
+    assert.doesNotMatch(error.message, /\n|not this one/); // a second line could be a command for GitHub
+    return true;
+  });
+  assert.deepEqual(world.resources, []);
+});
+
+test('up is red with the first problem, also when AWS does not say why', async () => {
+  const { environment } = pretend({
+    broken: 'describe-scaling-activities',
+    apply(_, all) { Object.assign(all, { resources: inAws(LATER), state: inState(LATER) }); return 1; },
+  });
+  await assert.rejects(environment.up(), /what it created is removed: terraform apply failed.*About the nodes: could not check/);
+});
+
+test('verify is red when the cluster, the nodes or the database are not ready, private and encrypted', async () => {
+  const good = { resources: inAws(LATER), state: inState(LATER) };
+  const open = (from) => ({ ...related(), groups: [{ GroupId: 'sg-open', GroupName: 'eks', IpPermissions: [{ ...from }] }] });
+  for (const [name, change, expected] of [
+    ['cluster', { changes: { cluster: { status: 'UPDATING' } } }, /the cluster is UPDATING, not ACTIVE/],
+    ['nodegroup', { changes: { nodegroup: { status: 'DEGRADED' } } }, /the nodegroup is DEGRADED/],
+    ['health', { changes: { nodegroup: { health: { issues: [{ code: 'Unreachable' }] } } } }, /the nodes have a problem.*Unreachable/],
+    ['one node', { left: { ...related(), nodes: related().nodes.slice(1) } }, /1 nodes are running, not 2/],
+    ['a node that starts', { left: { ...related(), nodes: related().nodes.map((node) => ({ ...node, State: { Name: 'pending' } })) } }, /0 nodes are running/],
+    ['open to all', { left: open({ IpRanges: [{ CidrIp: '0.0.0.0/0' }] }) }, /firewall groups let in addresses.*sg-open/],
+    ['open to all with IPv6', { left: open({ Ipv6Ranges: [{ CidrIpv6: '::/0' }] }) }, /firewall groups.*sg-open/],
+    ['open to a list', { left: open({ PrefixListIds: [{ PrefixListId: 'pl-1' }] }) }, /firewall groups.*sg-open/],
+    ['unknown firewall', { left: { ...related(), groups: [{ GroupId: 'sg-odd' }] } }, /firewall groups.*sg-odd/],
+    ['database', { changes: { 'db-instance': { DBInstanceStatus: 'creating' } } }, /the db-instance is creating, not available/],
+    ['public', { changes: { 'db-instance': { PubliclyAccessible: true } } }, /not private/],
+    ['unknown whether public', { changes: { 'db-instance': { PubliclyAccessible: undefined } } }, /not private/],
+    ['unencrypted', { changes: { 'db-instance': { StorageEncrypted: false } } }, /not encrypted/],
+    ['backups', { changes: { 'db-instance': { BackupRetentionPeriod: 1 } } }, /keeps backups/],
+    ['password', { changes: { 'db-instance': { MasterUserSecret: undefined } } }, /not in Secrets Manager/],
+  ]) {
+    const { environment, ran } = pretend({ ...good, ...change });
+    await assert.rejects(environment.verify(), expected, name);
+    assert.deepEqual(ran(), [], name);
+  }
+});
+
+test('verify waits a moment for what is almost ready, and asks for nothing that its role may not read', async () => {
+  const { environment, world } = pretend({
+    resources: inAws(LATER), state: inState(LATER), changes: { 'db-instance': { DBInstanceStatus: 'configuring-log-exports' } },
+    onSleep(all) { all.changes = {}; },
+  });
+  await environment.verify();
+  assert.equal(world.sleeps, 1);
+  for (const broken of ['list-secrets', 'describe-volumes', 'describe-network-interfaces', 'describe-db-snapshots', 'describe-db-instance-automated-backups']) {
+    await pretend({ resources: inAws(LATER), state: inState(LATER), broken }).environment.verify();
+  }
 });
 
 test('verify passes only for a complete environment that has not expired', async () => {
@@ -414,6 +748,35 @@ test('Terraform runs in the pinned image, and no secret is in the command line',
     assert.match(call, /^docker run .*--hostname github-run-77 /);
     assert.doesNotMatch(call, /made-up-value/);
   }
+});
+
+test('Terraform must stop early enough: creating leaves time for removing, and removing ends before the sign-in and the job', () => {
+  const run = (command, time) => {
+    const calls = [];
+    const terraform = createTerraform('ACCOUNT', {}, (_, args, options) => { calls.push(options); return { status: 0 }; }, () => time * 60_000);
+    terraform(command);
+    return calls;
+  };
+  for (const [command, minutes] of [['apply', 25], ['plan', 28], ['destroy', 44]]) {
+    for (const { timeout, killSignal } of run(command, 2.5)) { // also the init before it
+      assert.equal(timeout, (minutes - 2.5) * 60_000, command);
+      assert.equal(killSignal, 'SIGTERM', 'Terraform saves the state and releases the lock');
+    }
+    // For Node, 0 would mean "no limit".
+    for (const late of [minutes, minutes + 1]) assert.throws(() => run(command, late), /no time left/, command);
+    assert.equal(run(command, minutes - 0.001).length, 2);
+  }
+  const workflow = readFileSync(new URL('../.github/workflows/environment-job.yml', import.meta.url), 'utf8');
+  const [, job] = /^ {2}run:[^]*?timeout-minutes: (\d+)/m.exec(workflow);
+  assert.ok(UNTIL.destroy <= (job - 5) * 60_000, 'starting the machine, and asking AWS afterwards, need time too');
+  assert.ok(UNTIL.destroy - UNTIL.plan >= 15 * 60_000, 'time to remove a cluster');
+});
+
+test('Terraform that takes too long is an error that names the limit', () => {
+  const error = Object.assign(new Error('spawnSync docker ETIMEDOUT'), { code: 'ETIMEDOUT' });
+  let calls = 0;
+  const run = () => { calls += 1; return calls === 1 ? { status: 0 } : { status: null, error }; };
+  assert.throws(() => createTerraform('ACCOUNT', {}, run)('apply'), /terraform apply took too long. It was stopped 25 minutes/);
 });
 
 test('Terraform: a failed init, and a program that is missing, are errors', () => {
