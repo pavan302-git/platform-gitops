@@ -1,0 +1,11 @@
+# Who signs the certificates of RDS in this region: https://truststore.pki.rds.amazonaws.com/us-east-2/us-east-2-bundle.pem
+# It is public. test/cluster.test.js compares it with the fingerprints.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: database-certificate
+  annotations:
+    argocd.argoproj.io/sync-wave: "-3"
+data:
+  rds-us-east-2.pem: |
+    {{- .Files.Get "files/rds-us-east-2.pem" | nindent 4 }}

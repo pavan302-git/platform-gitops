@@ -1,0 +1,4 @@
+# The application notes-api in Argo CD fills these in: see cluster/applications. version.yaml has the version.
+registry: ""
+databaseHost: ""
+databaseSecret: ""

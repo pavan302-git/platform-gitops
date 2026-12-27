@@ -1,0 +1,26 @@
+# Reads the password of the database from AWS. Only what one secret in one namespace needs.
+external-secrets:
+  image:
+    tag: v3.0.0@sha256:2400b8eb28f4e58ddfba772facbe46bb8cffd0dae3c8d66a75bfe8744d1c2069
+  serviceAccount:
+    # environment/main.tf gives the role in AWS to exactly this account, in the namespace external-secrets.
+    name: external-secrets
+  # These two only check what people write by hand, and need 2 more pods.
+  webhook:
+    create: false
+  certController:
+    create: false
+  crds:
+    createClusterExternalSecret: false
+    createClusterGenerator: false
+    createClusterPushSecret: false
+    createClusterSecretStore: false
+    createPushSecret: false
+  processClusterExternalSecret: false
+  processClusterGenerator: false
+  processClusterPushSecret: false
+  processClusterStore: false
+  processPushSecret: false
+  resources:
+    requests: { cpu: 25m, memory: 64Mi }
+    limits: { memory: 256Mi }
