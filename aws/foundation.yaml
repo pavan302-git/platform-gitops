@@ -415,7 +415,8 @@ Resources:
                   - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:auto-backup:*"
                   - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:*"
                   - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:snapshot:*"
-              # RDS creates the secret with the password, in the name of this role. Names with "rds!" are reserved for RDS.
+              # RDS creates the secret with the password, in the name of this role. RDS chooses the name, so this also
+              # covers the secrets of other databases in the account.
               # There is no right to read the password: DescribeSecret only shows the settings.
               - Effect: Allow
                 Action:
