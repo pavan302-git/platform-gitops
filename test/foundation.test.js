@@ -297,10 +297,15 @@ test('environment can only create, change and delete what has our tags', () => {
           Action: 'iam:GetRole',
           Resource: [
             'arn:aws:iam::ACCOUNT:role/aws-service-role/eks-nodegroup.amazonaws.com/AWSServiceRoleForAmazonEKSNodegroup',
+            'arn:aws:iam::ACCOUNT:role/notes-api-cluster',
             'arn:aws:iam::ACCOUNT:role/notes-api-node',
           ],
         },
-        { Effect: 'Allow', Action: 'iam:ListAttachedRolePolicies', Resource: 'arn:aws:iam::ACCOUNT:role/notes-api-node' },
+        {
+          Effect: 'Allow',
+          Action: 'iam:ListAttachedRolePolicies',
+          Resource: ['arn:aws:iam::ACCOUNT:role/notes-api-cluster', 'arn:aws:iam::ACCOUNT:role/notes-api-node'],
+        },
         {
           Effect: 'Allow',
           Action: 'eks:CreateCluster',

@@ -313,18 +313,21 @@ Resources:
                 Condition:
                   StringEquals:
                     iam:PassedToService: eks.amazonaws.com
-              # Before EKS creates nodes, it looks at two roles with the rights of this role: its own service role, which must
-              # exist, and the role of the nodes. Without the second one, the first real run failed. Only reading.
+              # Before EKS creates nodes, it looks at three roles with the rights of this role: its own service role, which must
+              # exist, and the roles of the cluster and the nodes. Without these, the first two real runs failed. Only reading.
               - Effect: Allow
                 Action: iam:GetRole
                 Resource:
                   - !Sub "arn:aws:iam::${AWS::AccountId}:role/aws-service-role/eks-nodegroup.amazonaws.com/AWSServiceRoleForAmazonEKSNodegroup"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/${ClusterRole}"
                   - !Sub "arn:aws:iam::${AWS::AccountId}:role/${NodeRole}"
               # A precaution: AWS does not document that EKS needs this to create nodes, but others list it, and each failed run
-              # costs money. It only reads the names of the policies of this one role.
+              # costs money. It only reads the names of the policies of these two roles.
               - Effect: Allow
                 Action: iam:ListAttachedRolePolicies
-                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/${NodeRole}"
+                Resource:
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/${ClusterRole}"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/${NodeRole}"
               # Not with administrator rights for whoever creates it, so this role cannot get into the cluster.
               - Effect: Allow
                 Action: eks:CreateCluster
