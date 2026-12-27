@@ -84,18 +84,19 @@ Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 
 | Workflow | What it does |
 |---|---|
-| `up` | Creates the environment for **1 hour**, checks it, waits, and removes it. The hour starts before creating, which should take about 15 minutes. If creating or checking fails, it removes what it created and stays red. It refuses if anything exists already, so running it again never extends the time |
+| `up` | Creates the environment for **1 hour**, checks it, waits, and removes it. The hour starts before creating, which takes about 12 minutes. If creating or checking fails, it removes what it created and stays red. It refuses if anything exists already, so running it again never extends the time |
 | `verify-environment` | Checks that the cluster, both nodes and the database are ready and closed, and compares AWS with what should exist. It only reads, and cannot connect to the database |
-| `down` | Removes everything, then asks AWS whether anything is left. Green means that nothing is. It should take about 12 minutes. It stops trying after 43, or earlier if trying again does not help |
+| `down` | Removes everything, then asks AWS whether anything is left. Green means that nothing is. It takes about 12 minutes. It stops trying after 43, or earlier if trying again does not help |
 | `remove-expired` | The backup, scheduled every 30 minutes. Removes the environment when its hour is over |
 
 **`up` runs for over an hour.** Its job `wait` sleeps until 1 minute after the hour, then its job `remove` removes
-the environment. The run is green only if the removal worked too. So the environment exists about 15 minutes
-longer than 1 hour.
+the environment. The run is green only if the removal worked too. So the environment exists a little more
+than 10 minutes longer than 1 hour.
 
-**How long it takes.** Measured in the first two real runs, which both stopped before the nodes: the cluster 8 minutes, the database
-5 at the same time, and removing both without nodes 3. Still estimates: the nodes, creating everything (about 15 minutes),
-and removing with nodes (about 12).
+**How long it takes.** Measured in the first complete run. AWS can be slower or faster. The whole run took 1 hour and 14 minutes.
+
+- **Creating, 12 minutes:** the cluster 8, then the nodes 2 and a half. The database takes 5, at the same time as the cluster.
+- **Removing, 12 minutes:** the nodes 8, then the cluster 2 and a half. The database takes 2, at the same time as the nodes.
 
 **If creating fails or takes more than 25 minutes,** `up` removes everything at once and is red. If it cannot, it still
 waits for the hour, and `remove` tries again. The run stays red then, also if `remove` is green.
