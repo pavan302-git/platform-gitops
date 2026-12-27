@@ -1,17 +1,19 @@
 // Installs everything in cluster/ in the new cluster, and tests notes-api through the gateway. Only the workflows run it:
 // node scripts/deploy.js deploy|check
 // It never removes anything: if it fails, the environment stays until its hour is over, so that a human can look at it.
+// Trying again means "down" and then "up": GitHub cannot repeat one job while "wait" still runs, and after it "remove" has removed everything.
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { parse } from 'yaml';
 import { read } from './check-charts.js';
 import { imageOf, render } from './charts.js';
 import { createAws } from './check-foundation.js';
+import { namesToHide } from './environment.js';
+import { checkImage, readVersion } from './version.js';
 
 const MINUTE = 60_000;
 const NAME = 'notes-api'; // of the cluster, the database, the registry and the application
@@ -24,23 +26,27 @@ const PORT = 18080;
 const APPLICATIONS = ['external-secrets', 'envoy-gateway', NAME];
 const PLACES = ['argocd', 'external-secrets', 'envoy-gateway-system', NAME];
 
+// GitHub hides a private value only where it appears as a whole. So it must go before a text is cut. Kubernetes cuts long messages
+// too, so a beginning of the account number at the very end goes as well. Dots can follow it.
+function hide(text, env) {
+  const account = env.AWS_ACCOUNT_ID ?? '';
+  let hidden = text;
+  for (const value of [account, ...namesToHide(env.TF_VAR_reader_arn)].filter(Boolean)) hidden = hidden.replaceAll(value, '***');
+  for (let length = account.length - 1; length >= 4; length -= 1) {
+    const [, before] = new RegExp(`^([^]*)${account.slice(0, length)}\\W*$`).exec(hidden) ?? [];
+    if (before !== undefined) return `${before}***`;
+  }
+  return hidden;
+}
+
 // One line for the public log. Messages come from the cluster: a line in them must not become a command for GitHub, and
 // an address of a database could have a password in it.
-export function safe(text, length = 400) {
-  return String(text ?? '').replace(/\b(\w+:\/\/)[^\s/@]*@/g, '$1***@').replace(/[\p{Cc}\s]+/gu, ' ').replaceAll('::', ': :').replaceAll('##[', '## [').trim().slice(0, length);
+export function safe(text, length = 400, env = process.env) {
+  return hide(String(text ?? ''), env).replace(/\b(\w+:\/\/)[^\s/@]*@/g, '$1***@').replace(/[\p{Cc}\s]+/gu, ' ').replaceAll('::', ': :').replaceAll('##[', '## [').trim().slice(0, length);
 }
 
 // kubectl first repeats the same problem several times, and says it for people at the end.
 const lastLine = (text) => safe((text ?? '').trim().split('\n').at(-1));
-
-export function readVersion(text = readFileSync(new URL('../cluster/notes-api/version.yaml', import.meta.url), 'utf8')) {
-  const { version } = parse(text) ?? {};
-  if (typeof version !== 'string' || !/^[0-9a-f]{40}$/.test(version)) throw new Error('the version in cluster/notes-api/version.yaml is not a full commit id of 40 characters');
-  if (/^0+$/.test(version)) {
-    throw new Error('nobody has chosen a version of notes-api yet: cluster/notes-api/version.yaml has only zeros. See "Choose the version" in README.md');
-  }
-  return version;
-}
 
 // Runs kubectl in the image that .github/tools/Dockerfile pins. The key for the cluster is in a file that only this user can read,
 // never in a command line, and is renewed before it ends.
@@ -77,11 +83,31 @@ export function createKubectl(aws, { run = spawnSync, start = spawn, clock = () 
     return stdout;
   };
   // Leads from this machine to the gateway. Nothing in the cluster can be reached from the internet.
+  // problem: why it has ended, or undefined while it runs. close: comes back only when nothing of it runs any more.
+  let tunnels = 0;
   kubectl.tunnel = () => {
     signIn();
-    return start('docker', command(['port-forward', '--address', '127.0.0.1', '--namespace', 'envoy-gateway-system', 'service/gateway', `${PORT}:80`]), {
-      stdio: ['ignore', 'ignore', 'pipe'],
+    tunnels += 1;
+    const name = `notes-api-tunnel-${process.pid}-${tunnels}`;
+    const [first, ...others] = command(['port-forward', '--address', '127.0.0.1', '--namespace', 'envoy-gateway-system', 'service/gateway', `${PORT}:80`]);
+    const child = start('docker', [first, '--name', name, ...others], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let ended;
+    let complaint = '';
+    child.stderr.on('data', (part) => { complaint = lastLine(String(part)) || complaint; });
+    const end = new Promise((resolve) => {
+      const finish = (reason) => { ended ??= reason; resolve(); };
+      child.on('error', (error) => finish(safe(error.message))).on('close', (code) => finish(`it ended with code ${code}`));
     });
+    return {
+      complaint: () => complaint,
+      problem: () => ended,
+      async close() {
+        if (ended === undefined) child.kill('SIGKILL');
+        await end;
+        // Always: the container can live on when the command that started it has ended. It would keep the port.
+        run('docker', ['rm', '--force', name], { stdio: 'ignore', timeout: 30_000 });
+      },
+    };
   };
   kubectl.close = () => rmSync(folder, { recursive: true, force: true });
   return kubectl;
@@ -151,7 +177,7 @@ export function stateOf(application) {
     done, broken: ['Failed', 'Error'].includes(operation?.phase),
     text: safe([
       `${sync?.status ?? 'unknown'}, ${health?.status ?? 'unknown'}, ${operation?.phase ?? 'not started'}`,
-      ...(done ? [] : [operation?.message, ...conditions.map(({ message }) => message)]),
+      ...(done ? [] : [operation?.message, health?.message, ...conditions.map(({ message }) => message)]),
     ].filter(Boolean).join('. ')),
   };
 }
@@ -194,13 +220,7 @@ export function createDeploy({
 
   // Before anything is installed: what a human must correct, and what differs in every environment.
   function readSettings(tag) {
-    try {
-      const { imageDetails } = aws('ecr', 'describe-images', '--repository-name', NAME, '--image-ids', `imageTag=${tag}`);
-      if (imageDetails?.length !== 1) throw new Error('could not check: AWS gave no image');
-    } catch (error) {
-      if (error.code !== 'ImageNotFoundException') throw error;
-      throw new Error(`the registry has no image with the tag ${tag}. It keeps only the 10 newest. See "Choose the version" in README.md`);
-    }
+    checkImage(aws, tag);
     const [database] = aws('rds', 'describe-db-instances', '--db-instance-identifier', NAME).DBInstances ?? [];
     const databaseHost = database?.Endpoint?.Address;
     // The address of a secret ends in its name and 7 characters that AWS adds.
@@ -218,20 +238,43 @@ export function createDeploy({
     };
   });
 
-  async function testThroughTunnel() {
-    const tunnel = kubectl.tunnel();
-    let ended;
-    let complaint = '';
-    tunnel.stderr.on('data', (part) => { complaint = lastLine(String(part)) || complaint; });
-    tunnel.on('error', (error) => { ended = error.message; }).on('exit', (code) => { ended ??= `it ended with code ${code}`; });
-    try {
-      for (const limit = Math.min(clock() + MINUTE, UNTIL.test); ;) {
-        // "/" never reaches the app, so it does not count for the limit.
-        const answer = ended === undefined && await send('GET', '/').catch((error) => error);
-        if (answer.status) break;
-        if (ended !== undefined || clock() >= limit) throw new Error(`no tunnel to the gateway: ${ended ?? safe(answer.message)}. ${complaint}`);
-        await sleep(1000);
+  const isProgrammed = () => {
+    const [gateway] = list('gateways.gateway.networking.k8s.io', '--namespace', NAME);
+    const programmed = conditionOf(gateway, 'Programmed');
+    return { done: programmed?.status === 'True', text: `the gateway is not ready. ${safe(programmed?.message)}`.trim() };
+  };
+
+  // Right after the start, Kubernetes can refuse a tunnel although the gateway is ready. So another one is opened until the limit,
+  // and never two at once. Returns one that has let a request through.
+  async function openTunnel() {
+    const limit = Math.min(clock() + 2 * MINUTE, UNTIL.test);
+    for (;;) {
+      let reason;
+      let tunnel;
+      try {
+        tunnel = kubectl.tunnel();
+        const enough = Math.min(clock() + 15_000, limit);
+        do {
+          await sleep(1000);
+          if (tunnel.problem() !== undefined) break;
+          // "/" never reaches the app, so it does not count for the limit.
+          const answer = await send('GET', '/').catch((error) => error);
+          if (answer.status) return tunnel;
+          reason = safe(answer.message);
+        } while (clock() < enough);
+        reason = [tunnel.problem() ?? reason, tunnel.complaint()].filter(Boolean).join('. ');
+      } catch (error) {
+        reason = safe(error.message);
       }
+      await tunnel?.close();
+      if (clock() + 5000 >= limit) throw new Error(`no tunnel to the gateway: ${reason}`);
+      await sleep(5000);
+    }
+  }
+
+  async function testThroughTunnel() {
+    const tunnel = await openTunnel();
+    try {
       const abort = new AbortController();
       try {
         await Promise.race([
@@ -242,7 +285,7 @@ export function createDeploy({
         abort.abort();
       }
     } finally {
-      tunnel.kill('SIGTERM');
+      await tunnel.close();
     }
   }
 
@@ -308,6 +351,7 @@ export function createDeploy({
     const running = list('pods', '--namespace', NAME, '--selector', `app.kubernetes.io/name=${NAME}`).map(({ spec }) => spec.containers[0].image);
     if (!running.includes(`${settings.registry}:${tag}`)) throw new Error(`another version runs, not ${tag}: main has changed since this run started`);
     log(`notes-api runs, in the version ${tag}.`);
+    await until(UNTIL.app, 'the gateway', isProgrammed);
 
     await testThroughTunnel();
     log('The test through the gateway passed.');
@@ -327,13 +371,13 @@ export function createDeploy({
     await until(clock() + MINUTE, 'the app or the gateway is not ready, or deploy still runs. It', () => {
       const applications = list('applications.argoproj.io', '--namespace', 'argocd');
       const pods = list('pods', '--namespace', NAME, '--selector', `app.kubernetes.io/name=${NAME}`);
-      const [gateway] = list('gateways.gateway.networking.k8s.io', '--namespace', NAME);
+      const gateway = isProgrammed();
       const ready = pods.filter((pod) => conditionOf(pod, 'Ready')?.status === 'True').length;
       const problems = [
         ...APPLICATIONS.map((name) => ({ name, ...stateOf(applications.find(({ metadata }) => metadata.name === name)) }))
           .filter(({ done }) => !done).map(({ name, text }) => `${name} is ${text}`),
         ...(ready >= 2 ? [] : [`${ready} copies of notes-api are ready, not 2`]),
-        ...(conditionOf(gateway, 'Programmed')?.status === 'True' ? [] : ['the gateway is not ready']),
+        ...(gateway.done ? [] : [gateway.text]),
       ];
       return { done: problems.length === 0, text: problems.join('; ') };
     });

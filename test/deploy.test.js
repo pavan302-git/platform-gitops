@@ -4,7 +4,10 @@ import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
-import { ask, createDeploy, createKubectl, isRunning, readVersion, safe, stateOf, testGateway, UNTIL } from '../scripts/deploy.js';
+import { render } from '../scripts/charts.js';
+import { read } from '../scripts/check-charts.js';
+import { ask, createDeploy, createKubectl, isRunning, safe, stateOf, testGateway, UNTIL } from '../scripts/deploy.js';
+import { checkImage, readVersion } from '../scripts/version.js';
 
 const MINUTE = 60_000;
 const TAG = 'a1'.repeat(20);
@@ -13,12 +16,13 @@ const refusal = (code) => Object.assign(new Error(`could not check: An error occ
 const items = (list) => JSON.stringify({ items: list });
 const pod = (name, namespace, status, image = `ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api:${TAG}`) =>
   ({ metadata: { name, namespace }, spec: { containers: [{ image }] }, status });
+const gateway = (status, message) => [{ metadata: { name: 'notes-api' }, status: { conditions: [{ type: 'Accepted', status: 'True' }, { type: 'Programmed', status, message }] } }];
 const READY = { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] };
 
 // states: what Argo CD says about an application, once it is installed. answers: what else the cluster says, by kind.
 // refuses: a kubectl command that fails, as often as the number says. Time only passes while the script sleeps.
-function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image = {}, tunnel = {}, send, test: through = async () => {}, version = () => TAG } = {}) {
-  const world = { time: 0, applied: [], asked: [], logs: [], killed: [], tested: 0 };
+function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image = {}, tunnels = [], send, test: through = async () => {}, version = () => TAG } = {}) {
+  const world = { time: 0, applied: [], asked: [], logs: [], open: 0, opened: [], tested: 0 };
   const installed = new Set();
   const aws = (service, command, ...args) => {
     world.asked.push([service, command, ...args].join(' '));
@@ -45,9 +49,19 @@ function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image
     if (args[0] === 'logs') return answers.logs ?? '';
     const [, kind] = args;
     if (kind === 'applications.argoproj.io') return items([...installed].map((app) => ({ metadata: { name: app }, status: states[app] ?? GREEN })));
-    return items(answers[kind] ?? { pods: [pod('app-1', 'notes-api', READY), pod('app-2', 'notes-api', READY)] }[kind] ?? []);
+    const normal = { pods: [pod('app-1', 'notes-api', READY), pod('app-2', 'notes-api', READY)], 'gateways.gateway.networking.k8s.io': gateway('True') };
+    const answer = answers[kind] ?? normal[kind] ?? [];
+    return items(typeof answer === 'function' ? answer(world) : answer);
   };
-  kubectl.tunnel = () => Object.assign(new EventEmitter(), { stderr: new EventEmitter(), kill: (signal) => world.killed.push(signal) }, tunnel);
+  // tunnels: why the first ones end at once, in their order. All others work.
+  kubectl.tunnel = () => {
+    const problem = tunnels[world.opened.length];
+    world.opened.push(world.time);
+    if (problem instanceof Error) throw problem;
+    world.open += 1;
+    assert.equal(world.open, 1, 'never two at once: they use the same port');
+    return { problem: () => problem && 'it ended with code 1', complaint: () => problem ?? '', close: async () => { world.open -= 1; } };
+  };
   const applications = ['external-secrets', 'envoy-gateway', 'notes-api'].map((name) => JSON.stringify({ kind: 'Application', metadata: { name } }));
   const operations = createDeploy({
     account: 'ACCOUNT', aws, kubectl, version,
@@ -70,7 +84,7 @@ test('deploy installs in the right order and tests through the gateway', async (
   ]);
   assert.deepEqual(world.settings, { registry: 'ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api', databaseHost: 'DATABASE', databaseSecret: 'rds!db-some-id' });
   assert.match(world.asked[0], new RegExp(`^ecr describe-images --repository-name notes-api --image-ids imageTag=${TAG}$`));
-  assert.deepEqual([world.tested, world.killed], [1, ['SIGTERM']]);
+  assert.deepEqual([world.tested, world.opened.length, world.open], [1, 1, 0]);
   assert.match(log(), /The test through the gateway passed/);
   assert.ok(world.asked.every((command) => !/secret/i.test(command)), 'nothing asks the cluster for a secret');
 });
@@ -79,7 +93,7 @@ test('deploy refuses at once if nobody has chosen a version', async () => {
   const text = (version) => `version: "${version}"\n`;
   assert.equal(readVersion(text(TAG)), TAG);
   assert.throws(() => readVersion(text('0'.repeat(40))), /nobody has chosen a version/);
-  for (const wrong of [text('main'), text('a1b2c3'), 'version: 1\n', '', text(TAG.toUpperCase())]) assert.throws(() => readVersion(wrong), /not a full commit id/, wrong);
+  for (const wrong of [text('main'), text('a1b2c3'), 'version: 1\n', '', text(TAG.toUpperCase()), `# ${text(TAG)}`, text(TAG) + text(TAG)]) assert.throws(() => readVersion(wrong), /not a full commit id/, wrong);
   const { deploy, world } = pretend({ version: () => readVersion(text('0'.repeat(40))) });
   await assert.rejects(deploy(), /nobody has chosen a version.*README/);
   assert.deepEqual([world.applied, world.time], [[], 0]);
@@ -90,6 +104,7 @@ test('deploy names the version that the registry no longer has', async () => {
   await assert.rejects(deploy(), new RegExp(`the registry has no image with the tag ${TAG}`));
   assert.deepEqual(world.applied, []);
   await assert.rejects(pretend({ image: refusal('AccessDeniedException') }).deploy(), /AccessDeniedException/);
+  for (const answer of [{}, { imageDetails: [] }]) assert.throws(() => checkImage(() => answer, TAG), /could not check: AWS gave no image/);
   for (const database of [{ Endpoint: undefined }, { MasterUserSecret: undefined }]) await assert.rejects(pretend({ database }).deploy(), /does not say where the database/);
 });
 
@@ -112,14 +127,33 @@ test('failed migrations end deploy at once, with the reason, and no request is m
 });
 
 test('a password that does not arrive ends deploy at the limit, with the reason', async () => {
+  // The form that Argo CD 3.6.7 gives with controller.resource.health.persist: controller/health.go, controller/appcontroller.go
+  // and gitops-engine/pkg/sync/sync_context.go. Without that setting, the resources have no health. The next test checks it.
+  const parts = { group: 'external-secrets.io', version: 'v1', namespace: 'notes-api' };
   const waiting = {
-    sync: { status: 'OutOfSync' }, health: { status: 'Degraded' }, operationState: { phase: 'Running', message: 'waiting for ExternalSecret/database' },
-    resources: [{ kind: 'ExternalSecret', name: 'database', health: { status: 'Degraded', message: 'could not get secret: AccessDenied' } }],
+    sync: { status: 'OutOfSync' }, health: { status: 'Degraded', message: 'Caused by external-secrets.io/ExternalSecret:notes-api/database' },
+    operationState: {
+      phase: 'Running', message: 'one or more synchronization tasks completed unsuccessfully. Retrying attempt #1 at 2026-01-31T12:10:00Z.',
+      syncResult: { resources: [{ ...parts, kind: 'ExternalSecret', name: 'database', status: 'Synced', hookPhase: 'Failed', syncPhase: 'Sync', message: 'could not get secret data from provider' }] },
+    },
+    resources: [
+      { ...parts, kind: 'SecretStore', name: 'aws', status: 'Synced', health: { status: 'Healthy', message: 'store validated' } },
+      { ...parts, kind: 'ExternalSecret', name: 'database', status: 'Synced', health: { status: 'Degraded', message: 'could not get secret: AccessDenied' } },
+      { version: 'v1', kind: 'Service', namespace: 'notes-api', name: 'notes-api', status: 'OutOfSync' },
+    ],
   };
   const { deploy, world, log } = pretend({ states: { 'notes-api': waiting } });
   await assert.rejects(deploy(), /notes-api took too long: notes-api is OutOfSync, Degraded, Running/);
   assert.ok(world.time > UNTIL.tools && world.time <= UNTIL.app, `${world.time}`);
   assert.match(log(), /ExternalSecret database is Degraded: could not get secret: AccessDenied/);
+  assert.match(log(), /ExternalSecret database: could not get secret data from provider/);
+  assert.match(log(), /Caused by external-secrets\.io\/ExternalSecret:notes-api\/database/);
+  assert.doesNotMatch(log(), /SecretStore|Service/);
+});
+
+test('Argo CD writes the health of each part into the application, where the diagnosis looks for it', () => {
+  const settings = read(render('argo-cd')).find(({ kind, metadata }) => kind === 'ConfigMap' && metadata.name === 'argocd-cmd-params-cm');
+  assert.equal(settings.data['controller.resource.health.persist'], 'true');
 });
 
 test('deploy names pods that do not start, and the last warnings', async () => {
@@ -156,7 +190,7 @@ test('deploy also ends when the diagnosis gets no answer, or when there is no ti
 test('a cluster that refuses GitHub at first is asked again, but not for ever', async () => {
   const { deploy, world } = pretend({ refuses: { apply: 3 } });
   await deploy();
-  assert.equal(world.time, 30_000);
+  assert.equal(world.time, 30_000 + 1000); // and 1 second for the tunnel
   const never = pretend({ refuses: { apply: Infinity } });
   await assert.rejects(never.deploy(), /installing the namespaces and the quotas took too long: could not check.*Unauthorized/);
   assert.ok(never.world.time <= UNTIL.argo);
@@ -186,18 +220,41 @@ test('a workload runs only when its newest version is ready', () => {
   assert.ok(!isRunning({ kind: 'Job', status: { failed: 1 } }));
 });
 
-test('without a tunnel deploy is red, and the tunnel is always closed', async () => {
+test('deploy waits for the gateway, and is red if it never gets ready', async () => {
+  const late = pretend({ answers: { 'gateways.gateway.networking.k8s.io': ({ time }) => gateway(time >= 30_000 ? 'True' : 'False') } });
+  await late.deploy();
+  assert.deepEqual([late.world.opened.length, late.world.tested], [1, 1]);
+  assert.ok(late.world.opened[0] >= 30_000, 'no tunnel before the gateway is ready');
+  for (const [answer, expected] of [[gateway('False', 'No addresses have been assigned'), /the gateway took too long: the gateway is not ready\. No addresses/], [[], /the gateway took too long/]]) {
+    const { deploy, world } = pretend({ answers: { 'gateways.gateway.networking.k8s.io': answer } });
+    await assert.rejects(deploy(), expected);
+    assert.deepEqual([world.opened, world.time <= UNTIL.app], [[], true]);
+  }
+});
+
+test('a tunnel that breaks is opened again', async () => {
+  const { deploy, world } = pretend({ tunnels: ['error: unable to forward port because pod is not running', new Error('could not check: AWS')] });
+  await deploy();
+  assert.deepEqual([world.opened.length, world.open, world.tested], [3, 0, 1]);
+  // One that runs but lets nothing through is replaced too.
+  const silent = pretend({ send: async () => { if (silent.world.opened.length < 2) throw new Error('socket hang up'); return { status: 404, text: '' }; } });
+  await silent.deploy();
+  assert.deepEqual([silent.world.opened.length, silent.world.open], [2, 0]);
+});
+
+test('a tunnel that never works makes deploy red, with what kubectl said last, and none stays open', async () => {
+  const broken = pretend({ tunnels: Array(99).fill('error: lost connection to pod') });
+  await assert.rejects(broken.deploy(), /no tunnel to the gateway: it ended with code 1\. error: lost connection to pod/);
+  assert.ok(broken.world.opened.length > 5 && broken.world.opened.length < 30, `${broken.world.opened.length}`);
+  assert.ok(broken.world.time > MINUTE && broken.world.time <= 2 * MINUTE);
+
   const refused = pretend({ send: async () => { throw new Error('connect ECONNREFUSED'); } });
   await assert.rejects(refused.deploy(), /no tunnel to the gateway: connect ECONNREFUSED/);
-  assert.deepEqual([refused.world.killed, refused.world.tested], [['SIGTERM'], 0]);
-
-  const tunnel = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), kill() {} });
-  tunnel.on = (name, react) => { if (name === 'exit') react(1); return tunnel; };
-  await assert.rejects(pretend({ tunnel }).deploy(), /no tunnel to the gateway: it ended with code 1/);
+  assert.deepEqual([broken.world.open, refused.world.open, refused.world.tested], [0, 0, 0]);
 
   const failing = pretend({ test: async () => { throw new Error('the test through the gateway failed: x'); } });
   await assert.rejects(failing.deploy(), /the test through the gateway failed: x/);
-  assert.deepEqual(failing.world.killed, ['SIGTERM']);
+  assert.equal(failing.world.open, 0);
 });
 
 // A gateway like ours: only /notes, it tidies up paths, and it adds the address of the client. Behind it, an app like ours.
@@ -274,6 +331,28 @@ test('the log contains no password, and no line that GitHub takes for a command'
   assert.equal(safe(undefined), '');
 });
 
+test('private values disappear before a text is cut, so that no part of them is left', () => {
+  const account = '1234'.repeat(3);
+  const env = { AWS_ACCOUNT_ID: account, TF_VAR_reader_arn: `arn:aws:iam::${account}:role/some/path/a-human` };
+  const image = `Back-off pulling image "${account}.dkr.ecr.us-east-2.amazonaws.com/notes-api"`;
+  const entry = `access-entry/notes-api/role/${account}/a-human/1 some/path/a-human`;
+  for (let length = 1; length <= image.length; length += 1) assert.doesNotMatch(safe(image, length, env), /1234/, `${length}`);
+  for (let length = 1; length <= entry.length; length += 1) assert.doesNotMatch(safe(entry, length, env), /1234|human|some/, `${length}`);
+  assert.equal(safe(entry, 400, env), 'access-entry/notes-api/role/***/***/1 ***');
+  // Kubernetes has cut it already, in the middle of the number.
+  for (const end of ['', '...', '... ']) assert.equal(safe(`pulling ${account.slice(0, 7)}${end}`, 400, env), 'pulling ***');
+  assert.equal(safe('code 137, 12 pods', 400, env), 'code 137, 12 pods');
+  assert.equal(safe('a', 400, {}), 'a');
+  // The environment of the process counts, without a word about it.
+  const before = process.env.AWS_ACCOUNT_ID;
+  process.env.AWS_ACCOUNT_ID = account;
+  try {
+    assert.equal(stateOf({ status: { operationState: { message: `${'x'.repeat(380)} ${account}` } } }).text.includes('1234'), false);
+  } finally {
+    if (before === undefined) delete process.env.AWS_ACCOUNT_ID; else process.env.AWS_ACCOUNT_ID = before;
+  }
+});
+
 test('the key for the cluster is only in a private file, is renewed in time, and disappears', () => {
   const calls = [];
   const asked = [];
@@ -289,7 +368,8 @@ test('the key for the cluster is only in a private file, is renewed in time, and
     mount = /type=bind,src=(.*),dst=\/kube,readonly/.exec(args.join(' '))[1];
     return answer;
   };
-  const kubectl = createKubectl(aws, { run, start: run, clock: () => time });
+  const start = (...args) => { run(...args); return Object.assign(new EventEmitter(), { stderr: new EventEmitter() }); };
+  const kubectl = createKubectl(aws, { run, start, clock: () => time });
   kubectl(['get', 'pods'], { timeout: 1000.7 });
   assert.match(calls[0].line, /^docker run --rm --init .*--cap-drop ALL .*kubectl:v1\.36\.\d+@sha256:[0-9a-f]{64} --kubeconfig \/kube\/config --request-timeout=30s get pods$/);
   assert.equal(calls[0].options.timeout, 1000);
@@ -301,7 +381,7 @@ test('the key for the cluster is only in a private file, is renewed in time, and
   assert.equal(asked.length, 2);
   time = 11 * MINUTE;
   kubectl.tunnel();
-  assert.match(calls.at(-1).line, /port-forward --address 127\.0\.0\.1 --namespace envoy-gateway-system service\/gateway 18080:80$/);
+  assert.match(calls.at(-1).line, /^docker run --name notes-api-tunnel-\d+-1 --rm .* port-forward --address 127\.0\.0\.1 --namespace envoy-gateway-system service\/gateway 18080:80$/);
   assert.equal(JSON.parse(readFileSync(config, 'utf8')).users[0].user.token, 'made-up-3');
   assert.ok(calls.every(({ line }) => !line.includes('made-up')));
 
@@ -316,13 +396,34 @@ test('the key for the cluster is only in a private file, is renewed in time, and
   without.close();
 });
 
+test('closing a tunnel waits for its end, and always removes its container', { timeout: 60_000 }, async () => {
+  const aws = (...args) => (args[1] === 'get-token' ? { status: { token: 'made-up' } } : { cluster: { endpoint: 'https://ENDPOINT', certificateAuthority: { data: 'Q0E=' } } });
+  const prepare = () => {
+    const seen = [];
+    const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), kill(signal) { seen.push(signal); setImmediate(() => { seen.push('end'); child.emit('close', 0); }); } });
+    const kubectl = createKubectl(aws, { start: () => child, run: (command, args) => { seen.push([command, ...args].join(' ').replace(/\d+-1$/, 'N')); return { status: 0 }; } });
+    return { seen, child, kubectl, tunnel: kubectl.tunnel() };
+  };
+  const normal = prepare();
+  normal.child.stderr.emit('data', 'E1 repeated\nerror: lost connection to pod\n');
+  assert.deepEqual([normal.tunnel.problem(), normal.tunnel.complaint()], [undefined, 'error: lost connection to pod']);
+  await normal.tunnel.close();
+  assert.deepEqual(normal.seen, ['SIGKILL', 'end', 'docker rm --force notes-api-tunnel-N']);
+
+  const over = prepare();
+  over.child.emit('close', 1);
+  assert.equal(over.tunnel.problem(), 'it ended with code 1');
+  await over.tunnel.close();
+  assert.deepEqual(over.seen, ['docker rm --force notes-api-tunnel-N']);
+  [normal, over].forEach(({ kubectl }) => kubectl.close());
+});
+
 test('the limits leave time for the diagnosis, before GitHub stops the job after 20 minutes', () => {
   const { argo, tools, app, test: through, diagnosis } = UNTIL;
   assert.ok(argo < tools && tools < app && app < through && through + MINUTE < diagnosis && diagnosis <= 18 * MINUTE);
 });
 
 test('verify-environment checks the app and the gateway, and only reads', async () => {
-  const gateway = (status) => [{ metadata: { name: 'notes-api' }, status: { conditions: [{ type: 'Programmed', status }] } }];
   const prepare = (options) => {
     const each = pretend(options);
     ['external-secrets', 'envoy-gateway', 'notes-api'].forEach((name) => each.installed.add(name));
@@ -333,7 +434,7 @@ test('verify-environment checks the app and the gateway, and only reads', async 
   assert.ok(green.world.asked.every((command) => /^get (applications\.argoproj\.io|pods|gateways\.gateway\.networking\.k8s\.io) /.test(command)));
   for (const [options, expected] of [
     [{ answers: { 'gateways.gateway.networking.k8s.io': gateway('False') } }, /the gateway is not ready/],
-    [{ answers: {} }, /the gateway is not ready/],
+    [{ answers: { 'gateways.gateway.networking.k8s.io': [] } }, /the gateway is not ready/],
     [{ answers: { pods: [pod('app-1', 'notes-api', READY)], 'gateways.gateway.networking.k8s.io': gateway('True') } }, /1 copies of notes-api are ready, not 2/],
     [{ states: { 'notes-api': { ...GREEN, health: { status: 'Degraded' } } }, answers: { 'gateways.gateway.networking.k8s.io': gateway('True') } }, /notes-api is Synced, Degraded/],
     [{ refuses: { pods: Infinity } }, /could not check/],

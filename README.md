@@ -89,7 +89,7 @@ Argo CD and the gateway, but no secrets, and you cannot change anything. Without
 ## Choose the version
 
 `cluster/notes-api/version.yaml` says which version of notes-api runs. It is the full commit id, 40 characters, of a commit on `main` of
-`notes-api`. As long as it has only zeros, `deploy` refuses.
+`notes-api`. As long as it has only zeros, `up` refuses, before it creates anything. It also refuses if the registry does not have that image.
 
 1. In `notes-api`, open Actions, the newest green run of `verify` on `main`, and its job `publish`: it uploaded the image. Or open ECR
    in the AWS console, in us-east-2, the repository `notes-api`: the tag of the image is the commit id. It must contain ticket 008,
@@ -114,7 +114,7 @@ Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 
 | Workflow | What it does |
 |---|---|
-| `up` | Creates the environment for **1 hour**, checks it, installs notes-api, waits, and removes it. The hour starts before creating, which takes about 12 minutes. If creating or checking fails, it removes what it created and stays red. If only installing fails, the environment stays, so that you can look at it. It refuses if anything exists already, so running it again never extends the time |
+| `up` | Creates the environment for **1 hour**, checks it, installs notes-api, waits, and removes it. The hour starts before creating, which takes about 12 minutes. If creating or checking fails, it removes what it created and stays red. If only installing fails, the environment stays, so that you can look at it. It refuses if anything exists already, or if the chosen version has no image, so running it again never extends the time |
 | `verify-environment` | Checks that the cluster, both nodes and the database are ready and closed, compares AWS with what should exist, and checks that notes-api and the gateway are ready. It only reads, and cannot connect to the database |
 | `down` | Removes everything, then asks AWS whether anything is left. Green means that nothing is. It takes about 12 minutes. It stops trying after 43, or earlier if trying again does not help |
 | `remove-expired` | The backup, scheduled every 30 minutes. Removes the environment when its hour is over |
@@ -198,11 +198,14 @@ start it again.
   message says "what it created is removed", nothing is left. Otherwise see "AWS still has" below. Ask for a higher quota in Service Quotas, and wait for the answer.
 - **"AccessDenied" or "is not authorized to perform":** the message names the missing right. First check that the stack
   has the template from `main`: merging does not update it. If it has, `aws/foundation.yaml` needs a change.
+- **"up refuses: nobody has chosen a version" or "... the registry has no image with the tag":** nothing was created. See "Choose the version".
+- **`up` is red with an error about `aws_eks_access_entry.human`:** only your own access failed, but `up` then removes everything. AWS does not
+  document whether it looks at your user or role with GitHub's rights, and GitHub has no right to read it. Delete the secret `AWS_READER_ARN`
+  and run `up` once without it. If that works, this was the reason: `aws/foundation.yaml` then needs the right that the message names.
 - **"up refuses: the GitHub secret AWS_READER_ARN ...":** nothing was created. The message says what is wrong with it. See step 6 of the setup.
 - **`deploy` is red:** the last line says what failed. Above it are the state in Argo CD, the pods that are not ready, the last warnings, and the
-  log of the migrations. The environment stays, so look at it, and run `down` when you are done. "Re-run failed jobs" tries
-  `deploy` again, if the hour is not over.
-  - **"nobody has chosen a version" or "the registry has no image with the tag":** see "Choose the version". Then run `down`, and `up` again.
+  log of the migrations. The environment stays, so look at it. To try again, run `down`, wait until it is green, correct the reason, and start
+  `up`. "Re-run failed jobs" does **not** help: GitHub offers it only when the whole run is over, and then `remove` has removed the cluster.
   - **The migrations failed:** no new version of notes-api was started. The log says why. Correct it in `notes-api`, and choose the new version.
   - **`ExternalSecret database` or `SecretStore aws` is not healthy:** the password did not arrive. "AccessDenied" means that the role
     `notes-api-secrets` is missing or different: update the stack.
@@ -210,8 +213,8 @@ start it again.
     `cluster/`, "Insufficient memory" too little room on the two nodes.
   - **"exceeded quota":** something in a chart asked for a load balancer or a disk. The cluster refused, as it should. Switch it off in `values.yaml`.
   - **"the test through the gateway failed" or "no tunnel to the gateway":** everything runs, but a request got the wrong answer. The message says which.
-  - **"another version runs":** `main` changed while `up` was running. Run `down`, and `up` again.
-  - **"took too long":** try again once. If it stays, the message names what was still missing.
+  - **"another version runs":** `main` changed while `up` was running. Run `down`, and then `up`.
+  - **"took too long":** the message names what was still missing. If nothing explains it, run `down` and `up` once more.
 - **`verify-environment` is red with "the app or the gateway is not ready":** `deploy` still runs, or it failed. The run of `up` says why.
 - **"terraform apply took too long":** AWS needed more than 25 minutes. `up` stopped to have time for the removal. Try again.
 - **The stack fails because the identity provider already exists:** an account can have only one for

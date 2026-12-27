@@ -5,6 +5,7 @@ import { createHash, X509Certificate } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { parse } from 'yaml';
 import { CHARTS, imageOf, KUBERNETES } from '../scripts/charts.js';
+import { readVersion } from '../scripts/version.js';
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url));
 
@@ -41,6 +42,10 @@ test('the version of Kubernetes is the same everywhere', () => {
 });
 
 test('the version of the app is a full commit id, in one place', () => {
-  assert.match(parse(read('cluster/notes-api/version.yaml').toString()).version, /^[0-9a-f]{40}$/);
+  const text = read('cluster/notes-api/version.yaml').toString();
+  assert.match(parse(text).version, /^[0-9a-f]{40}$/);
+  // scripts/version.js reads it without a package, so it must understand the file like helm does.
+  const chosen = text.replace(parse(text).version, 'a1'.repeat(20));
+  assert.equal(readVersion(chosen), parse(chosen).version);
   assert.ok(!('version' in parse(read('cluster/notes-api/values.yaml').toString())));
 });

@@ -569,7 +569,8 @@ Resources:
               - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:access-entry/notes-api/*"
               - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:addon/notes-api/*"
               - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:podidentityassociation/notes-api/*"
-          # Hand over the role that reads the password, and only to pods of EKS. This role itself cannot use it.
+          # Hand over the role that reads the password, and only to pods of EKS. This role itself cannot use it. The value of the
+          # condition is from AWS: Service Authorization Reference, Amazon EKS, the row of CreatePodIdentityAssociation.
           - Effect: Allow
             Action: iam:PassRole
             Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/${SecretsRole}"

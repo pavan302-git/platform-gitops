@@ -10,10 +10,12 @@ import { createAws } from '../scripts/check-foundation.js';
 import {
   createEnvironment, createTerraform, decide, isExpired, namesToHide, passOn, readSchedule, UNTIL, waitUntilOver,
 } from '../scripts/environment.js';
+import { readVersion } from '../scripts/version.js';
 
 const NOW = Date.parse('2026-01-31T12:00:00Z');
 const LATER = '2026-01-31T13:00:00Z'; // 1 hour ahead, what "up" writes
 const EARLIER = '2026-01-31T11:00:00Z';
+const VERSION = 'a1'.repeat(20);
 
 const BY_NAME = ['cluster', 'nodegroup', 'db-instance', 'db-subnet-group'];
 const network = [
@@ -70,7 +72,7 @@ const tagsOf = ({ expiresAt }) => Object.entries({ project: 'notes-api', layer: 
 // changes: what an answer of EKS or RDS says differently, by type. left: what is related to us in AWS.
 // broken: AWS refuses this one command.
 function pretend({
-  resources = [], state, schedule = 'active', reader, extraTags = [], now = () => NOW, clock = () => 0, changes = {}, broken,
+  resources = [], state, schedule = 'active', reader, version = () => VERSION, extraTags = [], now = () => NOW, clock = () => 0, changes = {}, broken,
   left = resources.length > 1 ? related() : nothingRelated(), ...terraformDoes
 } = {}) {
   const world = { resources, state, changes, left, commands: [], sleeps: 0, logs: [], passedOn: [] };
@@ -126,6 +128,11 @@ function pretend({
       if (world.left.oldSecrets?.includes(arn)) throw refusal('ResourceNotFoundException');
       return { ARN: arn, ...world.left.settings };
     },
+    'describe-images': (args) => {
+      assert.deepEqual(args, ['--repository-name', 'notes-api', '--image-ids', `imageTag=${VERSION}`]);
+      if (terraformDoes.image instanceof Error) throw terraformDoes.image;
+      return terraformDoes.image ?? { imageDetails: [{}] };
+    },
     'describe-scaling-activities': (args) => {
       assert.deepEqual(args, ['--auto-scaling-group-name', 'eks-1']);
       return { Activities: world.activities ?? [] };
@@ -178,7 +185,7 @@ function pretend({
     return (terraformDoes[command] ?? normal[command])(args, world);
   };
   const environment = createEnvironment({
-    account: 'ACCOUNT', aws, terraform, reader, now, clock,
+    account: 'ACCOUNT', aws, terraform, reader, version, now, clock,
     schedule: async () => { if (schedule instanceof Error) throw schedule; return schedule; },
     sleep: async (duration) => { world.sleeps += 1; terraformDoes.onSleep?.(world, duration); },
     log: (line) => world.logs.push(line),
@@ -1020,6 +1027,24 @@ test('up refuses an identity that cannot get access, before it creates anything,
     });
     assert.deepEqual([ran(), world.passedOn], [[], []], reader);
   }
+});
+
+test('up refuses before it creates anything if no version is chosen or its image is missing, and passes on nothing', async () => {
+  const zeros = () => readVersion(`version: "${'0'.repeat(40)}"\n`);
+  for (const [name, options, expected] of [
+    ['only zeros', { version: zeros }, /up refuses: nobody has chosen a version.*README/],
+    ['no such image', { image: refusal('ImageNotFoundException') }, new RegExp(`up refuses: the registry has no image with the tag ${VERSION}`)],
+    ['no answer', { image: refusal('AccessDenied') }, /up refuses: could not check.*AccessDenied/],
+    ['an empty answer', { image: {} }, /up refuses: could not check: AWS gave no image/],
+  ]) {
+    const { environment, ran, world } = pretend(options);
+    await assert.rejects(environment.up(), expected, name);
+    assert.deepEqual([ran(), world.passedOn], [[], []], name);
+  }
+  // Removing never depends on it.
+  const { environment, ran } = pretend({ resources: inAws(EARLIER), state: inState(EARLIER), version: zeros, image: refusal('AccessDenied') });
+  await environment.removeExpired();
+  assert.deepEqual(ran(), ['destroy']);
 });
 
 test('the name of the human is hidden in the log, also where AWS writes it in another form', () => {
