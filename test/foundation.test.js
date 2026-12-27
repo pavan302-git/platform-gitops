@@ -285,7 +285,7 @@ test('environment can only create, change and delete what has our tags', () => {
           Resource: ['internet-gateway', 'route-table', 'security-group', 'subnet', 'vpc'].map(anyOf),
           Condition: onlyOurs,
         },
-        // The only two rights in IAM: hand over exactly these two roles, and only to EKS. And see that one role of AWS exists.
+        // The only rights in IAM: hand over exactly these two roles, and only to EKS. The two after it only read.
         {
           Effect: 'Allow',
           Action: 'iam:PassRole',
@@ -295,8 +295,12 @@ test('environment can only create, change and delete what has our tags', () => {
         {
           Effect: 'Allow',
           Action: 'iam:GetRole',
-          Resource: 'arn:aws:iam::ACCOUNT:role/aws-service-role/eks-nodegroup.amazonaws.com/AWSServiceRoleForAmazonEKSNodegroup',
+          Resource: [
+            'arn:aws:iam::ACCOUNT:role/aws-service-role/eks-nodegroup.amazonaws.com/AWSServiceRoleForAmazonEKSNodegroup',
+            'arn:aws:iam::ACCOUNT:role/notes-api-node',
+          ],
         },
+        { Effect: 'Allow', Action: 'iam:ListAttachedRolePolicies', Resource: 'arn:aws:iam::ACCOUNT:role/notes-api-node' },
         {
           Effect: 'Allow',
           Action: 'eks:CreateCluster',
