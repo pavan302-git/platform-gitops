@@ -36,7 +36,7 @@ const broken = {
   'a gateway of another class': [(find) => { find('notes-api', 'Gateway').spec.gatewayClassName = 'other'; }, /Gateway notes-api has a class/],
   'a gateway with its own settings': [(find) => { find('notes-api', 'Gateway').spec.infrastructure = {}; }, /Gateway notes-api has its own settings/],
   'a disk': [(find, charts) => charts['argo-cd'].push({ apiVersion: 'v1', kind: 'PersistentVolumeClaim', metadata: { name: 'x' }, spec: {} }), /PersistentVolumeClaim x must not exist/],
-  'a disk of a pod': [(find) => { find('notes-api', 'Deployment').spec.template.spec.volumes.push({ name: 'x', persistentVolumeClaim: { claimName: 'x' } }); }, /asks for a disk/],
+  'a disk of a pod': [(find) => { find('notes-api', 'Rollout').spec.template.spec.volumes.push({ name: 'x', persistentVolumeClaim: { claimName: 'x' } }); }, /asks for a disk/],
   'a disk for each copy': [(find) => { find('argo-cd', 'StatefulSet').spec.volumeClaimTemplates = [{}]; }, /asks for a disk/],
 
   'a quota with room for one load balancer': [(find) => { find('base', 'ResourceQuota').spec.hard['services.loadbalancers'] = '1'; }, /argocd has no quota/],
@@ -44,30 +44,57 @@ const broken = {
   'something in another namespace': [(find) => { find('envoy-gateway', 'EnvoyProxy').metadata.namespace = 'kube-system'; }, /EnvoyProxy envoy is in kube-system/],
 
   'an image without a digest': [(find) => { container(find('external-secrets', 'Deployment')).image = 'ghcr.io/x/y:v1'; }, /uses ghcr.io\/x\/y:v1/],
-  'our image without a full commit id': [(find) => { container(find('notes-api', 'Deployment')).image = 'REGISTRY/notes-api:main'; }, /uses REGISTRY\/notes-api:main/],
+  'our image without a full commit id': [(find) => { container(find('notes-api', 'Rollout')).image = 'REGISTRY/notes-api:main'; }, /uses REGISTRY\/notes-api:main/],
   latest: [(find) => { container(find('notes-api', 'Job')).image = 'REGISTRY/notes-api:latest'; }, /uses "latest"/],
 
   'a password in git': [(find, charts) => charts['notes-api'].push({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'x' }, stringData: { a: 'b' } }), /Secret x contains data/],
-  'the address of the database in the open': [(find) => { container(find('notes-api', 'Deployment')).env[0] = { name: 'DATABASE_URL', value: 'x' }; }, /has a password in its settings/],
-  'an account number': [(find) => { container(find('notes-api', 'Deployment')).image = `${'1234'.repeat(3)}.dkr.ecr.us-east-2.amazonaws.com/x`; }, /something like an account number/],
+  'the address of the database in the open': [(find) => { container(find('notes-api', 'Rollout')).env[0] = { name: 'DATABASE_URL', value: 'x' }; }, /has a password in its settings/],
+  'an account number': [(find) => { container(find('notes-api', 'Rollout')).image = `${'1234'.repeat(3)}.dkr.ecr.us-east-2.amazonaws.com/x`; }, /something like an account number/],
   'an AWS key': [(find) => { find('base', 'Namespace').metadata.labels = { a: `${'AKIA'}${'ABCD'.repeat(4)}` }; }, /contains an AWS key/],
 
-  'root in our pod': [(find) => { delete find('notes-api', 'Deployment').spec.template.spec.securityContext; }, /can run as root/],
+  'root in our pod': [(find) => { delete find('notes-api', 'Rollout').spec.template.spec.securityContext; }, /can run as root/],
   'root in one container': [(find) => { container(find('notes-api', 'Job')).securityContext.runAsUser = 0; }, /has too many rights/],
-  'a writable container': [(find) => { container(find('notes-api', 'Deployment')).securityContext.readOnlyRootFilesystem = false; }, /has too many rights/],
+  'a writable container': [(find) => { container(find('notes-api', 'Rollout')).securityContext.readOnlyRootFilesystem = false; }, /has too many rights/],
   'access to Kubernetes': [(find) => { find('notes-api', 'Job').spec.template.spec.automountServiceAccountToken = true; }, /can reach Kubernetes/],
   'a container of others without a limit': [(find) => { delete container(find('argo-cd', 'StatefulSet')).resources.limits; }, /has no limit/],
   'our container without a limit for the processor': [(find) => { delete container(find('notes-api', 'Job')).resources.limits.cpu; }, /has no limit for the processor/],
 
-  'migrations after the app': [(find) => { find('notes-api', 'Job').metadata.annotations['argocd.argoproj.io/sync-wave'] = '1'; }, /Deployment notes-api,Service notes-api is missing or comes too early/],
+  'migrations after the app': [(find) => { find('notes-api', 'Job').metadata.annotations['argocd.argoproj.io/sync-wave'] = '3'; }, /Service notes-api,.* is missing or comes too early/],
   'migrations at the same time as the password': [(find) => { find('notes-api', 'Job').metadata.annotations['argocd.argoproj.io/sync-wave'] = '-2'; }, /Job migrations is missing or comes too early/],
   'migrations that Argo CD does not wait for': [(find) => { delete find('notes-api', 'Job').metadata.annotations['argocd.argoproj.io/hook']; }, /no step of the release/],
   'migrations that only run once': [(find) => { delete find('notes-api', 'Job').metadata.annotations['argocd.argoproj.io/hook-delete-policy']; }, /no step of the release/],
   'migrations of another version': [(find) => { container(find('notes-api', 'Job')).image = `REGISTRY/notes-api:${'1'.repeat(40)}`; }, /belong to another version/],
   'migrations without a time limit': [(find) => { delete find('notes-api', 'Job').spec.activeDeadlineSeconds; }, /could try for too long/],
-  'one limit for all clients': [(find) => { container(find('notes-api', 'Deployment')).env.pop(); }, /settings of the app are wrong/],
+  'one limit for all clients': [(find) => { container(find('notes-api', 'Rollout')).env.pop(); }, /settings of the app are wrong/],
 
   'a database that is not checked': [(find) => { const { data } = find('notes-api', 'ExternalSecret').spec.target.template; data.url = data.url.replace('verify-full', 'require'); }, /address of the database is wrong/],
+  'an app before the services that a release needs': [(find) => { find('notes-api', 'Rollout').metadata.annotations['argocd.argoproj.io/sync-wave'] = '0'; }, /Rollout notes-api,Deployment load is missing or comes too early/],
+  'an analysis that comes with the app': [(find) => { find('notes-api', 'AnalysisTemplate').metadata.annotations['argocd.argoproj.io/sync-wave'] = '2'; }, /AnalysisTemplate new-version,ConfigMap load is missing/],
+
+  'the wrong setting for the database in git': [(find) => { container(find('notes-api', 'Rollout')).env.push({ name: 'PGOPTIONS', value: '-c search_path=x' }); }, /Rollout notes-api has a setting that belongs only into a running cluster/],
+  'the wrong setting in the application of Argo CD': [(find) => { find('applications', 'Application', 'notes-api').spec.source.helm.valuesObject.databaseOptions = 'x'; }, /Application notes-api has a setting that belongs only/],
+  'a version in the application of Argo CD': [(find) => { find('applications', 'Application', 'notes-api').spec.source.helm.valuesObject.version = 'x'; }, /Application notes-api has a setting that belongs only/],
+  'the name of a release in git': [(find) => { find('notes-api', 'Rollout').spec.template.metadata.annotations = { release: 'x' }; }, /Rollout notes-api has a setting that belongs only/],
+
+  'a release that starts with more': [(find) => { find('notes-api', 'Rollout').spec.strategy.canary.steps[0].setWeight = 20; }, /steps of a release are different/],
+  'a release that asks nobody at 50 percent': [(find) => { find('notes-api', 'Rollout').spec.strategy.canary.steps.splice(5, 1); }, /steps of a release are different/],
+  'a new version that never gets ready': [(find) => { delete find('notes-api', 'Rollout').spec.progressDeadlineAbort; }, /never gets ready/],
+  'a question without a condition': [(find) => { delete find('notes-api', 'AnalysisTemplate').spec.metrics[0].successCondition; }, /question to Prometheus is missing/],
+  'a question with a second condition': [(find) => { find('notes-api', 'AnalysisTemplate').spec.metrics[1].failureCondition = 'result[0] > 0.9'; }, /question to Prometheus is missing/],
+  'a question about both versions together': [(find) => { find('notes-api', 'AnalysisTemplate').spec.metrics[1].provider.prometheus.query = 'sum(x)'; }, /question to Prometheus is missing/],
+  'a question less': [(find) => { find('notes-api', 'AnalysisTemplate').spec.metrics.pop(); }, /question to Prometheus is missing/],
+  'a load program that knows the database': [(find) => { container(find('notes-api', 'Deployment', 'load')).env.push({ name: 'X', value: 'y' }); }, /load program has other settings/],
+  'two load programs': [(find) => { find('notes-api', 'Deployment', 'load').spec.replicas = 2; }, /load program has other settings/],
+  'a Prometheus that may read more': [(find) => { find('prometheus', 'Role').rules[0].resources.push('secrets'); }, /prometheus: it has other rights/],
+  'a Prometheus that sees every namespace': [(find) => { find('prometheus', 'Role').metadata.namespace = 'argocd'; }, /prometheus: it has other rights/],
+  'a Prometheus that collects from everywhere': [(find) => { const { data } = find('prometheus', 'ConfigMap'); data['prometheus.yml'] = data['prometheus.yml'].replace('[notes-api]', '[]'); }, /collects from somewhere else/],
+  'a Prometheus with a disk': [(find) => { find('prometheus', 'Deployment').spec.template.spec.volumes.push({ name: 'x', persistentVolumeClaim: { claimName: 'x' } }); }, /prometheus: Deployment prometheus asks for a disk/],
+  'a plugin that nobody compares': [(find) => { const { data } = find('argo-rollouts', 'ConfigMap', 'argo-rollouts-config'); data.trafficRouterPlugins = data.trafficRouterPlugins.replace(/sha256: .*/, ''); }, /plugin comes from somewhere else/],
+  'a plugin from another place': [(find) => { const { data } = find('argo-rollouts', 'ConfigMap', 'argo-rollouts-config'); data.trafficRouterPlugins = data.trafficRouterPlugins.replace('github.com', 'example.org'); }, /plugin comes from somewhere else/],
+  'weights that Argo CD sets back': [(find) => { find('applications', 'Application', 'notes-api').spec.ignoreDifferences.shift(); }, /notes-api installs something else/],
+  'weights that are only not shown': [(find) => { find('applications', 'Application', 'notes-api').spec.syncPolicy.syncOptions.pop(); }, /notes-api installs something else/],
+  'differences that nobody would see': [(find) => { find('applications', 'Application', 'prometheus').spec.ignoreDifferences = []; }, /prometheus installs something else/],
+
   'a password that is not encoded': [(find) => { const { data } = find('notes-api', 'ExternalSecret').spec.target.template; data.url = data.url.replace(' | urlquery', ''); }, /address of the database is wrong/],
   'no certificate': [(find) => { container(find('notes-api', 'Job')).volumeMounts = []; }, /cannot read the certificate/],
 
@@ -90,7 +117,7 @@ const broken = {
   'rights for everybody': [(find) => { find('argo-cd', 'RoleBinding').subjects.push({ kind: 'Group', name: 'system:authenticated' }); }, /gives rights to Group system:authenticated/],
 
   'too much memory': [(find) => { container(find('argo-cd', 'StatefulSet')).resources.limits.memory = '3Gi'; }, /all limits together/],
-  'too many pods': [(find) => { find('notes-api', 'Deployment').spec.replicas = 30; }, /pods, and there must be room/],
+  'too many pods': [(find) => { find('notes-api', 'Rollout').spec.replicas = 12; }, /pods, and there must be room/],
 };
 for (const [name, [change, expected]] of Object.entries(broken)) {
   test(`the check finds ${name}`, () => {
@@ -101,13 +128,16 @@ for (const [name, [change, expected]] of Object.entries(broken)) {
 
 test('the sum counts the system, every limit, and one more copy during a release', () => {
   const { pods, memory } = room(copy());
-  assert.equal(pods, 23);
-  assert.ok(memory > 4000 && memory < 6000, `${memory}`);
+  assert.equal(pods, 27);
+  assert.ok(memory > 4000 && memory < 7000, `${memory}`);
   const { pods: more, memory: moreMemory } = room({ ...copy(), base: [{ kind: 'Deployment', metadata: {}, spec: { replicas: 2, template: { spec: {
     initContainers: [{ resources: { limits: { memory: '1Gi' } } }],
     containers: [{ resources: { limits: { memory: '100Mi' } } }, { resources: { limits: { memory: '200Mi' } } }],
   } } } }] });
   assert.deepEqual([more - pods, moreMemory - memory], [3, 3 * 1024]);
+  // At the end of a release, all copies of the old and of the new version of the app run for a short time.
+  const rollout = { kind: 'Rollout', metadata: {}, spec: { replicas: 2, template: { spec: { containers: [{ resources: { limits: { memory: '100Mi' } } }] } } } };
+  assert.equal(room({ ...copy(), base: [rollout] }).pods - pods, 4);
   assert.ok(Number.isNaN(mebibytes(undefined)) && Number.isNaN(mebibytes('100M')));
 });
 

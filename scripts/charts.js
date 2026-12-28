@@ -12,6 +12,8 @@ export const CHARTS = {
   applications: ['applications', 'argocd'],
   'external-secrets': ['external-secrets', 'external-secrets'],
   'envoy-gateway': ['envoy-gateway', 'envoy-gateway-system'],
+  'argo-rollouts': ['argo-rollouts', 'argo-rollouts'],
+  prometheus: ['prometheus', 'prometheus'],
   'notes-api': ['notes-api', 'notes-api'],
 };
 export const folder = fileURLToPath(new URL('../cluster', import.meta.url));
@@ -25,13 +27,13 @@ export function imageOf(name) {
 }
 
 // Runs a tool without network, rights or access to anything but the given folders, which it can only read.
-export function runLocked(tool, folders, args, { input, run = spawnSync } = {}) {
+export function runLocked(tool, folders, args, { input, entrypoint, run = spawnSync } = {}) {
   const { status, stdout, stderr, error } = run('docker', [
     'run', '--rm', '--init', '--interactive', '--network', 'none', '--read-only', '--tmpfs', '/tmp', '-e', 'HOME=/tmp',
     '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
     ...(process.getuid ? ['--user', `${process.getuid()}:${process.getgid()}`] : []),
     ...Object.entries(folders).flatMap(([target, source]) => ['--mount', `type=bind,src=${source},dst=${target},readonly`]),
-    imageOf(tool), ...args,
+    ...(entrypoint ? ['--entrypoint', entrypoint] : []), imageOf(tool), ...args,
   ], { encoding: 'utf8', input, timeout: 120_000, maxBuffer: 2 ** 28 });
   if (error) throw new Error(`${tool} did not run: ${error.message}`);
   return { status, stdout, stderr };

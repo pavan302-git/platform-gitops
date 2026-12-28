@@ -5,7 +5,7 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createAws } from './check-foundation.js';
-import { checkImage, readVersion } from './version.js';
+import { checkImage, readBefore, readVersion } from './version.js';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -53,7 +53,7 @@ const bucketOf = (account) => `notes-api-terraform-state-${account}`;
 const asText = (time) => `${new Date(time).toISOString().slice(0, 19)}Z`;
 
 // Date.parse also reads other forms, and corrects days like 31 February. Only our own form counts.
-function readTime(text) {
+export function readTime(text) {
   const time = Date.parse(text);
   return !Number.isNaN(time) && asText(time) === text ? time : undefined;
 }
@@ -163,7 +163,7 @@ export async function readSchedule(env = process.env, request = fetch) {
 }
 
 export function createEnvironment({
-  account, aws: callAws, terraform, schedule, reader, version = readVersion, now = Date.now, clock = () => performance.now(), sleep = wait, log = console.log, passOn: tell = passOn,
+  account, aws: callAws, terraform, schedule, reader, version = readVersion, before = readBefore, now = Date.now, clock = () => performance.now(), sleep = wait, log = console.log, passOn: tell = passOn,
 }) {
   let until = Infinity; // no question to AWS starts after this
   function aws(...command) {
@@ -488,7 +488,7 @@ export function createEnvironment({
     if (problem) throw new Error(`up refuses: the GitHub secret AWS_READER_ARN ${problem}. See "Your access" in README.md`);
     // The job "deploy" needs it only after 12 minutes, and they cost money.
     try {
-      checkImage(aws, version());
+      for (const each of new Set([version(), before()])) checkImage(aws, each);
     } catch (error) {
       throw new Error(`up refuses: ${error.message}`);
     }

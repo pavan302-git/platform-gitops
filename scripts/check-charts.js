@@ -13,7 +13,7 @@ import { CHARTS, folder, render, runLocked } from './charts.js';
 // Made-up values for what scripts/deploy.js fills in.
 export const SETTINGS = { registry: 'REGISTRY/notes-api', databaseHost: 'DATABASE', databaseSecret: 'rds!db-SECRET' };
 const NEEDS_SETTINGS = ['applications', 'notes-api'];
-const BY_ARGO_CD = ['external-secrets', 'envoy-gateway', 'notes-api'];
+const BY_ARGO_CD = ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api'];
 const REPOSITORY = 'https://github.com/pavan302-git/platform-gitops.git';
 const WAVE = 'argocd.argoproj.io/sync-wave';
 // What a node of the type t3.medium has for pods, in MiB: 4096, of which the machine shows about 3900, minus what EKS keeps for
@@ -128,10 +128,11 @@ const RULES = {
     return problems;
   },
 
-  'the order is password, migrations, app, gateway'({ 'notes-api': objects }) {
+  'the order is password, migrations, what a release needs, gateway, app'({ 'notes-api': objects }) {
     const find = (kind, name) => objects.find((each) => each.kind === kind && each.metadata.name === name);
     const order = [[['SecretStore', 'aws'], ['ConfigMap', 'database-certificate']], [['ExternalSecret', 'database']], [['Job', 'migrations']],
-      [['Deployment', 'notes-api'], ['Service', 'notes-api']], [['Gateway', 'notes-api'], ['HTTPRoute', 'notes-api']]];
+      [['Service', 'notes-api'], ['Service', 'notes-api-canary'], ['AnalysisTemplate', 'new-version'], ['ConfigMap', 'load']],
+      [['Gateway', 'notes-api'], ['HTTPRoute', 'notes-api']], [['Rollout', 'notes-api'], ['Deployment', 'load']]];
     const problems = [];
     let before = -Infinity;
     for (const step of order) {
@@ -140,10 +141,11 @@ const RULES = {
       [before] = waves;
     }
     if (objects.length !== order.flat().length) problems.push('notes-api: there is something without a place in the order');
+    // The app comes last: Argo CD would wait for a release in any other step, and Argo Rollouts needs the services and the route.
     // Argo CD waits for a hook of the kind "Sync" and stops when it fails. PreSync would run before the password exists, and
     // PostSync after the app. Without a hook, a Job that has run once would never run again.
     const job = find('Job', 'migrations');
-    const app = find('Deployment', 'notes-api');
+    const app = find('Rollout', 'notes-api');
     const { 'argocd.argoproj.io/hook': hook, 'argocd.argoproj.io/hook-delete-policy': deletion } = job?.metadata.annotations ?? {};
     if (hook !== 'Sync' || deletion !== 'BeforeHookCreation') problems.push('notes-api: the migrations are no step of the release');
     if (!same(job?.spec.template.spec.containers[0].command, ['node', 'src/migrate.js'])) problems.push('notes-api: the job does not run the migrations');
@@ -152,8 +154,67 @@ const RULES = {
     if (settings(job)?.image !== settings(app)?.image) problems.push('notes-api: the migrations belong to another version');
     const address = [{ name: 'DATABASE_URL', valueFrom: { secretKeyRef: { name: 'database', key: 'url' } } }];
     if (!same(settings(job)?.env, address)) problems.push('notes-api: the migrations do not use the password from AWS');
-    if (!same(settings(app)?.env, [...address, { name: 'TRUSTED_PROXY_HOPS', value: '1' }])) problems.push('notes-api: the settings of the app are wrong');
+    if (!same(settings(app)?.env, [...address, { name: 'TRUSTED_PROXY_HOPS', value: '1' }, { name: 'RATE_LIMIT_MAX', value: '300' }])) problems.push('notes-api: the settings of the app are wrong');
     return problems;
+  },
+
+  // Only the job "releases" does that, and only in the running cluster. In git it would be a bad release for everybody.
+  'git contains no wrong setting for the database, and no name of a release'(charts) {
+    return everything(charts).filter(({ object }) => containersOf(object).some(({ env = [] }) => env.some(({ name }) => name === 'PGOPTIONS'))
+      || object.spec?.template?.metadata?.annotations?.release !== undefined
+      || ['version', 'release', 'databaseOptions'].some((key) => object.spec?.source?.helm?.valuesObject?.[key] !== undefined))
+      .map(({ chart, object }) => `${chart}: ${nameOf(object)} has a setting that belongs only into a running cluster`);
+  },
+
+  'a new version gets 10 percent, then 50, then all, and Prometheus is asked before each increase'({ 'notes-api': objects }) {
+    const { spec: { replicas, progressDeadlineSeconds, progressDeadlineAbort, strategy } = {} } = objects.find(({ kind }) => kind === 'Rollout') ?? {};
+    const analysis = (atLeast) => ({ analysis: {
+      templates: [{ templateName: 'new-version' }],
+      args: [{ name: 'new-version', valueFrom: { podTemplateHashValue: 'Latest' } }, { name: 'at-least', value: atLeast }],
+    } });
+    const wait = { pause: { duration: '2m' } };
+    const metrics = objects.find(({ kind }) => kind === 'AnalysisTemplate')?.spec.metrics ?? [];
+    return [
+      [same(strategy, { canary: {
+        stableService: 'notes-api', canaryService: 'notes-api-canary',
+        trafficRouting: { plugins: { 'argoproj-labs/gatewayAPI': { httpRoute: 'notes-api', disableInProgressLabel: true } } },
+        steps: [{ setWeight: 10 }, wait, analysis('20'), { setWeight: 50 }, wait, analysis('100'), { setWeight: 100 }],
+      } }), 'the steps of a release are different'],
+      [replicas === 2 && progressDeadlineAbort === true && progressDeadlineSeconds <= 180, 'a version that never gets ready would not be stopped'],
+      // Without a condition, any answer counts as good. With failureCondition too, an answer could be neither good nor bad.
+      [same(metrics.map(({ name }) => name), ['requests', 'errors', 'slowest']) && metrics.every(({ successCondition, failureCondition, count, failureLimit, consecutiveErrorLimit, provider }) =>
+        successCondition && !failureCondition && count === 1 && failureLimit === 0 && consecutiveErrorLimit <= 2
+        && provider.prometheus?.address === 'http://prometheus.prometheus:9090' && provider.prometheus.query.includes('pod_template_hash="{{args.new-version}}"')), 'a question to Prometheus is missing or would let too much through'],
+    ].filter(([isRight]) => !isRight).map(([, what]) => `notes-api: ${what}`);
+  },
+
+  'the program that sends requests knows nothing but the gateway'({ 'notes-api': objects }) {
+    const pod = objects.find(({ kind, metadata }) => kind === 'Deployment' && metadata.name === 'load')?.spec;
+    const [{ env, volumeMounts } = {}, ...others] = pod?.template.spec.containers ?? [];
+    return pod?.replicas === 1 && others.length === 0 && same(env, [{ name: 'TARGET', value: 'http://gateway.envoy-gateway-system' }])
+      && same(volumeMounts, [{ name: 'load', mountPath: '/load', readOnly: true }]) ? [] : ['notes-api: the load program has other settings'];
+  },
+
+  'Prometheus sees only the pods of the app, and keeps its data on the node'({ prometheus: objects }) {
+    const find = (kind) => objects.filter((each) => each.kind === kind);
+    const roles = [...find('Role'), ...find('RoleBinding')];
+    const [{ data = {} } = {}] = find('ConfigMap');
+    const [job, ...others] = read(data['prometheus.yml'] ?? '')[0]?.scrape_configs ?? [];
+    return [
+      [roles.length === 2 && roles.every(({ metadata }) => metadata.namespace === 'notes-api') && find('ClusterRole').length + find('ClusterRoleBinding').length === 0
+        && same(find('Role')[0].rules, [{ apiGroups: [''], resources: ['pods'], verbs: ['get', 'list', 'watch'] }])
+        && same(find('RoleBinding')[0].subjects, [{ kind: 'ServiceAccount', name: 'prometheus', namespace: 'prometheus' }]), 'it has other rights than to list the pods of the app'],
+      [others.length === 0 && same(job?.kubernetes_sd_configs, [{ role: 'pod', namespaces: { names: ['notes-api'] } }]), 'it collects from somewhere else'],
+      [find('Deployment').length === 1 && find('Deployment')[0].spec.template.spec.volumes.every(({ configMap, emptyDir }) => configMap || emptyDir), 'it keeps its data somewhere else'],
+    ].filter(([isRight]) => !isRight).map(([, what]) => `prometheus: ${what}`);
+  },
+
+  'the controller downloads exactly one file, and compares it'({ 'argo-rollouts': objects }) {
+    const text = objects.find(({ kind, metadata }) => kind === 'ConfigMap' && metadata.name === 'argo-rollouts-config')?.data.trafficRouterPlugins;
+    const [plugin, ...others] = read(text ?? ''); // a list becomes its entries
+    return others.length === 0 && plugin?.name === 'argoproj-labs/gatewayAPI' && /^[0-9a-f]{64}$/.test(plugin.sha256)
+      && /^https:\/\/github\.com\/argoproj-labs\/rollouts-plugin-trafficrouter-gatewayapi\/releases\/download\/v[\d.]+\/gatewayapi-plugin-linux-amd64$/.test(plugin.location)
+      ? [] : ['argo-rollouts: the plugin comes from somewhere else, or is not compared'];
   },
 
   'the password comes from AWS, and the app checks the certificate of the database'({ 'notes-api': objects }) {
@@ -164,7 +225,8 @@ const RULES = {
       [same(secret?.target.template.data, { url }), 'the address of the database is wrong'],
       [secret?.data.length === 1 && secret.data[0].remoteRef.key === SETTINGS.databaseSecret && secret.data[0].remoteRef.property === 'password', 'the password comes from somewhere else'],
       [same(Object.keys(certificate?.data ?? {}), ['rds-us-east-2.pem']), 'the certificate is missing'],
-      [objects.filter((object) => podOf(object)).every((object) => containersOf(object).every(({ volumeMounts }) =>
+      // The program that sends requests has a rule of its own.
+      [objects.filter((object) => podOf(object) && nameOf(object) !== 'Deployment load').every((object) => containersOf(object).every(({ volumeMounts }) =>
         same(volumeMounts, [{ name: 'database-certificate', mountPath: '/etc/database', readOnly: true }]))), 'a container cannot read the certificate'],
     ].filter(([isRight]) => !isRight).map(([, what]) => `notes-api: ${what}`);
   },
@@ -173,7 +235,7 @@ const RULES = {
     const routes = everything(charts).filter(({ object }) => /Route$|^ListenerSet$/.test(object.kind));
     const rules = [{
       matches: [{ path: { type: 'PathPrefix', value: '/notes' } }],
-      backendRefs: [{ group: '', kind: 'Service', name: 'notes-api', port: 80, weight: 1 }],
+      backendRefs: [['notes-api', 100], ['notes-api-canary', 0]].map(([name, weight]) => ({ group: '', kind: 'Service', name, port: 80, weight })),
     }];
     return routes.length === 1 && routes[0].object.kind === 'HTTPRoute' && same(routes[0].object.spec.rules, rules) ? [] : ['notes-api: there must be exactly one route, for /notes'];
   },
@@ -198,12 +260,19 @@ const RULES = {
 
     const applications = charts.applications.filter(({ kind }) => kind === 'Application');
     if (!same(sorted(applications.map(({ metadata }) => metadata.name)), sorted(BY_ARGO_CD))) problems.push('applications: there is another application');
-    for (const { metadata: { name }, spec: { project, source: { helm, ...source }, destination, syncPolicy } } of applications) {
+    // Argo Rollouts changes these during a release. Argo CD must neither call that a difference nor set it back.
+    const ignored = [
+      { group: 'gateway.networking.k8s.io', kind: 'HTTPRoute', jqPathExpressions: ['.spec.rules[].backendRefs[].weight'] },
+      { kind: 'Service', jsonPointers: ['/spec/selector/rollouts-pod-template-hash'] },
+    ];
+    for (const { metadata: { name }, spec: { project, source: { helm, ...source }, destination, syncPolicy, ignoreDifferences } } of applications) {
       const [release, namespace] = CHARTS[name] ?? [];
       const right = release === name && project === 'notes-api' && same(source, { repoURL: REPOSITORY, targetRevision: 'main', path: `cluster/${name}` })
         && same(destination, { server, namespace })
         && same(helm, name === 'notes-api' ? { valueFiles: ['values.yaml', 'version.yaml'], valuesObject: { databaseHost: 'DATABASE', databaseSecret: 'rds!db-SECRET', registry: 'REGISTRY/notes-api' } } : undefined)
-        && same(syncPolicy.automated, { prune: true, selfHeal: false }) && syncPolicy.retry.limit <= 3;
+        && same(syncPolicy.automated, { prune: true, selfHeal: false }) && syncPolicy.retry.limit <= 3
+        && same(ignoreDifferences, name === 'notes-api' ? ignored : undefined)
+        && same(syncPolicy.syncOptions, ['ServerSideApply=true', ...(name === 'notes-api' ? ['RespectIgnoreDifferences=true'] : [])]);
       if (!right) problems.push(`applications: ${name} installs something else`);
     }
     if (applications.length + 1 !== charts.applications.length) problems.push('applications: there is something else');
@@ -242,9 +311,10 @@ const RULES = {
 };
 
 // The most that can run at the same time: every limit is used, and every job and one more copy of a new version run too.
+// At the end of a release, all copies of both versions of the app run for half a minute.
 export function room(charts) {
   const found = everything(charts).filter(({ object }) => podOf(object)).map(({ object: { kind, spec }, object }) => ({
-    copies: kind === 'Job' ? 1 : (spec.replicas ?? 1) + (kind === 'Deployment' && spec.replicas > 1 ? 1 : 0),
+    copies: kind === 'Job' ? 1 : (spec.replicas ?? 1) * (kind === 'Rollout' ? 2 : 1) + (kind === 'Deployment' && spec.replicas > 1 ? 1 : 0),
     // Containers that start one after the other share the room with those that stay.
     memory: Math.max(...(podOf(object).initContainers ?? []).map(({ resources }) => mebibytes(resources?.limits?.memory)),
       podOf(object).containers.reduce((sum, { resources }) => sum + mebibytes(resources?.limits?.memory), 0)),

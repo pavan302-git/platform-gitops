@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { render } from '../scripts/charts.js';
 import { read } from '../scripts/check-charts.js';
 import { ask, createDeploy, createKubectl, isRunning, safe, stateOf, testGateway, UNTIL } from '../scripts/deploy.js';
-import { checkImage, readVersion } from '../scripts/version.js';
+import { checkImage, readBefore, readVersion } from '../scripts/version.js';
 
 const MINUTE = 60_000;
 const TAG = 'a1'.repeat(20);
@@ -17,11 +17,12 @@ const items = (list) => JSON.stringify({ items: list });
 const pod = (name, namespace, status, image = `ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api:${TAG}`) =>
   ({ metadata: { name, namespace }, spec: { containers: [{ image }] }, status });
 const gateway = (status, message) => [{ metadata: { name: 'notes-api' }, status: { conditions: [{ type: 'Accepted', status: 'True' }, { type: 'Programmed', status, message }] } }];
+const route = (weight) => [{ metadata: { name: 'notes-api' }, spec: { rules: [{ backendRefs: [{ name: 'notes-api', weight: 100 - weight }, { name: 'notes-api-canary', weight }] }] } }];
 const READY = { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] };
 
 // states: what Argo CD says about an application, once it is installed. answers: what else the cluster says, by kind.
 // refuses: a kubectl command that fails, as often as the number says. Time only passes while the script sleeps.
-function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image = {}, tunnels = [], send, test: through = async () => {}, version = () => TAG } = {}) {
+function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image = {}, tunnels = [], send, test: through = async () => {}, version = () => TAG, before = version } = {}) {
   const world = { time: 0, applied: [], asked: [], asks: [], logs: [], open: 0, opened: [], tested: 0 };
   const installed = new Set();
   const aws = (service, command, ...args) => {
@@ -50,7 +51,7 @@ function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image
     if (args[0] === 'logs') return answers.logs ?? '';
     const [, kind] = args;
     if (kind === 'applications.argoproj.io') return items([...installed].map((app) => ({ metadata: { name: app }, status: states[app] ?? GREEN })));
-    const normal = { pods: [pod('app-1', 'notes-api', READY), pod('app-2', 'notes-api', READY)], 'gateways.gateway.networking.k8s.io': gateway('True') };
+    const normal = { pods: [pod('app-1', 'notes-api', READY), pod('app-2', 'notes-api', READY)], 'gateways.gateway.networking.k8s.io': gateway('True'), 'httproutes.gateway.networking.k8s.io': route(0) };
     const answer = answers[kind] ?? normal[kind] ?? [];
     return items(typeof answer === 'function' ? answer(world) : answer);
   };
@@ -63,9 +64,9 @@ function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image
     assert.equal(world.open, 1, 'never two at once: they use the same port');
     return { problem: () => problem && 'it ended with code 1', complaint: () => problem ?? '', close: async () => { world.open -= 1; } };
   };
-  const applications = ['external-secrets', 'envoy-gateway', 'notes-api'].map((name) => JSON.stringify({ kind: 'Application', metadata: { name } }));
+  const applications = ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api'].map((name) => JSON.stringify({ kind: 'Application', metadata: { name } }));
   const operations = createDeploy({
-    account: 'ACCOUNT', aws, kubectl, version,
+    account: 'ACCOUNT', aws, kubectl, version, before,
     renderChart: (chart, settings) => {
       if (settings) world.settings = settings;
       return chart === 'applications' ? ['{"kind":"AppProject","metadata":{"name":"notes-api"}}', ...applications].join('\n---\n') : `chart ${chart}`;
@@ -81,9 +82,9 @@ test('deploy installs in the right order and tests through the gateway', async (
   const { deploy, world, log } = pretend();
   await deploy();
   assert.deepEqual(world.applied.map((text) => text.match(/chart [\w-]+|(?<="name":")[\w-]+/g)), [
-    ['chart base'], ['chart argo-cd'], ['notes-api', 'external-secrets', 'envoy-gateway'], ['notes-api'],
+    ['chart base'], ['chart argo-cd'], ['notes-api', 'external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus'], ['notes-api'],
   ]);
-  assert.deepEqual(world.settings, { registry: 'ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api', databaseHost: 'DATABASE', databaseSecret: 'rds!db-some-id' });
+  assert.deepEqual(world.settings, { registry: 'ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api', databaseHost: 'DATABASE', databaseSecret: 'rds!db-some-id', version: TAG, release: 'first' });
   assert.match(world.asked[0], new RegExp(`^ecr describe-images --repository-name notes-api --image-ids imageTag=${TAG}$`));
   assert.deepEqual([world.tested, world.opened.length, world.open], [1, 1, 0]);
   assert.match(log(), /The test through the gateway passed/);
@@ -98,6 +99,22 @@ test('deploy refuses at once if nobody has chosen a version', async () => {
   const { deploy, world } = pretend({ version: () => readVersion(text('0'.repeat(40))) });
   await assert.rejects(deploy(), /nobody has chosen a version.*README/);
   assert.deepEqual([world.applied, world.time], [[], 0]);
+});
+
+test('deploy installs the version before, and refuses if one of the two is not there', async () => {
+  const BEFORE = 'b2'.repeat(20);
+  const image = `ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api:${BEFORE}`;
+  const { deploy, world, log } = pretend({ before: () => BEFORE, answers: { pods: [pod('app-1', 'notes-api', READY, image)] } });
+  await deploy();
+  assert.deepEqual(world.asked.filter((each) => each.startsWith('ecr')).map((each) => each.split('=')[1]), [TAG, BEFORE]);
+  assert.deepEqual([world.settings.version, world.settings.release], [BEFORE, 'first']);
+  assert.match(log(), new RegExp(`in the version ${BEFORE}`));
+  await assert.rejects(pretend({ before: () => BEFORE }).deploy(), /another version runs, not b2b2/);
+
+  const text = (each) => `version: "${TAG}"\nbefore: "${each}"\n`;
+  assert.deepEqual([readVersion(text(BEFORE)), readBefore(text(BEFORE))], [TAG, BEFORE]);
+  assert.throws(() => readBefore(text('0'.repeat(40))), /nobody has chosen a version/);
+  assert.throws(() => readBefore(`version: "${TAG}"\n`), /the version before in .* is not a full commit id/);
 });
 
 test('deploy names the version that the registry no longer has', async () => {
@@ -348,6 +365,20 @@ test('the test through the gateway passes with a right gateway, and fails with e
   }), /took almost a minute/);
 });
 
+test('the test through the gateway also works with a high limit, and never makes more requests at once than it needs', async () => {
+  await withGateway({ limit: 300 }, (send) => testGateway(send, { limit: 300 }));
+  await assert.rejects(withGateway({ limit: 301 }, (send) => testGateway(send, { limit: 300 })), /one request too many gives 200/);
+  await assert.rejects(withGateway({ limit: 299 }, (send) => testGateway(send, { limit: 300 })), /request 300 of 300 gives 429/);
+  let open = 0;
+  let most = 0;
+  await withGateway({ limit: 300 }, (send) => testGateway(async (...all) => {
+    open += 1;
+    most = Math.max(most, open);
+    try { return await send(...all); } finally { open -= 1; }
+  }, { limit: 300 }));
+  assert.equal(most, 10);
+});
+
 test('the test waits once for the limit of a run just before', async () => {
   const slept = [];
   await withGateway({ before: { '127.0.0.1': 10 } }, (send, counts) => testGateway(send, {
@@ -470,18 +501,22 @@ test('the limits leave time for the diagnosis, before GitHub stops the job after
 test('verify-environment checks the app and the gateway, and only reads', async () => {
   const prepare = (options) => {
     const each = pretend(options);
-    ['external-secrets', 'envoy-gateway', 'notes-api'].forEach((name) => each.installed.add(name));
+    ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api'].forEach((name) => each.installed.add(name));
     return each;
   };
   const green = prepare({ answers: { 'gateways.gateway.networking.k8s.io': gateway('True') } });
   await green.check();
-  assert.ok(green.world.asked.every((command) => /^get (applications\.argoproj\.io|pods|gateways\.gateway\.networking\.k8s\.io) /.test(command)));
+  assert.ok(green.world.asked.every((command) => /^get (applications\.argoproj\.io|pods|gateways\.gateway\.networking\.k8s\.io|httproutes\.gateway\.networking\.k8s\.io) /.test(command)));
   for (const [options, expected] of [
     [{ answers: { 'gateways.gateway.networking.k8s.io': gateway('False') } }, /the gateway is not ready/],
     [{ answers: { 'gateways.gateway.networking.k8s.io': [] } }, /the gateway is not ready/],
     [{ answers: { pods: [pod('app-1', 'notes-api', READY)], 'gateways.gateway.networking.k8s.io': gateway('True') } }, /1 copies of notes-api are ready, not 2/],
     [{ states: { 'notes-api': { ...GREEN, health: { status: 'Degraded' } } }, answers: { 'gateways.gateway.networking.k8s.io': gateway('True') } }, /notes-api is Synced, Degraded/],
     [{ refuses: { pods: Infinity } }, /could not check/],
+    [{ answers: { 'httproutes.gateway.networking.k8s.io': route(10) } }, /a release runs: the new version gets 10 percent/],
+    [{ answers: { 'httproutes.gateway.networking.k8s.io': [] } }, /could not check: the route/],
+    [{ states: { prometheus: { ...GREEN, health: { status: 'Progressing' } } } }, /prometheus is Synced, Progressing/],
+    [{ states: { 'argo-rollouts': { ...GREEN, health: { status: 'Degraded' } } } }, /argo-rollouts is Synced, Degraded/],
   ]) {
     const red = prepare(options);
     await assert.rejects(red.check(), expected);

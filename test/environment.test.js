@@ -16,6 +16,7 @@ const NOW = Date.parse('2026-01-31T12:00:00Z');
 const LATER = '2026-01-31T13:00:00Z'; // 1 hour ahead, what "up" writes
 const EARLIER = '2026-01-31T11:00:00Z';
 const VERSION = 'a1'.repeat(20);
+const OLDER = 'b2'.repeat(20); // a version that the registry does not have
 // The same order on every computer, whatever its language.
 const byText = (one, other) => (one < other ? -1 : Number(one > other));
 
@@ -74,7 +75,7 @@ const tagsOf = ({ expiresAt }) => Object.entries({ project: 'notes-api', layer: 
 // changes: what an answer of EKS or RDS says differently, by type. left: what is related to us in AWS.
 // broken: AWS refuses this one command.
 function pretend({
-  resources = [], state, schedule = 'active', reader, version = () => VERSION, extraTags = [], now = () => NOW, clock = () => 0, changes = {}, broken,
+  resources = [], state, schedule = 'active', reader, version = () => VERSION, before = version, extraTags = [], now = () => NOW, clock = () => 0, changes = {}, broken,
   left = resources.length > 1 ? related() : nothingRelated(), ...terraformDoes
 } = {}) {
   const world = { resources, state, changes, left, commands: [], sleeps: 0, logs: [], passedOn: [] };
@@ -131,6 +132,7 @@ function pretend({
       return { ARN: arn, ...world.left.settings };
     },
     'describe-images': (args) => {
+      if (args[3] === `imageTag=${OLDER}`) throw refusal('ImageNotFoundException');
       assert.deepEqual(args, ['--repository-name', 'notes-api', '--image-ids', `imageTag=${VERSION}`]);
       if (terraformDoes.image instanceof Error) throw terraformDoes.image;
       return terraformDoes.image ?? { imageDetails: [{}] };
@@ -187,7 +189,7 @@ function pretend({
     return (terraformDoes[command] ?? normal[command])(args, world);
   };
   const environment = createEnvironment({
-    account: 'ACCOUNT', aws, terraform, reader, version, now, clock,
+    account: 'ACCOUNT', aws, terraform, reader, version, before, now, clock,
     schedule: async () => { if (schedule instanceof Error) throw schedule; return schedule; },
     sleep: async (duration) => { world.sleeps += 1; terraformDoes.onSleep?.(world, duration); },
     log: (line) => world.logs.push(line),
@@ -1059,6 +1061,8 @@ test('up refuses before it creates anything if no version is chosen or its image
   const zeros = () => readVersion(`version: "${'0'.repeat(40)}"\n`);
   for (const [name, options, expected] of [
     ['only zeros', { version: zeros }, /up refuses: nobody has chosen a version.*README/],
+    ['only zeros for the version before', { before: zeros }, /up refuses: nobody has chosen a version.*README/],
+    ['no image of the version before', { before: () => OLDER }, new RegExp(`up refuses: the registry has no image with the tag ${OLDER}`)],
     ['no such image', { image: refusal('ImageNotFoundException') }, new RegExp(`up refuses: the registry has no image with the tag ${VERSION}`)],
     ['no answer', { image: refusal('AccessDenied') }, /up refuses: could not check.*AccessDenied/],
     ['an empty answer', { image: {} }, /up refuses: could not check: AWS gave no image/],

@@ -5,7 +5,7 @@ import { createHash, X509Certificate } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { parse } from 'yaml';
 import { CHARTS, imageOf, KUBERNETES } from '../scripts/charts.js';
-import { readVersion } from '../scripts/version.js';
+import { readBefore, readVersion } from '../scripts/version.js';
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url));
 
@@ -20,7 +20,7 @@ test('every chart of others is unchanged, and says where it comes from', () => {
     assert.equal(createHash('sha256').update(read(`cluster/${chart}/charts/${files[0]}`)).digest('hex'), annotations.sha256, chart);
     assert.match(annotations.source, new RegExp(`^(https|oci)://.*${dependencies[0].version.replaceAll('.', '\\.')}`), chart);
   }
-  assert.deepEqual(others, ['argo-cd', 'external-secrets', 'envoy-gateway']);
+  assert.deepEqual(others, ['argo-cd', 'external-secrets', 'envoy-gateway', 'argo-rollouts']);
 });
 
 test('the certificates of the database are the ones that Amazon publishes', () => {
@@ -47,5 +47,9 @@ test('the version of the app is a full commit id, in one place', () => {
   // scripts/version.js reads it without a package, so it must understand the file like helm does.
   const chosen = text.replace(parse(text).version, 'a1'.repeat(20));
   assert.equal(readVersion(chosen), parse(chosen).version);
+  const { before } = parse(text);
+  assert.match(before, /^[0-9a-f]{40}$/);
+  const both = chosen.replace(`before: "${before}"`, `before: "${'b2'.repeat(20)}"`);
+  assert.deepEqual([readVersion(both), readBefore(both)], [parse(both).version, parse(both).before]);
   assert.ok(!('version' in parse(read('cluster/notes-api/values.yaml').toString())));
 });

@@ -1,5 +1,6 @@
 # notes-api itself. The order comes from argocd.argoproj.io/sync-wave: Argo CD starts a number only when everything
-# before it is healthy. -3: where the password is. -2: the password. -1: the migrations. 0: the app. 1: the gateway.
+# before it is healthy. -3: where the password is. -2: the password. -1: the migrations. 0: what a release needs. 1: the gateway. 2: the app.
+# The app comes last, because Argo CD does not wait for the last number: a release takes some minutes, and Argo Rollouts looks after it.
 apiVersion: v2
 name: notes-api
 version: 0.0.0

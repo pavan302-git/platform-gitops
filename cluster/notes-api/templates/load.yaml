@@ -1,0 +1,44 @@
+# Sends steady requests through the gateway, for as long as the cluster exists. Without them there would be nothing to measure.
+# It uses the image of the version before, so that a release does not start it again.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: load
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+data:
+  load.mjs: |
+    {{- .Files.Get "files/load.mjs" | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: load
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  replicas: 1
+  strategy: { type: Recreate } # two at once would be more requests than planned
+  selector:
+    matchLabels: { app.kubernetes.io/name: load }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: load }
+    spec:
+      {{- include "pod.security" . | nindent 6 }}
+      volumes:
+        - name: load
+          configMap: { name: load }
+      containers:
+        - name: load
+          {{- if not (regexMatch "^[0-9a-f]{40}$" .Values.before) }}{{ fail "version.yaml must contain a full commit id for the version before" }}{{ end }}
+          image: {{ .Values.registry }}:{{ .Values.before }}
+          {{- include "container.security" . | nindent 10 }}
+          command: [node, /load/load.mjs]
+          env:
+            - { name: TARGET, value: "http://gateway.envoy-gateway-system" }
+          volumeMounts:
+            - { name: load, mountPath: /load, readOnly: true }
+          resources:
+            requests: { cpu: 25m, memory: 64Mi }
+            limits: { cpu: 200m, memory: 128Mi }
