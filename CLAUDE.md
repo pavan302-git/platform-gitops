@@ -1,6 +1,6 @@
 # platform-gitops
 
-Where `notes-api` runs. The permanent foundation in AWS is one CloudFormation template: a human creates and updates it in the AWS console. The temporary environment is Terraform: a network, an EKS cluster with three nodes and an RDS database, about 27 cents per hour. GitHub creates it for 1 hour, installs notes-api in it with Argo CD, releases it once well and once badly, and then removes it in the same run. Tests need Node 26 and Docker, never an AWS account.
+Where `notes-api` runs. The permanent foundation in AWS is one CloudFormation template: a human creates and updates it in the AWS console. The temporary environment is Terraform: a network, an EKS cluster with three nodes and an RDS database, about 27 cents per hour. GitHub creates it for 1 hour, installs notes-api in it with Argo CD, releases it once well and once badly, and then removes it in the same run. By hand, `drills` breaks three things in it and measures what a client notices. Tests need Node 26 and Docker, never an AWS account.
 
 ## Map
 - `aws/foundation.yaml`: everything that exists permanently in AWS
@@ -14,10 +14,11 @@ Where `notes-api` runs. The permanent foundation in AWS is one CloudFormation te
 - `scripts/version.js`: reads both versions of the app and asks whether their images exist, for `up` and `deploy`.
 - `scripts/deploy.js`: installs them after `up` and tests notes-api through the gateway. For `verify-environment` it only looks. `test/deploy.test.js` runs it against a pretend cluster.
 - `scripts/releases.js`: after `deploy`, one good release and one with a wrong setting, which must be stopped by its numbers. `scripts/report.js` writes the report for the page of the run. `test/releases.test.js` and `test/report.test.js` test them without a cluster.
+- `scripts/drills.js`: only by hand. Kills a copy of the app, restarts the database and ends a node, each time only if everything is healthy. `scripts/drill-report.js` writes its report. `test/drills.test.js` and `test/drill-report.test.js` test them with a pretend cluster and a pretend AWS.
 - `scripts/stop-terraform.sh`: the last step of a run. Ends what a cancelled run left behind, so that the lock is released. `test/stop-terraform.test.js` checks the order.
 - `scripts/check-plan.js`: fails if the environment would contain another type, or a resource without our tags. `verify.sh` runs it.
 - `scripts/verify.sh`: the tests, the linters for the template and the workflows, the checks of Terraform and of the charts, and the search for secrets
-- `.github/workflows/`: `verify` is CI. `show-ids` and `check-foundation` are started by hand. `check-foundation-job.yml` is the second half of `check-foundation`. `up`, `down` and `verify-environment` are started by hand. `up` also installs, releases, waits and removes, and `remove-expired` is the backup, scheduled every 30 minutes. `environment-job.yml` is the second half of `up`, `down` and `remove-expired`, and the only file that the role in AWS trusts. `verify-environment-job.yml` is the second half of `verify-environment`.
+- `.github/workflows/`: `verify` is CI. `show-ids` and `check-foundation` are started by hand. `check-foundation-job.yml` is the second half of `check-foundation`. `up`, `down`, `verify-environment` and `drills` are started by hand. `up` also installs, releases, waits and removes, and `remove-expired` is the backup, scheduled every 30 minutes. `environment-job.yml` is the second half of `up`, `down`, `remove-expired` and `drills`, and the only file that the role in AWS trusts. `verify-environment-job.yml` is the second half of `verify-environment`.
 - `.github/tools/`: the versions of the tools, pinned by digest or hash. Dependabot updates them.
 - `README.md`: the steps for the human, and what to do when something fails
 - Contracts, decisions and the plan are in the repository `notes-api`: `plans/`, `docs/decisions/` and `docs/architecture.md`.
