@@ -433,6 +433,53 @@ test('the name and the tag of an image stay, so that everybody sees which versio
   assert.equal(safe('GET https://A1B2.gr7.us-east-2.eks.amazonaws.com/api/v1: refused'), 'GET (an address): refused');
 });
 
+// A link to a layer of an image, as the registry gives it: whoever has it can use it until it ends. All values are made up.
+const SIGNED = ['X-Amz-Algorithm=made-up-one', 'X-Amz-Credential=made-up-two%2Fus-east-2%2Fs3', 'X-Amz-Date=made-up-three', 'X-Amz-Expires=made-up-four', 'X-Amz-Security-Token=made-up-five%3D%3D', 'X-Amz-SignedHeaders=made-up-six', 'X-Amz-Signature=made-up-seven'];
+const LAYER = 'https://bucket.s3.us-east-2.amazonaws.com/some/layer';
+
+test('nothing after the ? of a link to AWS stays, and what follows the link does', () => {
+  const link = `${LAYER}?${SIGNED.join('&')}`;
+  assert.equal(safe(`Get "${link}": i/o timeout`), 'Get "(an address)": i/o timeout');
+  assert.equal(safe(`Get \\"${link}\\": i/o timeout`), 'Get \\"(an address)\\": i/o timeout');
+  assert.equal(safe(`Get ${link}: i/o timeout`), 'Get (an address): i/o timeout');
+  assert.equal(safe(`(see ${link}), then again`), '(see (an address)), then again');
+  // Also other names, for example of older signatures.
+  assert.equal(safe(`Get "${LAYER}?Signature=made-up&x-id=made-up": EOF`), 'Get "(an address)": EOF');
+  const image = `(an address)/notes-api:${TAG}`;
+  assert.equal(safe(`pulling "${'1234'.repeat(3)}.dkr.ecr.us-east-2.amazonaws.com/notes-api:${TAG}": Get "${link}": EOF`), `pulling "${image}": Get "(an address)": EOF`);
+  // Other questions stay.
+  for (const text of ['is it ready? no', 'GET /notes?limit=5: refused', 'a & b', 'code=137', 'replicas=2 of 3']) assert.equal(safe(text), text);
+});
+
+test('no value of a signed link stays, wherever the link is cut and however it is written', () => {
+  const plain = `${LAYER}?${SIGNED.join('&')}`;
+  const written = [plain, plain.toLowerCase(), plain.replaceAll('X-Amz-', 'X-AMZ-'), plain.replaceAll('&', '&amp;'), plain.replaceAll('&', '\\u0026'), encodeURIComponent(plain), plain.replaceAll('=', '%3d').replaceAll('&', '%26')];
+  for (const link of written) {
+    const text = `Get "${link}": i/o timeout`;
+    for (let length = 1; length <= text.length; length += 1) {
+      assert.doesNotMatch(safe(text, length), /made-|bucket/i, `cut by us: ${length} of ${link}`);
+      assert.doesNotMatch(safe(text.slice(0, length)), /made-/i, `the end is missing: ${length} of ${link}`);
+    }
+    // The beginning is missing, up to the name of the last value. After that nothing says any more what the rest is.
+    const last = link.lastIndexOf('made-up-seven');
+    const sign = link.slice(0, last).match(/(?:=|%3d)$/i)[0].length;
+    for (let start = 0; start < last - sign; start += 1) {
+      const rest = safe(`${link.slice(start)}": i/o timeout`);
+      assert.doesNotMatch(rest, /made-|-up-|seven/i, `the beginning is missing: ${start} of ${link}`);
+      assert.match(rest, /": i\/o timeout$/);
+    }
+    // Also after other words, if the name of a parameter is whole.
+    assert.equal(safe(`no answer from ${link.slice(link.search(/layer/))}: EOF`), 'no answer from (an address): EOF');
+    assert.equal(safe(`no answer from ${link.slice(link.search(/x-amz-signature/i))}: EOF`), 'no answer from (an address): EOF');
+    // Both are missing.
+    for (let start = link.search(/x-amz-security/i); start < link.search(/made-up-five/i) - sign; start += 1) {
+      for (let end = start + 1; end <= link.length; end += 1) assert.doesNotMatch(safe(link.slice(start, end)), /made-/i, `${start} to ${end} of ${link}`);
+    }
+    const inside = link.indexOf('made-up-five') + 3;
+    for (let end = link.search(/x-amz-signedheaders/i); end <= link.length; end += 1) assert.doesNotMatch(safe(link.slice(inside, end)), /e-up-/, `from the middle of a value to ${end} of ${link}`);
+  }
+});
+
 test('private values disappear before a text is cut, so that no part of them is left', () => {
   const account = '1234'.repeat(3);
   const env = { AWS_ACCOUNT_ID: account, TF_VAR_reader_arn: `arn:aws:iam::${account}:role/some/path/a-human` };

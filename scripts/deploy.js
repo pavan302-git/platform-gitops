@@ -56,10 +56,31 @@ const ADDRESSES = [
 ];
 const withoutAddresses = (text) => ADDRESSES.reduce((rest, each) => rest.replace(each, (found) => (/:$/.test(found) && !/::$/.test(found) ? '(an address):' : '(an address)')), text);
 
+// Whoever has a signed link to AWS can use it until it ends, for example the link to a layer of an image. So everything after the ? goes.
+// If the beginning of the link is missing, the names of its parameters show what it was, and the whole word goes. The first word of a text
+// can also begin in the middle of a name or of a value. Only a value without any name before it and without an & after it looks like any other word.
+const SIGNED = ['algorithm', 'credential', 'date', 'expires', 'security-token', 'signedheaders', 'signature'].map((name) => `x-amz-${name}`);
+function withoutSignedLinks(text) {
+  let isFirst = true;
+  return text.replace(/[^\s"'<>`]+/g, (word) => {
+    const mayMissBeginning = isFirst;
+    isFirst &&= !/\w/.test(word);
+    const end = /[\\:,.)\]]{0,3}$/.exec(word)[0]; // belongs to the sentence
+    const host = word.search(/amazonaws\.com|[a-z]{2}-[a-z]+-\d\b/i);
+    const question = host < 0 ? -1 : word.slice(host).search(/\?|%3f|x-amz-/i);
+    const kept = question < 0 ? word : word.slice(0, host + question) + end;
+    if (/x-amz-/i.test(kept)) return `(an address)${end}`;
+    if (!mayMissBeginning) return kept;
+    const [, name] = /^[^\w-]*([a-z-]+)(?:=|%3d)/i.exec(kept) ?? [];
+    const isRest = /&|%26|\\u0026/i.test(kept) || (name && SIGNED.some((each) => each.endsWith(name.toLowerCase())));
+    return isRest ? `(an address)${end}` : kept;
+  });
+}
+
 // One line for the public log. Messages come from the cluster: a line in them must not become a command for GitHub, and
 // an address of a database could have a password in it. Everything private goes before the text is cut.
 export function safe(text, length = 400, env = process.env) {
-  return withoutAddresses(hide(String(text ?? ''), env).replace(/\b(\w+:\/\/)[^\s/@]*@/g, '$1***@')).replace(/[\p{Cc}\s]+/gu, ' ').replaceAll('::', ': :').replaceAll('##[', '## [').trim().slice(0, length);
+  return withoutAddresses(withoutSignedLinks(hide(String(text ?? ''), env)).replace(/\b(\w+:\/\/)[^\s/@]*@/g, '$1***@')).replace(/[\p{Cc}\s]+/gu, ' ').replaceAll('::', ': :').replaceAll('##[', '## [').trim().slice(0, length);
 }
 
 // kubectl first repeats the same problem several times, and says it for people at the end.

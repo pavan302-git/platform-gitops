@@ -107,6 +107,15 @@ test('no address is left in the report, also of one that would be cut in the mid
   assert.match(write({ took: 9 * 60_000 }), /took 9:00 minutes/);
 });
 
+test('nothing after the ? of a signed link to AWS is in the report', () => {
+  const link = 'https://bucket.s3.us-east-2.amazonaws.com/layer?X-Amz-Security-Token=made-up-one&X-Amz-Credential=made-up-two&X-Amz-Signature=made-up-three';
+  const text = `Get "${link}": i/o timeout`;
+  assert.equal(plain(text), 'Get "(an address)": i/o timeout');
+  assert.match(clean(text), /an address.*i\/o timeout/);
+  for (const shown of [clean(text), write({ problems: [text], releases: [{ ...good(), isRight: false, reason: text }] })]) assert.doesNotMatch(shown, /made-|amz/i);
+  for (let length = 1; length < text.length; length += 1) assert.doesNotMatch(plain(text, length) + clean(text.slice(0, length)), /made-/, `${length}`);
+});
+
 test('a number that is just over the limit does not look like the limit', () => {
   assert.deepEqual([0.0504, 0.05, 0.050004, 0.051, 0.0496, 1].map((value) => showBeside('errors', value, 0.05)), ['5.04 %', '5 %', '5.0004 %', '5.1 %', '4.96 %', '100 %']);
   assert.deepEqual([0.5004, 0.5, 0.51, 0.0095].map((value) => showBeside('slowest', value, 0.5)), ['500.4 ms', '500 ms', '510 ms', '10 ms']);
