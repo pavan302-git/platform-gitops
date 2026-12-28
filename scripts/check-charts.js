@@ -206,6 +206,9 @@ const RULES = {
         && same(find('RoleBinding')[0].subjects, [{ kind: 'ServiceAccount', name: 'prometheus', namespace: 'prometheus' }]), 'it has other rights than to list the pods of the app'],
       [others.length === 0 && same(job?.kubernetes_sd_configs, [{ role: 'pod', namespaces: { names: ['notes-api'] } }]), 'it collects from somewhere else'],
       [find('Deployment').length === 1 && find('Deployment')[0].spec.template.spec.volumes.every(({ configMap, emptyDir }) => configMap || emptyDir), 'it keeps its data somewhere else'],
+      // Kubernetes counts the data and the logs together, and removes the pod above the limit. Then a release has no answers.
+      [find('Deployment').every(({ spec: { template: { spec: { containers, volumes } } } }) => mebibytes(containers[0].resources?.limits?.['ephemeral-storage'])
+        > volumes.filter(({ emptyDir }) => emptyDir).reduce((sum, { emptyDir }) => sum + mebibytes(emptyDir.sizeLimit), 0)), 'its data can reach the limit for storage of the whole pod'],
     ].filter(([isRight]) => !isRight).map(([, what]) => `prometheus: ${what}`);
   },
 

@@ -42,8 +42,9 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: { drop: [ALL] }
           resources:
-            requests: { cpu: 50m, memory: 128Mi }
-            limits: { memory: 512Mi }
+            # Storage of the node, which has 20 GiB. The limit counts the volume "data" (at most 1Gi) and the logs together.
+            requests: { cpu: 50m, memory: 128Mi, ephemeral-storage: 256Mi }
+            limits: { memory: 512Mi, ephemeral-storage: 2Gi }
           volumeMounts:
             - { name: config, mountPath: /etc/prometheus, readOnly: true }
             - { name: data, mountPath: /prometheus }
