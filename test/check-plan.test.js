@@ -8,19 +8,21 @@ const counts = {
   aws_vpc: 1, aws_subnet: 4, aws_internet_gateway: 1, aws_route_table: 1, aws_route_table_association: 2,
   aws_eks_cluster: 1, aws_eks_node_group: 1, aws_db_instance: 1, aws_db_subnet_group: 1,
   aws_security_group: 1, aws_vpc_security_group_ingress_rule: 1,
+  aws_eks_access_entry: 2, aws_eks_access_policy_association: 1, aws_eks_addon: 1, aws_eks_pod_identity_association: 1,
 };
+const WITHOUT_TAGS = ['aws_route_table_association', 'aws_eks_access_policy_association'];
 
 function outputWith(change = () => {}, status = 'pass') {
   const resource = (type, index = 0, itsTags = tags) => ({
     address: `${type}.x[${index}]`, type, provider_name: 'aws',
-    change: { after: type === 'aws_route_table_association' ? {} : { tags: { ...itsTags } } },
+    change: { after: WITHOUT_TAGS.includes(type) ? {} : { tags: { ...itsTags } } },
   });
   const plan = {
     resource_changes: Object.entries(counts).flatMap(([type, number]) => Array.from({ length: number }, (_, index) => resource(type, index))),
     provider_schemas: {
       aws: {
         resource_schemas: Object.fromEntries([...Object.keys(counts), 'aws_nat_gateway'].map((type) =>
-          [type, { block: { attributes: type === 'aws_route_table_association' ? {} : { tags: {} } } }])),
+          [type, { block: { attributes: WITHOUT_TAGS.includes(type) ? {} : { tags: {} } } }])),
       },
     },
   };
@@ -51,6 +53,13 @@ test('fails for a second cluster, node group or database, and for a firewall rul
       all.find(({ type }) => type === 'aws_security_group').change.after[direction] = [{ cidr_blocks: ['0.0.0.0/0'] }];
     }));
     assert.deepEqual(problems, ['aws_security_group.x[0]: a firewall rule must be a separate resource']);
+  }
+});
+
+test('fails for one more entry to the cluster, and for a second administrator', () => {
+  for (const [type, number] of [['aws_eks_access_entry', 2], ['aws_eks_access_policy_association', 1], ['aws_eks_pod_identity_association', 1]]) {
+    assert.deepEqual(problemsIn(outputWith((all, resource) => all.push(resource(type, number)))),
+      [`there must be ${number} of ${type}, not ${number + 1}`]);
   }
 });
 

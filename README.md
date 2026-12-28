@@ -5,20 +5,22 @@ Where [notes-api](https://github.com/pavan302-git/notes-api) runs. It has two pa
 - **The permanent foundation in AWS:** sign-in from GitHub without stored keys, a registry for the image,
   a place for the state of Terraform, and an email before costs surprise us. It costs cents per month, and
   nothing in it is paid by the hour.
-- **An environment that removes itself.** An EKS cluster with two nodes and a Postgres database, for 1 hour. The
-  cluster is still empty. It costs about 22 cents per hour.
+- **An environment that removes itself.** An EKS cluster with two nodes and a Postgres database, for 1 hour. In the
+  cluster, Argo CD installs notes-api and a gateway from this repository. It costs about 22 cents per hour.
 
 `aws/foundation.yaml` describes the foundation. **You** create and update it, in the AWS console. GitHub
 has no right to change it, so no workflow can give itself more rights. The reasons are in
-`docs/decisions/0007-aws-foundation.md`, `0009-disposable-environment.md` and `0010-cluster-and-database.md` of `notes-api`.
+`docs/decisions/0007-aws-foundation.md`, `0009-disposable-environment.md`, `0010-cluster-and-database.md` and
+`0011-app-on-the-cluster.md` of `notes-api`.
 
 | Role in AWS | Who can use it | What it can do |
 |---|---|---|
 | `notes-api-publish` | Only the workflow file `publish-job.yml` on `main` of `notes-api` | Upload images to the registry repository `notes-api` |
-| `notes-api-check` | Workflows on `main` of `platform-gitops` | Read what `check-foundation` and `verify-environment` check. It sees all networks, machines and databases in the account, because AWS cannot limit that |
-| `notes-api-environment` | Only the workflow file `environment-job.yml` on `main` of `platform-gitops` | Create the network, the cluster and the database with our tags, and change or delete only what has `layer=temporary`. Hand over the two roles below to EKS. It cannot create or change a role, read the password of the database, or change the foundation |
+| `notes-api-check` | Workflows on `main` of `platform-gitops` | Read what `check-foundation` and `verify-environment` check, and in the cluster the same as you: no secrets. It sees all networks, machines and databases in the account, because AWS cannot limit that |
+| `notes-api-environment` | Only the workflow file `environment-job.yml` on `main` of `platform-gitops` | Create the network, the cluster and the database with our tags, and change or delete only what has `layer=temporary`. Hand over the three roles below to EKS. It is administrator of the cluster. It cannot create or change a role, or change the foundation. AWS does not let it read the password of the database, but an administrator of the cluster can find it there |
 | `notes-api-cluster` | Only the service EKS | What AWS defines for a cluster |
 | `notes-api-node` | Only machines in EC2: the nodes | Join the cluster, set up its network, download images |
+| `notes-api-secrets` | Only the program External Secrets in our cluster | Read the passwords that RDS makes, nothing else |
 
 The stack also creates three **service roles** of AWS: for EKS, its nodes and RDS. AWS would create them at the
 first use, but then GitHub would need the right to create roles. A fourth one, `AWSServiceRoleForAutoScaling`,
@@ -54,7 +56,7 @@ saved, without showing it, and prints one line with the id:
 2. Open CloudFormation, Create stack, With new resources. Upload `aws/foundation.yaml` from `main`.
 3. Stack name: `notes-api-foundation`, exactly. Fill in the three ids and your email address.
 4. Leave the other settings as they are: when something fails, AWS rolls everything back.
-5. Confirm that the stack creates IAM resources with custom names. Those are the five roles.
+5. Confirm that the stack creates IAM resources with custom names. Those are the six roles.
 6. Wait for `CREATE_COMPLETE`.
 
 The console keeps the uploaded file in a storage bucket named `cf-templates-...`. It is not part of
@@ -68,6 +70,34 @@ Standard (A, C, D, H, I, M, R, T, Z) instances". It must be at least 4, because 
 
 **5. Check it.** Open Actions, `check-foundation`, Run workflow, on `main`. It is green only if every
 check ran and passed.
+
+**6. Your access.** With this you can see in the AWS console what runs in the cluster. You may read pods, events, nodes, and the state of
+Argo CD and the gateway, but no secrets, and you cannot change anything. Without it, everything else works.
+
+1. Find the address of your user or role in AWS. It must be the one that you use in the console. In the console, open IAM,
+   your user or role, and copy the ARN. Or in a terminal, for a role:
+
+       aws iam get-role --role-name <name> --query Role.Arn --output text
+
+   It looks like `arn:aws:iam::<account number>:role/<path>/<name>`, or `:user/<name>`. Do **not** use what
+   `aws sts get-caller-identity` prints for a role: that is the address of one session, without the path. The
+   root user gets no access to a cluster.
+2. In this repository: Settings, Secrets and variables, Actions, **Secrets**, New repository secret. Name: `AWS_READER_ARN`.
+   It is a secret and not a variable, because it contains your account number, and the logs are public.
+3. Change or delete it only when no environment exists. Otherwise `verify-environment` is red.
+
+## Choose the version
+
+`cluster/notes-api/version.yaml` says which version of notes-api runs. It is the full commit id, 40 characters, of a commit on `main` of
+`notes-api`. As long as it has only zeros, `up` refuses, before it creates anything. It also refuses if the registry does not have that image.
+
+1. In `notes-api`, open Actions, the newest green run of `verify` on `main`, and its job `publish`: it uploaded the image. Or open ECR
+   in the AWS console, in us-east-2, the repository `notes-api`: the tag of the image is the commit id. It must contain ticket 008,
+   or the test of `deploy` fails.
+2. Write it into `cluster/notes-api/version.yaml`, in a pull request, and merge it. Then start `up`.
+
+The registry keeps only the 10 newest images. If an environment exists already, Argo CD notices a change on `main` by itself after some
+minutes: first the migrations run, then the new version starts. If the migrations fail, the old version goes on running.
 
 ## Use the environment
 
@@ -84,8 +114,8 @@ Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 
 | Workflow | What it does |
 |---|---|
-| `up` | Creates the environment for **1 hour**, checks it, waits, and removes it. The hour starts before creating, which takes about 12 minutes. If creating or checking fails, it removes what it created and stays red. It refuses if anything exists already, so running it again never extends the time |
-| `verify-environment` | Checks that the cluster, both nodes and the database are ready and closed, and compares AWS with what should exist. It only reads, and cannot connect to the database |
+| `up` | Creates the environment for **1 hour**, checks it, installs notes-api, waits, and removes it. The hour starts before creating, which takes about 12 minutes. If creating or checking fails, it removes what it created and stays red. If only installing fails, the environment stays, so that you can look at it. It refuses if anything exists already, or if the chosen version has no image, so running it again never extends the time |
+| `verify-environment` | Checks that the cluster, both nodes and the database are ready and closed, compares AWS with what should exist, and checks that notes-api and the gateway are ready. It only reads, and cannot connect to the database |
 | `down` | Removes everything, then asks AWS whether anything is left. Green means that nothing is. It takes about 12 minutes. It stops trying after 43, or earlier if trying again does not help |
 | `remove-expired` | The backup, scheduled every 30 minutes. Removes the environment when its hour is over |
 
@@ -95,8 +125,12 @@ than 10 minutes longer than 1 hour.
 
 **How long it takes.** Measured in the first complete run. AWS can be slower or faster. The whole run took 1 hour and 14 minutes.
 
+- **Installing, 5 to 8 minutes:** an estimate, not measured yet. `deploy` stops after 18, and GitHub after 20.
 - **Creating, 12 minutes:** the cluster 8, then the nodes 2 and a half. The database takes 5, at the same time as the cluster.
 - **Removing, 12 minutes:** the nodes 8, then the cluster 2 and a half. The database takes 2, at the same time as the nodes.
+
+**If only the job `deploy` is red,** the environment stays until its hour is over. Then `wait` and `remove` do the same as always, and the run
+stays red. `down` ends it sooner, also while `deploy` still runs.
 
 **If creating fails or takes more than 25 minutes,** `up` removes everything at once and is red. If it cannot, it still
 waits for the hour, and `remove` tries again. The run stays red then, also if `remove` is green.
@@ -111,6 +145,18 @@ waits for the hour, and `remove` tries again. The run stays red then, also if `r
   "Nothing of ours is left in AWS." If `run` is skipped and the log of `look` says "Decision: nothing", something
   else removed it first: your `down`, or `remove-expired`. That run has the line above in its log.
 
+### Look into the cluster
+
+Nothing in it can be reached from the internet, and it has no page of its own. In the AWS console, in us-east-2, after step 6 of the setup:
+
+- Open EKS, the cluster `notes-api`, tab Resources. **Pods:** choose all namespaces. notes-api runs in `notes-api`, Envoy in
+  `envoy-gateway-system`. A pod shows its state and its events.
+- **Argo CD and the gateway:** `verify-environment` is green only if all three applications are Synced and Healthy and the gateway is
+  ready. Otherwise it says which one is not. You have the right to read them yourself, but AWS does not document whether the console
+  shows them. If it does, they are in the same tab under Extensions.
+- **A message that you have no access** to secrets, settings and other kinds is right. If it appears for pods too, compare `AWS_READER_ARN` with the
+  role or user at the top right of the console. A correction works with the next `up`.
+
 If two runs wait for the same queue, GitHub cancels the older one. So if your `down` shows "cancelled",
 start it again.
 
@@ -122,6 +168,11 @@ start it again.
 - **To the template with the cluster (ticket 017):** first open IAM, Roles, and search for `AWSServiceRoleForAmazonEKS`,
   `AWSServiceRoleForAmazonEKSNodegroup` and `AWSServiceRoleForRDS`. If one exists, the stack cannot create it: see
   "has been taken" below. During the update, confirm that the stack creates IAM resources with custom names.
+- **To the template with the app (ticket 008):** merge it, update the stack, run `check-foundation`, and only then `up`. It adds one role
+  and one policy. During the update, confirm that the stack creates IAM resources with custom names. No environment may exist meanwhile.
+- **A new version of Argo CD, External Secrets or Envoy Gateway:** Dependabot does not see them. Replace the file in `cluster/<name>/charts/`, and
+  in `Chart.yaml` its version, source and sha256. The images are in `values.yaml`, with their digests. For a new version of
+  Kubernetes also replace `cluster/schemas/`. `verify.sh` says what does not fit together.
 - **Remove:** run `down` first, because AWS keeps the service roles while a cluster or a database exists. Then empty the bucket `notes-api-terraform-state-...` in the S3 console, with
   "Empty": that also deletes the old versions. Then delete the stack. A bucket that is not empty blocks this.
   It removes everything the stack created, **including all images**.
@@ -147,6 +198,24 @@ start it again.
   message says "what it created is removed", nothing is left. Otherwise see "AWS still has" below. Ask for a higher quota in Service Quotas, and wait for the answer.
 - **"AccessDenied" or "is not authorized to perform":** the message names the missing right. First check that the stack
   has the template from `main`: merging does not update it. If it has, `aws/foundation.yaml` needs a change.
+- **"up refuses: nobody has chosen a version" or "... the registry has no image with the tag":** nothing was created. See "Choose the version".
+- **`up` is red with an error about `aws_eks_access_entry.human`:** only your own access failed, but `up` then removes everything. AWS does not
+  document whether it looks at your user or role with GitHub's rights, and GitHub has no right to read it. Delete the secret `AWS_READER_ARN`
+  and run `up` once without it. If that works, this was the reason: `aws/foundation.yaml` then needs the right that the message names.
+- **"up refuses: the GitHub secret AWS_READER_ARN ...":** nothing was created. The message says what is wrong with it. See step 6 of the setup.
+- **`deploy` is red:** the last line says what failed. Above it are the state in Argo CD, the pods that are not ready, the last warnings, and the
+  log of the migrations. The environment stays, so look at it. To try again, run `down`, wait until it is green, correct the reason, and start
+  `up`. "Re-run failed jobs" does **not** help: GitHub offers it only when the whole run is over, and then `remove` has removed the cluster.
+  - **The migrations failed:** no new version of notes-api was started. The log says why. Correct it in `notes-api`, and choose the new version.
+  - **`ExternalSecret database` or `SecretStore aws` is not healthy:** the password did not arrive. "AccessDenied" means that the role
+    `notes-api-secrets` is missing or different: update the stack.
+  - **A pod does not start:** "ImagePullBackOff" is a wrong version or a registry that does not answer, "OOMKilled" too small a limit in
+    `cluster/`, "Insufficient memory" too little room on the two nodes.
+  - **"exceeded quota":** something in a chart asked for a load balancer or a disk. The cluster refused, as it should. Switch it off in `values.yaml`.
+  - **"the test through the gateway failed" or "no tunnel to the gateway":** everything runs, but a request got the wrong answer. The message says which.
+  - **"another version runs":** `main` changed while `up` was running. Run `down`, and then `up`.
+  - **"took too long":** the message names what was still missing. If nothing explains it, run `down` and `up` once more.
+- **`verify-environment` is red with "the app or the gateway is not ready":** `deploy` still runs, or it failed. The run of `up` says why.
 - **"terraform apply took too long":** AWS needed more than 25 minutes. `up` stopped to have time for the removal. Try again.
 - **The stack fails because the identity provider already exists:** an account can have only one for
   GitHub. In IAM, Identity providers, open `token.actions.githubusercontent.com`. If nothing uses it,
@@ -188,6 +257,9 @@ start it again.
   7. Run `down`. It must be green.
 - **"AWS still has: network-interface ..., security-group ...":** EKS can leave these behind. They do not have our tags, so
   GitHub may not delete them, and they block the network. They cost nothing. Do steps 4, 6 and 7 above.
+- **"AWS still has: network-interface ... (ELB ...)":** something in the cluster made a load balancer, although the cluster should refuse that.
+  **It costs money.** Open EC2, Load Balancers, and find the name that the message shows after "ELB". Check that it is in our VPC. Delete it,
+  wait some minutes, and run `down`. If a firewall group is left after that, do steps 6 and 7 above.
 - **"could not check":** AWS did not answer, or refused to. So something is not known, and the run is red. `down` removes
   anyway, and also lists what it found: other things can be left too. Run it again. If it stays, the message shows the reason.
 - **"could not decide whether to remove something":** `remove-expired`, or the job `remove` of `up`, asked for up to 5 minutes, and

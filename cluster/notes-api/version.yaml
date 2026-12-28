@@ -1,0 +1,3 @@
+# The version of notes-api that runs: the full commit id on main of notes-api, 40 characters. README.md says how to choose it.
+# Only zeros mean that nobody has chosen one yet: then "up" refuses.
+version: "e8a13b9a4e582d3181116fe4c4c1aad4b70f0894"

@@ -8,8 +8,12 @@ import { fileURLToPath } from 'node:url';
 const TYPES = {
   aws_db_instance: 1,
   aws_db_subnet_group: 1,
+  aws_eks_access_entry: 2, // GitHub, and the role that checks. The human is the third, if there is one
+  aws_eks_access_policy_association: 1, // the only administrator
+  aws_eks_addon: 1,
   aws_eks_cluster: 1,
   aws_eks_node_group: 1,
+  aws_eks_pod_identity_association: 1,
   aws_internet_gateway: 1,
   aws_route_table: 1,
   aws_route_table_association: 2,

@@ -1,0 +1,23 @@
+# The program that turns the gateway in cluster/notes-api into a running Envoy.
+gateway-helm:
+  global:
+    images:
+      envoyGateway:
+        # It also decides the version and the digest of Envoy itself.
+        image: docker.io/envoyproxy/gateway:v1.10.1@sha256:2a44052a88f02ae07e693543b19f88a8b800e6487433b9ec63d3eefff05cf9fd
+  crds:
+    gatewayAPI:
+      safeUpgradePolicy:
+        enabled: false # protects a cluster that lives longer than ours
+  topologyInjector:
+    enabled: false # only useful with several copies of Envoy in several zones
+  deployment:
+    envoyGateway:
+      resources:
+        requests: { cpu: 50m, memory: 128Mi }
+        limits: { memory: 512Mi }
+  certgen:
+    job:
+      resources:
+        requests: { cpu: 25m, memory: 32Mi }
+        limits: { memory: 128Mi }

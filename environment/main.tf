@@ -32,7 +32,15 @@ variable "expires_at" {
   }
 }
 
-# For the addresses of the two roles below. AWS answers it without any right.
+variable "reader_arn" {
+  description = "The AWS user or role of the human, who may look into the cluster. Empty: nobody"
+  type        = string
+  default     = ""
+  # It contains the account number and a name, and the log is public. scripts/environment.js hides them too.
+  sensitive = true
+}
+
+# For the addresses of the roles below. AWS answers it without any right.
 data "aws_caller_identity" "this" {}
 
 locals {
@@ -107,7 +115,8 @@ resource "aws_route_table_association" "public" {
   route_table_id = aws_route_table.public.id
 }
 
-# The human creates both roles in aws/foundation.yaml. GitHub may only hand over exactly these two.
+# The human creates every role in aws/foundation.yaml. GitHub may only hand them over: this one, and those of the nodes and of
+# External Secrets.
 resource "aws_eks_cluster" "this" {
   name     = local.name
   version  = "1.36"
@@ -119,7 +128,7 @@ resource "aws_eks_cluster" "this" {
     support_type = "STANDARD"
   }
 
-  # Whoever creates a cluster would become its administrator. Nobody has access until ticket 008 decides who.
+  # Whoever creates a cluster would become its administrator, without a word about it here. The entries below say who has access.
   access_config {
     authentication_mode                         = "API"
     bootstrap_cluster_creator_admin_permissions = false
@@ -127,7 +136,7 @@ resource "aws_eks_cluster" "this" {
 
   vpc_config {
     subnet_ids = [for subnet in aws_subnet.public : subnet.id]
-    # Public, because GitHub needs it in ticket 008. Private too, so that the nodes reach it inside the network.
+    # Public, because GitHub's machines have no fixed address. Private too, so that the nodes reach it inside the network.
     endpoint_public_access  = true
     endpoint_private_access = true
   }
@@ -152,6 +161,63 @@ resource "aws_eks_node_group" "this" {
 
   # The nodes need the way to the internet to join, and until they are gone.
   depends_on = [aws_route_table_association.public]
+}
+
+# Who gets into the cluster. GitHub installs the app, so it is administrator: the role that creates this environment.
+resource "aws_eks_access_entry" "github" {
+  cluster_name  = aws_eks_cluster.this.name
+  principal_arn = "arn:aws:iam::${data.aws_caller_identity.this.account_id}:role/notes-api-environment"
+  type          = "STANDARD"
+  tags          = local.tags
+}
+
+resource "aws_eks_access_policy_association" "github" {
+  cluster_name  = aws_eks_cluster.this.name
+  principal_arn = aws_eks_access_entry.github.principal_arn
+  policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+
+  access_scope {
+    type = "cluster"
+  }
+}
+
+# The other two are only in a group. cluster/base/templates/readers.yaml says what it may read: no secrets.
+resource "aws_eks_access_entry" "check" {
+  cluster_name      = aws_eks_cluster.this.name
+  principal_arn     = "arn:aws:iam::${data.aws_caller_identity.this.account_id}:role/notes-api-check"
+  kubernetes_groups = ["notes-api-readers"]
+  type              = "STANDARD"
+  tags              = local.tags
+}
+
+resource "aws_eks_access_entry" "human" {
+  # Whether there is a human is no secret, only who it is.
+  count = nonsensitive(var.reader_arn != "") ? 1 : 0
+
+  cluster_name      = aws_eks_cluster.this.name
+  principal_arn     = var.reader_arn
+  kubernetes_groups = ["notes-api-readers"]
+  type              = "STANDARD"
+  tags              = local.tags
+}
+
+# A small program on each node. It gives a pod its role in AWS, without a key that somebody has to store.
+resource "aws_eks_addon" "pod_identity" {
+  cluster_name = aws_eks_cluster.this.name
+  addon_name   = "eks-pod-identity-agent"
+  tags         = local.tags
+
+  # It is only ready when it runs on the nodes.
+  depends_on = [aws_eks_node_group.this]
+}
+
+# Only the pod of External Secrets gets the role that can read the password of the database.
+resource "aws_eks_pod_identity_association" "secrets" {
+  cluster_name    = aws_eks_cluster.this.name
+  namespace       = "external-secrets"
+  service_account = "external-secrets"
+  role_arn        = "arn:aws:iam::${data.aws_caller_identity.this.account_id}:role/notes-api-secrets"
+  tags            = local.tags
 }
 
 resource "aws_db_subnet_group" "this" {

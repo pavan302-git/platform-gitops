@@ -1,0 +1,20 @@
+{{- range .Values.namespaces }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ . }}
+---
+# Each of these would create something in AWS that costs money, and that Terraform does not know and cannot remove.
+# So the cluster refuses them, whatever a chart asks for.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: nothing-that-costs-extra
+  namespace: {{ . }}
+spec:
+  hard:
+    services.loadbalancers: "0"
+    services.nodeports: "0"
+    persistentvolumeclaims: "0"
+---
+{{- end }}

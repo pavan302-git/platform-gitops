@@ -1,0 +1,12 @@
+# The chart of others is checked in under charts/, unchanged. So what is tested is what Argo CD installs, and it needs no other registry.
+# To update it: replace the file, the version, the source and the sha256, and the images in values.yaml. test/cluster.test.js compares them.
+apiVersion: v2
+name: external-secrets
+version: 0.0.0
+annotations:
+  source: https://github.com/external-secrets/external-secrets/releases/download/helm-chart-2.13.0/external-secrets-2.13.0.tgz
+  sha256: f693a96f0d929a07e000dd39e68b92a1a1343c5bc440ebab091b03da30bcac3a
+dependencies:
+  - name: external-secrets
+    version: 2.13.0
+    repository: https://charts.external-secrets.io

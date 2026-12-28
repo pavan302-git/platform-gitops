@@ -7,11 +7,17 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createAws } from '../scripts/check-foundation.js';
-import { createEnvironment, createTerraform, decide, isExpired, passOn, readSchedule, UNTIL, waitUntilOver } from '../scripts/environment.js';
+import {
+  createEnvironment, createTerraform, decide, isExpired, namesToHide, passOn, readSchedule, UNTIL, waitUntilOver,
+} from '../scripts/environment.js';
+import { readVersion } from '../scripts/version.js';
 
 const NOW = Date.parse('2026-01-31T12:00:00Z');
 const LATER = '2026-01-31T13:00:00Z'; // 1 hour ahead, what "up" writes
 const EARLIER = '2026-01-31T11:00:00Z';
+const VERSION = 'a1'.repeat(20);
+// The same order on every computer, whatever its language.
+const byText = (one, other) => (one < other ? -1 : Number(one > other));
 
 const BY_NAME = ['cluster', 'nodegroup', 'db-instance', 'db-subnet-group'];
 const network = [
@@ -68,7 +74,7 @@ const tagsOf = ({ expiresAt }) => Object.entries({ project: 'notes-api', layer: 
 // changes: what an answer of EKS or RDS says differently, by type. left: what is related to us in AWS.
 // broken: AWS refuses this one command.
 function pretend({
-  resources = [], state, schedule = 'active', extraTags = [], now = () => NOW, clock = () => 0, changes = {}, broken,
+  resources = [], state, schedule = 'active', reader, version = () => VERSION, extraTags = [], now = () => NOW, clock = () => 0, changes = {}, broken,
   left = resources.length > 1 ? related() : nothingRelated(), ...terraformDoes
 } = {}) {
   const world = { resources, state, changes, left, commands: [], sleeps: 0, logs: [], passedOn: [] };
@@ -103,7 +109,7 @@ function pretend({
     },
     'describe-network-interfaces': (args) => {
       assert.deepEqual(args, ['--filters', IN_OUR_VPC]);
-      return { NetworkInterfaces: world.left.interfaces.map((NetworkInterfaceId) => ({ NetworkInterfaceId })) };
+      return { NetworkInterfaces: world.left.interfaces.map((each) => (typeof each === 'string' ? { NetworkInterfaceId: each } : each)) };
     },
     'describe-volumes': ([, filter]) => {
       const ids = filter === 'Name=tag:eks:cluster-name,Values=notes-api'
@@ -123,6 +129,11 @@ function pretend({
     'describe-secret': ([, arn]) => {
       if (world.left.oldSecrets?.includes(arn)) throw refusal('ResourceNotFoundException');
       return { ARN: arn, ...world.left.settings };
+    },
+    'describe-images': (args) => {
+      assert.deepEqual(args, ['--repository-name', 'notes-api', '--image-ids', `imageTag=${VERSION}`]);
+      if (terraformDoes.image instanceof Error) throw terraformDoes.image;
+      return terraformDoes.image ?? { imageDetails: [{}] };
     },
     'describe-scaling-activities': (args) => {
       assert.deepEqual(args, ['--auto-scaling-group-name', 'eks-1']);
@@ -176,7 +187,7 @@ function pretend({
     return (terraformDoes[command] ?? normal[command])(args, world);
   };
   const environment = createEnvironment({
-    account: 'ACCOUNT', aws, terraform, now, clock,
+    account: 'ACCOUNT', aws, terraform, reader, version, now, clock,
     schedule: async () => { if (schedule instanceof Error) throw schedule; return schedule; },
     sleep: async (duration) => { world.sleeps += 1; terraformDoes.onSleep?.(world, duration); },
     log: (line) => world.logs.push(line),
@@ -547,6 +558,10 @@ const leftovers = {
   'a disk with the tag of EKS': [{ left: { volumes: ['vol-9'], tagOnVolumes: true } }, /volume vol-9/],
   'a disk without any tag, that a node had': [{ left: { volumes: ['vol-1'], tagOnVolumes: false } }, /volume vol-1/],
   'a network interface of EKS': [{ resources: ['vpc'], left: { interfaces: ['eni-9'] } }, /network-interface eni-9/],
+  'a load balancer that something in the cluster made': [{
+    resources: ['vpc'],
+    left: { interfaces: [{ NetworkInterfaceId: 'eni-9', Description: 'ELB net/k8s-envoy/1' }], groups: [{ GroupId: 'sg-9', GroupName: 'k8s-elb-1' }] },
+  }, /network-interface eni-9 \(ELB net\/k8s-envoy\/1\), security-group sg-9/],
   'a firewall group of EKS': [{ resources: ['vpc'], left: { groups: [{ GroupId: 'sg-9', GroupName: 'eks-cluster-sg-1' }] } }, /security-group sg-9/],
   'the database': [{ resources: ['db-instance'] }, /db-instance notes-api \(available\)/],
   'a database that is still being deleted': [
@@ -614,7 +629,7 @@ test('the list of questions is complete', async () => {
   const asked = new Set();
   world.onAsk = (command) => asked.add(command);
   assert.equal(await environment.decideNow(), 'keep');
-  assert.deepEqual([...asked].sort(), [...QUESTIONS].sort());
+  assert.deepEqual([...asked].sort(byText), [...QUESTIONS].sort(byText));
 });
 
 for (const broken of QUESTIONS) {
@@ -988,10 +1003,69 @@ test('verify passes only for a complete environment that has not expired', async
   }
 });
 
+test('up refuses an identity that cannot get access, before it creates anything, and does not show it', async () => {
+  const user = 'arn:aws:iam::ACCOUNT:user/somebody';
+  for (const reader of [undefined, '', user, 'arn:aws:iam::ACCOUNT:role/a-role', 'arn:aws:iam::ACCOUNT:role/aws-reserved/sso.amazonaws.com/a_role']) {
+    const { environment, ran } = pretend({ reader });
+    await environment.up();
+    assert.deepEqual(ran(), ['apply', 'plan'], reader);
+  }
+  for (const [reader, expected] of [
+    ['arn:aws:iam::ACCOUNT:root', /is the root user/],
+    ['arn:aws:sts::ACCOUNT:assumed-role/a-role/somebody', /is the address of a session.*aws iam get-role --role-name <name> --query Role.Arn --output text/],
+    ['arn:aws:iam::OTHER:user/somebody', /must look like/],
+    [`${user} `, /must look like/],
+    [`${user}\n::warning::x`, /must look like/],
+    ['somebody', /must look like/],
+    ['arn:aws:iam::ACCOUNT:role/notes-api-environment', /is a role of this project/],
+    ['arn:aws:iam::ACCOUNT:role/notes-api-check', /is a role of this project/],
+  ]) {
+    const { environment, ran, world } = pretend({ reader });
+    await assert.rejects(environment.up(), (error) => {
+      assert.match(error.message, /^up refuses: the GitHub secret AWS_READER_ARN/);
+      assert.match(error.message, expected);
+      assert.doesNotMatch(error.message, /somebody|OTHER|\n/);
+      return true;
+    });
+    assert.deepEqual([ran(), world.passedOn], [[], []], reader);
+  }
+});
+
+test('up refuses before it creates anything if no version is chosen or its image is missing, and passes on nothing', async () => {
+  const zeros = () => readVersion(`version: "${'0'.repeat(40)}"\n`);
+  for (const [name, options, expected] of [
+    ['only zeros', { version: zeros }, /up refuses: nobody has chosen a version.*README/],
+    ['no such image', { image: refusal('ImageNotFoundException') }, new RegExp(`up refuses: the registry has no image with the tag ${VERSION}`)],
+    ['no answer', { image: refusal('AccessDenied') }, /up refuses: could not check.*AccessDenied/],
+    ['an empty answer', { image: {} }, /up refuses: could not check: AWS gave no image/],
+  ]) {
+    const { environment, ran, world } = pretend(options);
+    await assert.rejects(environment.up(), expected, name);
+    assert.deepEqual([ran(), world.passedOn], [[], []], name);
+  }
+  // Removing never depends on it.
+  const { environment, ran } = pretend({ resources: inAws(EARLIER), state: inState(EARLIER), version: zeros, image: refusal('AccessDenied') });
+  await environment.removeExpired();
+  assert.deepEqual(ran(), ['destroy']);
+});
+
+test('the name of the human is hidden in the log, also where AWS writes it in another form', () => {
+  // GitHub hides the whole secret by itself, but the address of an entry contains only the name.
+  assert.deepEqual(namesToHide('arn:aws:iam::ACCOUNT:user/somebody'), ['somebody']);
+  assert.deepEqual(namesToHide('arn:aws:iam::ACCOUNT:role/some/path/a-role'), ['some/path/a-role', 'a-role']);
+  for (const none of [undefined, '', 'arn:aws:iam::ACCOUNT:root']) assert.deepEqual(namesToHide(none), []);
+  // Before anything else in the log, and also when the operation itself is refused.
+  const { stdout, status } = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/environment.js', import.meta.url)), 'nothing'], {
+    encoding: 'utf8', env: { ...process.env, TF_VAR_reader_arn: 'arn:aws:iam::ACCOUNT:role/some/path/a-role' },
+  });
+  assert.deepEqual(stdout.trim().split('\n'), ['::add-mask::some/path/a-role', '::add-mask::a-role', '::error::unknown operation: nothing']);
+  assert.equal(status, 1);
+});
+
 test('Terraform runs in the pinned image, and no secret is in the command line', () => {
   const calls = [];
   const statuses = [0, 2, 0];
-  const env = { GITHUB_RUN_ID: '77', AWS_SECRET_ACCESS_KEY: 'made-up-value' };
+  const env = { GITHUB_RUN_ID: '77', AWS_SECRET_ACCESS_KEY: 'made-up-value', TF_VAR_reader_arn: 'made-up-value' };
   const terraform = createTerraform('ACCOUNT', env, (command, args) => {
     calls.push([command, ...args].join(' '));
     return { status: statuses.shift() };
@@ -1003,6 +1077,7 @@ test('Terraform runs in the pinned image, and no secret is in the command line',
   assert.match(calls[1], / plan -input=false -no-color -x$/);
   for (const call of calls) {
     assert.match(call, /^docker run .*--hostname github-run-77 /);
+    assert.match(call, / -e TF_VAR_reader_arn /);
     assert.doesNotMatch(call, /made-up-value/);
   }
 });

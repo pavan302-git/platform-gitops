@@ -56,6 +56,10 @@ environment ,readonly validate -no-color
 # With a pretend AWS. The first command prints everything for the second one, which looks at every resource.
 environment ,readonly test -json -verbose | node scripts/check-plan.js
 
+echo "== charts"
+# Renders everything in cluster/ without network, and compares it with Kubernetes 1.36 and with our own rules.
+node scripts/check-charts.js
+
 echo "== workflows"
 run_tool --mount "type=bind,src=$(host_path .),dst=/repo,readonly" --workdir /repo "$actionlint" .github/workflows/*.yml
 

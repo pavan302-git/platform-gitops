@@ -1,0 +1,5 @@
+# notes-api itself. The order comes from argocd.argoproj.io/sync-wave: Argo CD starts a number only when everything
+# before it is healthy. -3: where the password is. -2: the password. -1: the migrations. 0: the app. 1: the gateway.
+apiVersion: v2
+name: notes-api
+version: 0.0.0

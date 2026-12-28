@@ -1,0 +1,4 @@
+# What Argo CD installs, and what it may do. scripts/deploy.js applies this, first the two tools and then the app.
+apiVersion: v2
+name: applications
+version: 0.0.0

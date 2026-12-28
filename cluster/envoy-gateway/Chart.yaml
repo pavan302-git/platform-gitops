@@ -1,0 +1,12 @@
+# The chart of others is checked in under charts/, unchanged. So what is tested is what Argo CD installs, and it needs no other registry.
+# To update it: replace the file, the version, the source and the sha256, and the images in values.yaml. test/cluster.test.js compares them.
+apiVersion: v2
+name: envoy-gateway
+version: 0.0.0
+annotations:
+  source: oci://docker.io/envoyproxy/gateway-helm:v1.10.1
+  sha256: dfbd40989c21e3a75434e45c5bbf0ecd4cdf5a05443861eaa4f1d80782cc3148
+dependencies:
+  - name: gateway-helm
+    version: v1.10.1
+    repository: oci://docker.io/envoyproxy

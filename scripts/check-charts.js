@@ -1,0 +1,319 @@
+// Renders every chart in cluster/ and checks the result: against Kubernetes 1.36, and against our own rules. It needs no network
+// and no cluster. scripts/verify.sh runs it.
+// cluster/schemas/ has the forms that Kubernetes 1.36.8 accepts, from github.com/yannh/kubernetes-json-schema, the folder
+// v1.36.8-standalone-strict, without the descriptions. A new kind needs its file there. The forms of other kinds, such as Gateway,
+// come from the definitions in the charts themselves. The definitions are not compared with a form: that project has none for them.
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseAllDocuments } from 'yaml';
+import { CHARTS, folder, render, runLocked } from './charts.js';
+
+// Made-up values for what scripts/deploy.js fills in.
+export const SETTINGS = { registry: 'REGISTRY/notes-api', databaseHost: 'DATABASE', databaseSecret: 'rds!db-SECRET' };
+const NEEDS_SETTINGS = ['applications', 'notes-api'];
+const BY_ARGO_CD = ['external-secrets', 'envoy-gateway', 'notes-api'];
+const REPOSITORY = 'https://github.com/pavan302-git/platform-gitops.git';
+const WAVE = 'argocd.argoproj.io/sync-wave';
+// What a node of the type t3.medium has for pods, in MiB: 4096, of which the machine shows about 3900, minus what EKS keeps for
+// Kubernetes (255 + 11 for each of 17 pods) and for a full memory (100). AWS documents at most 17 pods.
+export const NODE = { memory: 3900 - 442 - 100, pods: 17, number: 2 };
+// What runs there without us. On each node: the network, the proxy and the Pod Identity agent. Once: two copies of the DNS server.
+// Limits where AWS sets one, otherwise an estimate.
+export const SYSTEM = { pods: 3 * 2 + 2, memory: 3 * 2 * 100 + 2 * 170 };
+
+export function read(text) {
+  return parseAllDocuments(text).flatMap((document) => {
+    const [problem] = [...document.errors, ...document.warnings];
+    if (problem) throw problem;
+    return document.toJS() ?? [];
+  });
+}
+
+const groupOf = ({ apiVersion }) => (apiVersion.includes('/') ? apiVersion.split('/')[0] : '');
+const nameOf = ({ kind, metadata }) => `${kind} ${metadata.name}`;
+const podOf = ({ kind, spec }) => (kind === 'Pod' ? spec : kind === 'CronJob' ? spec.jobTemplate.spec.template.spec : spec?.template?.spec);
+const containersOf = (object) => [...(podOf(object)?.initContainers ?? []), ...(podOf(object)?.containers ?? [])];
+const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
+// The same order on every computer, whatever its language.
+const byText = (one, other) => (one < other ? -1 : Number(one > other));
+const sorted = (list) => [...new Set(list)].sort(byText);
+
+// "192Mi" in MiB. Missing or in another unit: not a number, so that every comparison fails.
+export function mebibytes(text) {
+  const [, number, unit] = /^(\d+)(Mi|Gi)$/.exec(text ?? '') ?? [];
+  return Number(number) * (unit === 'Gi' ? 1024 : 1);
+}
+
+// Everything in all charts, with the name of its chart.
+const everything = (charts) => Object.entries(charts).flatMap(([chart, objects]) => objects.map((object) => ({ chart, object })));
+
+const RULES = {
+  // A load balancer or a disk costs money, and Terraform does not know it.
+  'nothing that costs extra'(charts) {
+    const problems = [];
+    for (const { chart, object } of everything(charts)) {
+      const { kind, spec } = object;
+      const say = (what) => problems.push(`${chart}: ${nameOf(object)} ${what}`);
+      if (kind === 'Service' && !['ClusterIP', undefined].includes(spec.type)) say(`has the type ${spec.type}`);
+      if (['Ingress', 'PersistentVolumeClaim', 'PersistentVolume', 'StorageClass'].includes(kind)) say('must not exist');
+      if (spec?.volumeClaimTemplates?.length || podOf(object)?.volumes?.some((volume) => volume.persistentVolumeClaim || volume.ephemeral)) say('asks for a disk');
+      if (kind === 'EnvoyProxy' && spec.provider?.kubernetes?.envoyService?.type !== 'ClusterIP') say('would ask for a load balancer');
+      if (kind === 'GatewayClass') {
+        const { kind: to, name, namespace } = spec.parametersRef ?? {};
+        const found = charts[chart].some((each) => each.kind === 'EnvoyProxy' && to === 'EnvoyProxy' && each.metadata.name === name && each.metadata.namespace === namespace);
+        if (!found) say('does not use our EnvoyProxy, so it would ask for a load balancer');
+      }
+      if (kind === 'Gateway') {
+        const classes = everything(charts).filter(({ object: each }) => each.kind === 'GatewayClass').map(({ object: each }) => each.metadata.name);
+        if (!classes.includes(spec.gatewayClassName)) say('has a class that we do not define');
+        if (spec.infrastructure || spec.addresses) say('has its own settings for the network');
+      }
+    }
+    return problems;
+  },
+
+  'the cluster itself refuses what costs extra, in every place that we use'(charts) {
+    const spaces = charts.base.filter(({ kind }) => kind === 'Namespace').map(({ metadata }) => metadata.name);
+    const hard = { 'services.loadbalancers': '0', 'services.nodeports': '0', persistentvolumeclaims: '0' };
+    const closed = charts.base.filter(({ kind, spec }) => kind === 'ResourceQuota' && same(spec, { hard })).map(({ metadata }) => metadata.namespace);
+    const used = sorted(Object.values(CHARTS).map(([, namespace]) => namespace));
+    return [
+      ...(same(sorted(spaces), used) ? [] : [`base: the namespaces are ${sorted(spaces)}, not ${used}`]),
+      ...used.filter((name) => !closed.includes(name)).map((name) => `base: ${name} has no quota`),
+      // Whatever Argo CD installs must stay in these places.
+      ...everything(charts).filter(({ object }) => object.metadata.namespace && !used.includes(object.metadata.namespace))
+        .map(({ chart, object }) => `${chart}: ${nameOf(object)} is in ${object.metadata.namespace}`),
+    ];
+  },
+
+  'every image is fixed: those of others by digest, ours by commit'(charts) {
+    return everything(charts).flatMap(({ chart, object }) => containersOf(object).filter(({ image }) =>
+      !(chart === 'notes-api' ? /^REGISTRY\/notes-api:[0-9a-f]{40}$/ : /^[a-z0-9./-]+:[\w.-]+@sha256:[0-9a-f]{64}$/).test(image))
+      .map(({ image }) => `${chart}: ${nameOf(object)} uses ${image}`));
+  },
+
+  'no secret, no account number and no "latest"'(charts) {
+    // Definitions contain long texts with examples.
+    return everything(charts).filter(({ object }) => object.kind !== 'CustomResourceDefinition').flatMap(({ chart, object }) => {
+      const text = JSON.stringify(object);
+      return [
+        [object.kind === 'Secret' && (object.data || object.stringData), 'contains data'],
+        [/(?<![\w.])\d{12}(?!\w)/.test(text), 'contains something like an account number'],
+        [/:latest\b/.test(text), 'uses "latest"'],
+        [/\b(AKIA|ASIA)[A-Z0-9]{16}\b/.test(text), 'contains an AWS key'],
+        [containersOf(object).some(({ env = [] }) => env.some(({ name, value }) => /PASSWORD|TOKEN|DATABASE_URL/.test(name) && value)), 'has a password in its settings'],
+      ].filter(([found]) => found).map(([, what]) => `${chart}: ${nameOf(object)} ${what}`);
+    });
+  },
+
+  'our containers have no rights, and every container has a limit'(charts) {
+    const problems = [];
+    for (const { chart, object } of everything(charts)) {
+      if (object.spec?.replicas === 0) continue;
+      const pod = podOf(object);
+      for (const container of containersOf(object)) {
+        const say = (what) => problems.push(`${chart}: ${nameOf(object)}, ${container.name}: ${what}`);
+        const { requests, limits } = container.resources ?? {};
+        if (!(mebibytes(limits?.memory) > 0) || !(mebibytes(requests?.memory) > 0) || !requests?.cpu) say('has no limit or request');
+        if (chart !== 'notes-api') continue;
+        if (!limits?.cpu) say('has no limit for the processor');
+        const { runAsNonRoot, runAsUser, seccompProfile } = pod.securityContext ?? {};
+        if (runAsNonRoot !== true || runAsUser !== 1000 || seccompProfile?.type !== 'RuntimeDefault') say('can run as root');
+        if (!same(container.securityContext, { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] } })) say('has too many rights');
+        if (pod.automountServiceAccountToken !== false || pod.hostNetwork || pod.hostPID || pod.hostIPC || pod.volumes.some(({ hostPath }) => hostPath)) say('can reach Kubernetes or the node');
+      }
+    }
+    return problems;
+  },
+
+  'the order is password, migrations, app, gateway'({ 'notes-api': objects }) {
+    const find = (kind, name) => objects.find((each) => each.kind === kind && each.metadata.name === name);
+    const order = [[['SecretStore', 'aws'], ['ConfigMap', 'database-certificate']], [['ExternalSecret', 'database']], [['Job', 'migrations']],
+      [['Deployment', 'notes-api'], ['Service', 'notes-api']], [['Gateway', 'notes-api'], ['HTTPRoute', 'notes-api']]];
+    const problems = [];
+    let before = -Infinity;
+    for (const step of order) {
+      const waves = step.map(([kind, name]) => Number(find(kind, name)?.metadata.annotations?.[WAVE] ?? Number.NaN));
+      if (!waves.every((wave) => wave === waves[0] && wave > before)) problems.push(`notes-api: ${step.map((each) => each.join(' '))} is missing or comes too early`);
+      [before] = waves;
+    }
+    if (objects.length !== order.flat().length) problems.push('notes-api: there is something without a place in the order');
+    // Argo CD waits for a hook of the kind "Sync" and stops when it fails. PreSync would run before the password exists, and
+    // PostSync after the app. Without a hook, a Job that has run once would never run again.
+    const job = find('Job', 'migrations');
+    const app = find('Deployment', 'notes-api');
+    const { 'argocd.argoproj.io/hook': hook, 'argocd.argoproj.io/hook-delete-policy': deletion } = job?.metadata.annotations ?? {};
+    if (hook !== 'Sync' || deletion !== 'BeforeHookCreation') problems.push('notes-api: the migrations are no step of the release');
+    if (!same(job?.spec.template.spec.containers[0].command, ['node', 'src/migrate.js'])) problems.push('notes-api: the job does not run the migrations');
+    if (job?.spec.template.spec.restartPolicy !== 'Never' || !(job?.spec.backoffLimit <= 2) || !(job?.spec.activeDeadlineSeconds <= 180)) problems.push('notes-api: the migrations could try for too long');
+    const settings = (object) => object?.spec.template.spec.containers[0];
+    if (settings(job)?.image !== settings(app)?.image) problems.push('notes-api: the migrations belong to another version');
+    const address = [{ name: 'DATABASE_URL', valueFrom: { secretKeyRef: { name: 'database', key: 'url' } } }];
+    if (!same(settings(job)?.env, address)) problems.push('notes-api: the migrations do not use the password from AWS');
+    if (!same(settings(app)?.env, [...address, { name: 'TRUSTED_PROXY_HOPS', value: '1' }])) problems.push('notes-api: the settings of the app are wrong');
+    return problems;
+  },
+
+  'the password comes from AWS, and the app checks the certificate of the database'({ 'notes-api': objects }) {
+    const secret = objects.find(({ kind }) => kind === 'ExternalSecret')?.spec;
+    const certificate = objects.find(({ kind, metadata }) => kind === 'ConfigMap' && metadata.name === 'database-certificate');
+    const url = 'postgres://notes:{{ .password | urlquery | replace "+" "%20" }}@DATABASE:5432/notes?sslmode=verify-full&sslrootcert=/etc/database/rds-us-east-2.pem';
+    return [
+      [same(secret?.target.template.data, { url }), 'the address of the database is wrong'],
+      [secret?.data.length === 1 && secret.data[0].remoteRef.key === SETTINGS.databaseSecret && secret.data[0].remoteRef.property === 'password', 'the password comes from somewhere else'],
+      [same(Object.keys(certificate?.data ?? {}), ['rds-us-east-2.pem']), 'the certificate is missing'],
+      [objects.filter((object) => podOf(object)).every((object) => containersOf(object).every(({ volumeMounts }) =>
+        same(volumeMounts, [{ name: 'database-certificate', mountPath: '/etc/database', readOnly: true }]))), 'a container cannot read the certificate'],
+    ].filter(([isRight]) => !isRight).map(([, what]) => `notes-api: ${what}`);
+  },
+
+  'the gateway only passes on /notes'(charts) {
+    const routes = everything(charts).filter(({ object }) => /Route$|^ListenerSet$/.test(object.kind));
+    const rules = [{
+      matches: [{ path: { type: 'PathPrefix', value: '/notes' } }],
+      backendRefs: [{ group: '', kind: 'Service', name: 'notes-api', port: 80, weight: 1 }],
+    }];
+    return routes.length === 1 && routes[0].object.kind === 'HTTPRoute' && same(routes[0].object.spec.rules, rules) ? [] : ['notes-api: there must be exactly one route, for /notes'];
+  },
+
+  'Argo CD may install exactly what our charts contain, from main of this repository'(charts) {
+    const problems = [];
+    const { spec } = charts.applications.find(({ kind }) => kind === 'AppProject') ?? { spec: {} };
+    const objects = BY_ARGO_CD.flatMap((chart) => charts[chart]);
+    // A definition says whether its kind belongs to a namespace. For the kinds of Kubernetes, these are the ones that do not.
+    const everywhere = new Set(['CustomResourceDefinition', 'ClusterRole', 'ClusterRoleBinding', 'Namespace', 'PersistentVolume',
+      'ValidatingAdmissionPolicy', 'ValidatingAdmissionPolicyBinding', 'ValidatingWebhookConfiguration', 'MutatingWebhookConfiguration',
+      ...objects.filter(({ kind, spec: each }) => kind === 'CustomResourceDefinition' && each.scope === 'Cluster').map(({ spec: each }) => each.names.kind)]);
+    const kinds = (inCluster) => sorted(objects.filter(({ kind }) => everywhere.has(kind) === inCluster).map((object) => `${groupOf(object)}/${object.kind}`));
+    const allowed = (list = []) => sorted(list.map(({ group, kind }) => `${group}/${kind}`));
+    for (const [name, list, needed] of [['clusterResourceWhitelist', allowed(spec.clusterResourceWhitelist), kinds(true)], ['namespaceResourceWhitelist', allowed(spec.namespaceResourceWhitelist), kinds(false)]]) {
+      if (!same(list, needed)) problems.push(`applications: ${name} has ${list}, but the charts contain ${needed}`);
+    }
+    const server = 'https://kubernetes.default.svc';
+    const places = BY_ARGO_CD.map((chart) => CHARTS[chart][1]);
+    if (!same(spec.sourceRepos, [REPOSITORY])) problems.push('applications: another repository is allowed');
+    if (!same(spec.destinations, places.map((namespace) => ({ server, namespace })))) problems.push('applications: another place is allowed');
+
+    const applications = charts.applications.filter(({ kind }) => kind === 'Application');
+    if (!same(sorted(applications.map(({ metadata }) => metadata.name)), sorted(BY_ARGO_CD))) problems.push('applications: there is another application');
+    for (const { metadata: { name }, spec: { project, source: { helm, ...source }, destination, syncPolicy } } of applications) {
+      const [release, namespace] = CHARTS[name] ?? [];
+      const right = release === name && project === 'notes-api' && same(source, { repoURL: REPOSITORY, targetRevision: 'main', path: `cluster/${name}` })
+        && same(destination, { server, namespace })
+        && same(helm, name === 'notes-api' ? { valueFiles: ['values.yaml', 'version.yaml'], valuesObject: { databaseHost: 'DATABASE', databaseSecret: 'rds!db-SECRET', registry: 'REGISTRY/notes-api' } } : undefined)
+        && same(syncPolicy.automated, { prune: true, selfHeal: false }) && syncPolicy.retry.limit <= 3;
+      if (!right) problems.push(`applications: ${name} installs something else`);
+    }
+    if (applications.length + 1 !== charts.applications.length) problems.push('applications: there is something else');
+    return problems;
+  },
+
+  'readers see pods, events, nodes, Argo CD and the gateway, but no secrets'(charts) {
+    const problems = [];
+    const READERS = 'notes-api-readers';
+    const role = charts.base.find(({ kind, metadata }) => kind === 'ClusterRole' && metadata.name === READERS);
+    const verbs = ['get', 'list', 'watch'];
+    if (!same(role?.rules, [
+      { apiGroups: [''], resources: ['events', 'namespaces', 'nodes', 'pods'], verbs },
+      { apiGroups: ['events.k8s.io'], resources: ['events'], verbs },
+      { apiGroups: ['argoproj.io'], resources: ['applications', 'appprojects'], verbs },
+      { apiGroups: ['gateway.networking.k8s.io'], resources: ['gatewayclasses', 'gateways', 'httproutes'], verbs },
+    ]) || role.aggregationRule) problems.push('base: the rights of the readers are different');
+    // Nobody else may give this group more, or give something to everybody who can sign in.
+    for (const { chart, object } of everything(charts).filter(({ object: { kind } }) => /^(Cluster)?RoleBinding$/.test(kind))) {
+      const groups = (object.subjects ?? []).filter(({ kind }) => kind !== 'ServiceAccount').map(({ kind, name }) => `${kind} ${name}`);
+      const isOurs = chart === 'base' && object.kind === 'ClusterRoleBinding' && same(object.roleRef, { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: READERS });
+      if (!same(groups, isOurs ? [`Group ${READERS}`] : [])) problems.push(`${chart}: ${nameOf(object)} gives rights to ${groups}`);
+    }
+    return problems;
+  },
+
+  'everything fits on two small nodes'(charts) {
+    const { pods, memory, largest } = room(charts);
+    // One node must be able to hold the largest pod after everything else is spread, so that much is kept free.
+    const space = NODE.number * NODE.memory - largest;
+    return [
+      ...(memory <= space ? [] : [`all limits together are ${memory} MiB, and there is room for ${space}`]),
+      ...(pods <= NODE.number * NODE.pods - 6 ? [] : [`${pods} pods, and there must be room for 6 more than that`]),
+    ];
+  },
+};
+
+// The most that can run at the same time: every limit is used, and every job and one more copy of a new version run too.
+export function room(charts) {
+  const found = everything(charts).filter(({ object }) => podOf(object)).map(({ object: { kind, spec }, object }) => ({
+    copies: kind === 'Job' ? 1 : (spec.replicas ?? 1) + (kind === 'Deployment' && spec.replicas > 1 ? 1 : 0),
+    // Containers that start one after the other share the room with those that stay.
+    memory: Math.max(...(podOf(object).initContainers ?? []).map(({ resources }) => mebibytes(resources?.limits?.memory)),
+      podOf(object).containers.reduce((sum, { resources }) => sum + mebibytes(resources?.limits?.memory), 0)),
+  })).filter(({ copies }) => copies > 0);
+  // Envoy itself is in no chart: Envoy Gateway starts it, with a second small container that gets 32 Mi and no limit.
+  for (const { object: { spec } } of everything(charts).filter(({ object }) => object.kind === 'EnvoyProxy')) {
+    const { replicas = 1, container } = spec.provider.kubernetes.envoyDeployment;
+    found.push({ copies: replicas, memory: mebibytes(container.resources.limits.memory) + 64 });
+  }
+  return {
+    pods: found.reduce((sum, { copies }) => sum + copies, SYSTEM.pods),
+    memory: found.reduce((sum, { copies, memory }) => sum + copies * memory, SYSTEM.memory),
+    largest: Math.max(...found.map(({ memory }) => memory)),
+  };
+}
+
+export function problemsIn(charts) {
+  return Object.entries(RULES).flatMap(([name, rule]) => rule(charts).map((problem) => `${problem} (${name})`));
+}
+
+// The form of a kind, from its definition: strict, so an unknown field is an error, as when Kubernetes itself is asked.
+function strictly(schema) {
+  if (Array.isArray(schema)) return schema.map(strictly);
+  if (schema === null || typeof schema !== 'object') return schema;
+  const { description, 'x-kubernetes-int-or-string': either, 'x-kubernetes-preserve-unknown-fields': open, nullable, properties, ...rest } = schema;
+  const result = Object.fromEntries(Object.entries(rest).filter(([key]) => !key.startsWith('x-kubernetes-') && key !== 'default')
+    .map(([key, value]) => [key, ['items', 'additionalProperties', 'allOf', 'anyOf', 'oneOf', 'not'].includes(key) ? strictly(value) : value]));
+  if (properties) {
+    result.properties = Object.fromEntries(Object.entries(properties).map(([key, value]) => [key, strictly(value)]));
+    // Without a type, it is only a condition on something that is described elsewhere.
+    if (!open && !('additionalProperties' in result) && result.type === 'object') result.additionalProperties = false;
+  }
+  if (either) delete result.type;
+  if (nullable && result.type) result.type = [result.type, 'null'];
+  return result;
+}
+
+export function schemasFrom(objects) {
+  return Object.fromEntries(objects.filter(({ kind }) => kind === 'CustomResourceDefinition').flatMap(({ spec }) =>
+    spec.versions.map(({ name, schema: { openAPIV3Schema } }) => {
+      const schema = strictly(openAPIV3Schema);
+      schema.properties = { ...schema.properties, apiVersion: { type: 'string' }, kind: { type: 'string' }, metadata: { type: 'object' } };
+      return [`${spec.names.kind}-${spec.group.split('.')[0]}-${name}.json`.toLowerCase(), schema];
+    })));
+}
+
+function checkForms(charts) {
+  const objects = Object.values(charts).flat();
+  const forms = mkdtempSync(join(tmpdir(), 'platform-gitops-charts-'));
+  try {
+    for (const [file, schema] of Object.entries(schemasFrom(objects))) writeFileSync(join(forms, file), JSON.stringify(schema));
+    const place = '{{.ResourceKind}}{{.KindSuffix}}.json';
+    const others = objects.filter(({ kind }) => kind !== 'CustomResourceDefinition');
+    const { status, stdout, stderr } = runLocked('kubeconform', { '/forms': forms, '/schemas': join(folder, 'schemas') }, [
+      '-strict', '-summary', '-kubernetes-version', '1.36.8', '-schema-location', `/schemas/${place}`, '-schema-location', `/forms/${place}`, '-',
+    ], { input: others.map((object) => JSON.stringify(object)).join('\n---\n') });
+    // The summary is the proof that it has looked at all of them.
+    const all = `${others.length} resources found parsing stdin - Valid: ${others.length}, Invalid: 0, Errors: 0, Skipped: 0`;
+    return status === 0 && stdout.includes(all) ? [] : [`not all are valid for Kubernetes 1.36:\n${stdout}${stderr}`];
+  } finally {
+    rmSync(forms, { recursive: true });
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const charts = Object.fromEntries(Object.keys(CHARTS).map((chart) => [chart, read(render(chart, NEEDS_SETTINGS.includes(chart) ? SETTINGS : {}))]));
+  const problems = [...checkForms(charts), ...problemsIn(charts)];
+  for (const problem of problems) console.error(problem);
+  if (problems.length > 0) process.exit(1);
+  const { pods, memory } = room(charts);
+  console.log(`${Object.values(charts).flat().length} objects are valid. At most ${pods} pods and ${memory} MiB, on two nodes with ${NODE.pods} and ${NODE.memory} each.`);
+}

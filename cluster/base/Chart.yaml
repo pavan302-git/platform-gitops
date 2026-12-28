@@ -1,0 +1,5 @@
+# What must exist before anything else: the places, the ban on what costs extra, and what readers may see.
+# Only scripts/deploy.js applies it, so Argo CD cannot lift the ban.
+apiVersion: v2
+name: base
+version: 0.0.0

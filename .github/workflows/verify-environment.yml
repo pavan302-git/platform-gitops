@@ -13,3 +13,4 @@ jobs:
     uses: ./.github/workflows/verify-environment-job.yml
     secrets:
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      AWS_READER_ARN: ${{ secrets.AWS_READER_ARN }}
