@@ -270,13 +270,13 @@ const RULES = {
     }) ? [] : ['notes-api: the gateway treats the copies of the app in another way'];
   },
 
-  'the gateway only passes on /notes'(charts) {
+  'the gateway only passes on /notes and /incidents, with one rule for both'(charts) {
     const routes = everything(charts).filter(({ object }) => /Route$|^ListenerSet$/.test(object.kind));
     const rules = [{
-      matches: [{ path: { type: 'PathPrefix', value: '/notes' } }],
+      matches: ['/notes', '/incidents'].map((value) => ({ path: { type: 'PathPrefix', value } })),
       backendRefs: [['notes-api', 100], ['notes-api-canary', 0]].map(([name, weight]) => ({ group: '', kind: 'Service', name, port: 80, weight })),
     }];
-    return routes.length === 1 && routes[0].object.kind === 'HTTPRoute' && same(routes[0].object.spec.rules, rules) ? [] : ['notes-api: there must be exactly one route, for /notes'];
+    return routes.length === 1 && routes[0].object.kind === 'HTTPRoute' && same(routes[0].object.spec.rules, rules) ? [] : ['notes-api: there must be exactly one route, with one rule for /notes and /incidents'];
   },
 
   'Argo CD may install exactly what our charts contain, from main of this repository'(charts) {

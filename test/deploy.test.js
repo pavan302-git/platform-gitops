@@ -316,14 +316,16 @@ test('a tunnel that never works makes deploy red, with what kubectl said last, a
   assert.equal(failing.world.open, 0);
 });
 
-// A gateway like ours: only /notes, it tidies up paths, and it adds the address of the client. Behind it, an app like ours.
+// A gateway like ours: only /notes and /incidents, it tidies up paths, and it adds the address of the client. Behind it, an app like ours, still
+// without incidents. tidy: false for no path, or a function that says for which.
 // trusts: which entry of X-Forwarded-For the app takes. Changes make it wrong on purpose.
 async function withGateway(changes, use) {
-  const { limit = 10, trusts = (list) => list.at(-1), isOpen = (path) => /^\/notes(\/|$)/.test(path), before = {}, tidy = true, created = 201 } = changes;
+  const { limit = 10, trusts = (list) => list.at(-1), isOpen = (path) => /^\/(notes|incidents)(\/|$)/.test(path), before = {}, tidy: tidies = true, created = 201 } = changes;
   const counts = { ...before };
   const notes = [];
   const server = createServer(async (incoming, answer) => {
     const say = (status, body = '', headers = {}) => answer.writeHead(status, headers).end(body);
+    const tidy = typeof tidies === 'function' ? tidies(incoming.url) : tidies;
     const path = tidy ? new URL(incoming.url.replaceAll('\\', '/'), 'http://x').pathname : incoming.url;
     if (!isOpen(path)) return say(404);
     if (/metrics|ready|health/.test(path)) return say(tidy ? 404 : 200, 'inner page');
@@ -336,6 +338,7 @@ async function withGateway(changes, use) {
       notes.push({ id: notes.length + 1, ...JSON.parse(text) });
       return say(created, JSON.stringify(notes.at(-1)));
     }
+    if (!path.startsWith('/notes')) return say(404, '{"error":"not_found"}');
     const note = notes[Number(path.split('/')[2]) - 1];
     return say(200, JSON.stringify(path === '/notes' ? notes : note));
   });
@@ -357,6 +360,10 @@ test('the test through the gateway passes with a right gateway, and fails with e
     ['the app believes the client', { trusts: (list) => list[0] }, /a forged address gives 200/],
     ['everything is open', { isOpen: () => true }, /\/metrics gives 404 inner page/],
     ['a detour around the limits of the gateway', { tidy: false }, /\/notes\/\.\.\/metrics gives 200 inner page, so it leads around/],
+    ['a detour below /incidents', { tidy: (url) => !url.startsWith('/incidents') }, /\/incidents\/\.\.\/metrics gives 200 inner page, so it leads around/],
+    ...['/../metrics', '/%2e%2e/metrics', '/..%2fmetrics', '\\..\\metrics', '/../ready', '/../health'].map((rest) => [`only the detour ${rest}`, { tidy: (url) => url !== `/incidents${rest}`, isOpen: (path) => /^\/(notes|incidents)([/\\]|$)/.test(path) }, /\/incidents.* gives 200 inner page, so it leads around/]),
+    ['more than /incidents', { isOpen: (path) => /^\/(notes(\/|$)|incidents)/.test(path) }, /\/incidentsx gives 429 .*, not the 404 of the gateway/],
+    ['more than /notes', { isOpen: (path) => /^\/(notes|incidents(\/|$))/.test(path) }, /\/notesx gives 429 .*, not the 404 of the gateway/],
     ['notes cannot be created', { created: 503 }, /creating a note gives 503/],
   ]) await assert.rejects(withGateway(changes, (send) => testGateway(send)), expected, name);
   await assert.rejects(withGateway({}, (send) => {

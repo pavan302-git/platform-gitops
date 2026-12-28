@@ -19,7 +19,8 @@ const bad = () => ({
   samples: [sample(0, 0, [1000]), sample(30_000, 10, [1140]), sample(150_000, 0, [1640], [0, 55]), sample(170_000, 0, [1730], [0, 55])],
   analyses: [{ step: 10, phase: 'Failed', results: results(1, 'Failed') }],
 });
-const write = (changes) => report({ version: 'a1'.repeat(20), before: 'b2'.repeat(20), releases: [good(), bad()], problems: [], took: 600_000, restored: 'yes', ...changes });
+const incident = () => ({ steps: ['opening the tunnel', 'creating it', 'adding an entry', 'resolving it', 'reading it back'].map((name, index) => ({ name, text: `step ${index}` })) });
+const write = (changes) => report({ version: 'a1'.repeat(20), before: 'b2'.repeat(20), releases: [good(), bad()], incident: incident(), problems: [], took: 600_000, restored: 'yes', ...changes });
 const row = (text, start) => text.split('\n').filter((line) => line.startsWith(`| ${start} |`));
 
 test('a good and a bad release: versions, steps, numbers of both sides, limits, decision and charts', () => {
@@ -66,6 +67,18 @@ test('a missing number is shown as missing, never as 0', () => {
   for (const nobody of [undefined, Number.NaN, null]) assert.equal(percent(nobody), 'missing');
 });
 
+test('the incident: what each step did, which one failed, or that nobody checked it', () => {
+  const head = '| Step | Result |\n| --- | --- |\n';
+  assert.ok(write().includes(`## Incident: created, resolved and read back\n\n**As it should be.** All of it through the gateway, after the good release.\n\n${head}| opening the tunnel | step 0 |\n| creating it | step 1 |\n| adding an entry | step 2 |\n| resolving it | step 3 |\n| reading it back | step 4 |\n\n## 2. Bad release`));
+  const failed = write({ incident: { steps: incident().steps.slice(0, 2), failed: 'adding an entry', reason: 'the answer was 503' }, problems: ['x'] });
+  assert.ok(failed.includes(`## Incident: adding an entry failed\n\n**Not as it should be.** the answer was 503.\n\n${head}| opening the tunnel | step 0 |\n| creating it | step 1 |\n| adding an entry | **failed** |\n| resolving it | not tried |\n| reading it back | not tried |\n\n`));
+  for (const releases of [[], [good()]]) {
+    const never = write({ incident: undefined, releases, problems: ['x'] });
+    assert.match(never, /## Incident: not checked\n\nNobody knows whether incidents work/);
+    assert.doesNotMatch(never, /created, resolved|As it should be\.\*\* All/);
+  }
+});
+
 test('both versions are the same: the report says so', () => {
   assert.match(write({ before: 'a1'.repeat(20) }), /Both are the same/);
   assert.doesNotMatch(write(), /Both are the same/);
@@ -82,7 +95,9 @@ test('private values and signs of Markdown disappear, wherever a text comes from
     Object.assign(one, { reason: text, isRight: false });
     one.analyses[0].phase = text;
     one.analyses[0].results[0] = { name: text, phase: text, value: 1, limit: 2 };
-    for (const shown of [clean(text), write({ releases: [one], problems: [text], version: text, before: text })]) {
+    const { steps: [opened, created] } = incident();
+    const strange = { steps: [opened, { ...created, text }], failed: 'adding an entry', reason: text };
+    for (const shown of [clean(text), write({ releases: [one], problems: [text], version: text, before: text }), write({ incident: strange })]) {
       assert.doesNotMatch(shown, /1234|made-up|amazonaws|arn:|::|(?<!\\)<|(?<!\\)\[a|(?<!\\)`code/);
       assert.match(shown, /\(an address in AWS\)/);
     }

@@ -1,16 +1,17 @@
 // Releases notes-api twice in the new cluster, after scripts/deploy.js: once as chosen, and once with a wrong setting for the database.
-// Green only if the first goes through, and the second is stopped because of its numbers. Only the workflow runs it:
+// Green only if the first goes through, an incident can be recorded then, and the second is stopped because of its numbers. Only the workflow runs it:
 // node scripts/releases.js
 // It changes the application in Argo CD, in the running cluster, and never git.
 import { appendFileSync } from 'node:fs';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { read } from './check-charts.js';
 import { render } from './charts.js';
 import { createAws } from './check-foundation.js';
-import { createKubectl, readSettings, stateOf, weightOf } from './deploy.js';
+import { ask as askGateway, createKubectl, readSettings, safe, stateOf, throughTunnel, weightOf } from './deploy.js';
 import { readTime } from './environment.js';
-import { between, plain, report, showBeside, showLimit, sidesOf } from './report.js';
+import { between, INCIDENT_STEPS, plain, report, showBeside, showLimit, sidesOf } from './report.js';
 import { readBefore, readVersion } from './version.js';
 
 const MINUTE = 60_000;
@@ -18,7 +19,11 @@ const NAME = 'notes-api';
 // When each part must be over, counted from the start of this script. GitHub stops the job after 20 minutes, and up to 3 pass before it starts.
 // Normally: good 6, bad 4, restore 1 and a half.
 export const UNTIL = { good: 8 * MINUTE + 30_000, bad: 13 * MINUTE + 30_000, restore: 16 * MINUTE, end: 17 * MINUTE };
-export const NEEDS = { good: 6 * MINUTE, bad: 4 * MINUTE }; // with less time left, a release does not start
+export const NEEDS = { good: 6 * MINUTE, incident: 10_000, bad: 4 * MINUTE }; // with less time left, a part does not start
+// How long the check of the incident may take, and how much earlier than the latest start of the bad release it must be over: opening the tunnel
+// can take about 11 seconds longer than its limit (a pause of 1 and a request of 10), and closing it 30.
+export const INCIDENT = { longest: 2 * MINUTE, before: 45_000 };
+const SKEW = 5 * MINUTE; // the clocks of the app and of this machine differ by less
 export const RESERVED = 5 * MINUTE; // the end of the hour belongs to the removal
 const EVERY = 10_000;
 const SETTLE = 15_000; // Prometheus and the load program are up to 5 seconds late
@@ -130,13 +135,64 @@ export const problemOfAnswers = ({ what, total, share }) => {
   return share <= FAILED ? undefined : `too many requests failed${what ? ` ${what}` : ''}: ${showBeside('errors', share, FAILED)}, ${showLimit('errors', FAILED)} are allowed`;
 };
 
+// Records an incident like a team would, and compares every answer with what was sent. step(name, work) runs one step.
+// No request is repeated: after an unclear answer to a POST, the app may have stored it all the same. A 429 is a wrong answer like any other,
+// because it cannot come from us: these are 4 of 300 requests, and those of scripts/deploy.js are older than the 4 minutes of a good release.
+async function recordIncident(send, now, step) {
+  const [, creating, adding, resolving, reading] = INCIDENT_STEPS;
+  const timeOf = (time) => new Date(time).toISOString().replace(/\.\d+Z$/, 'Z');
+  const show = (value) => safe(JSON.stringify(value) ?? 'missing', 200);
+  const request = async (method, path, status, expected, body) => {
+    let answer;
+    try {
+      answer = await send(method, path, body && { body: JSON.stringify(body) });
+    } catch (error) {
+      throw new Error(`no answer: ${safe(error.message)}`);
+    }
+    if (answer.status !== status) throw new Error(`the answer was ${[answer.status, safe(answer.text, 100)].filter(Boolean).join(' ')}, not ${status}`);
+    let found;
+    try { found = JSON.parse(answer.text); } catch { throw new Error(`the answer is no JSON: ${safe(answer.text, 100) || 'nothing'}`); }
+    if (!(Number.isInteger(found?.id) && found.id > 0)) throw new Error(`the id is ${show(found?.id)}, not a number from 1`);
+    for (const [key, value] of Object.entries(expected)) {
+      if (!isDeepStrictEqual(found[key], value)) throw new Error(`${key} is ${show(found[key])}, not ${show(value)}`);
+    }
+    return found;
+  };
+
+  // The times lie in the past, so that the app never takes them for the future.
+  const incident = { title: 'Test by the job releases', severity: 'low', startedAt: timeOf(now() - 2 * MINUTE) };
+  const entry = { text: 'Written through the gateway', at: timeOf(now() - MINUTE) };
+  let path;
+  await step(creating, async () => {
+    const { id } = await request('POST', '/incidents', 201, { ...incident, status: 'open', resolvedAt: null }, incident);
+    path = `/incidents/${id}`;
+    incident.id = id;
+    return `number ${id}, "${incident.title}", severity ${incident.severity}, started at ${incident.startedAt}`;
+  });
+  await step(adding, async () => {
+    entry.id = (await request('POST', `${path}/entries`, 201, entry, entry)).id;
+    return `"${entry.text}", at ${entry.at}`;
+  });
+  await step(resolving, async () => {
+    const { resolvedAt } = await request('POST', `${path}/resolve`, 200, { ...incident, status: 'resolved' });
+    if (!(Math.abs(readTime(resolvedAt) - now()) <= SKEW)) throw new Error(`resolvedAt is ${show(resolvedAt)}, and the time is ${timeOf(now())}`);
+    Object.assign(incident, { status: 'resolved', resolvedAt });
+    return `at ${resolvedAt}`;
+  });
+  await step(reading, async () => {
+    await request('GET', path, 200, { ...incident, entries: [entry] });
+    return 'title, severity, status, times and entry are the same';
+  });
+}
+
 export function createReleases({
   account, aws, kubectl, expiresAt, renderChart = render, version = readVersion, before = readBefore, write,
-  sleep = pause, clock = () => performance.now(), now = Date.now, log = console.log,
+  send = askGateway, sleep = pause, timer = pause, clock = () => performance.now(), now = Date.now, log = console.log,
 }) {
   const started = clock();
   const passed = () => clock() - started;
   const releases = [];
+  let incident; // undefined: not checked
   let restored = 'unused';
   let isOut = false; // whether the change back has arrived in Argo CD
   let seen; // the Rollout, from the last question about it. undefined: no answer
@@ -285,6 +341,30 @@ export function createReleases({
     if (!each.isRight) throw new Error(`${each.title}: ${each.reason}`);
   }
 
+  // Through the gateway, like a client. After the good release, all requests go to the new version.
+  async function checkIncident(limit) {
+    const steps = [];
+    let [current] = INCIDENT_STEPS;
+    const step = async (name, work) => {
+      current = name;
+      steps.push({ name, text: await work() });
+    };
+    try {
+      await throughTunnel({ kubectl, send, sleep, timer, clock, limit: started + limit, what: 'the check' }, async (through) => {
+        await step(current, () => 'the gateway answers');
+        await recordIncident(through, now, step);
+      });
+      incident = { steps };
+      log('The incident: created, resolved and read back.');
+    } catch (error) {
+      const failed = steps.some(({ name }) => name === current) ? 'closing the tunnel' : current;
+      // A copy, because a request that was given up can still end.
+      incident = { steps: [...steps], failed, reason: plain(error.message, 600) };
+      log(`The incident: ${failed} failed. ${incident.reason}`);
+      throw new Error(`The incident: ${failed} failed: ${incident.reason}`);
+    }
+  }
+
   const judgeGood = ({ tag, registry }) => ({ place, analyses, message, answers, image }) => {
     if (place !== 'through') return { reason: reasonOf(analyses, message).text };
     if (image !== `${registry}:${tag}`) return { reason: 'another version was released: main has changed since this run started' };
@@ -346,8 +426,9 @@ export function createReleases({
       const end = Math.min(UNTIL.end, over - RESERVED - now());
       const back = end - (UNTIL.end - UNTIL.bad);
       const limits = { good: Math.min(UNTIL.good, back), bad: Math.min(UNTIL.bad, back), restore: end - (UNTIL.end - UNTIL.restore) };
-      const checkTime = (name) => {
-        if (passed() + NEEDS[name] > limits[name]) throw new Error(`the hour of the environment, or of this job, is nearly over: no time for the ${name} release`);
+      limits.incident = limits.bad - NEEDS.bad - INCIDENT.before;
+      const checkTime = (name, what = `${name} release`) => {
+        if (passed() + NEEDS[name] > limits[name]) throw new Error(`the hour of the environment, or of this job, is nearly over: no time for the ${what}`);
       };
       checkTime('good');
       [tag, first] = [version(), before()];
@@ -356,6 +437,13 @@ export function createReleases({
       const [good, bad] = [application({}), application({ databaseOptions: WRONG })];
 
       await release({ title: 'Good release', isBad: false }, good, limits.good, judgeGood({ tag, registry: settings.registry }));
+      // If incidents do not work, this is red. The bad release starts all the same: whether its numbers stop it is another question.
+      try {
+        checkTime('incident', 'check of the incident');
+        await checkIncident(Math.min(limits.incident, passed() + INCIDENT.longest));
+      } catch (error) {
+        problems.push(error.message);
+      }
       checkTime('bad');
       try {
         await release({ title: 'Bad release', isBad: true }, bad, limits.bad, judgeBad);
@@ -367,7 +455,7 @@ export function createReleases({
       problems.push(error.message);
     }
     try {
-      write(report({ version: tag, before: first, releases, problems, took: passed(), restored, left: { isOut, serving: servingNow(releases.at(-1)) } }));
+      write(report({ version: tag, before: first, releases, incident, problems, took: passed(), restored, left: { isOut, serving: servingNow(releases.at(-1)) } }));
     } catch (error) {
       problems.push(`no report: ${error.message}`);
     }

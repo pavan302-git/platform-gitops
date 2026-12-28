@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { parse } from 'yaml';
 import { render } from '../scripts/charts.js';
 import { read, SETTINGS } from '../scripts/check-charts.js';
-import { answersOf, createCounter, createReleases, NEEDS, placeOf, problemOfAnswers, reasonOf, RESERVED, UNTIL, WRONG } from '../scripts/releases.js';
+import { answersOf, createCounter, createReleases, INCIDENT, NEEDS, placeOf, problemOfAnswers, reasonOf, RESERVED, UNTIL, WRONG } from '../scripts/releases.js';
 
 const MINUTE = 60_000;
 const START = Date.parse('2026-01-31T12:20:00Z');
@@ -22,9 +22,11 @@ const applications = render('applications', SETTINGS);
 // lost: the share of requests to the old version that fail during it. ready: whether the new version ever gets ready. goes: what Argo Rollouts
 // does, whatever the numbers say. analysis: replaces the answer to one question. asks: false, if Argo Rollouts asks nothing.
 // rate: requests in a second. broken: which questions of the script get no answer, and from when to when, in milliseconds.
-function pretend({ good = {}, bad = {}, rate = 4.65, broken = [], states = () => GREEN, start = {}, expires = 40 * MINUTE, tag = TAG, before = BEFORE, restores = true, returns = true, comesBack = 'good', other = {}, operations = () => ({}), image } = {}) {
+// tunnels: why the first ones end at once, in their order. All others work. answers: changes what the app says to a request about incidents.
+// closing: an error when the tunnel closes. timer: what waits beside the check of the incident. The normal one never ends in a test.
+function pretend({ tunnels = [], answers = {}, closing, timer = () => new Promise(() => {}), good = {}, bad = {}, rate = 4.65, broken = [], states = () => GREEN, start = {}, expires = 40 * MINUTE, tag = TAG, before = BEFORE, restores = true, returns = true, comesBack = 'good', other = {}, operations = () => ({}), image } = {}) {
   const behaviour = { first: {}, other, good, bad: { errors: 1, ...bad } };
-  const world = { time: 0, applied: [], asked: [], logs: [], text: undefined };
+  const world = { time: 0, applied: [], asked: [], logs: [], text: undefined, open: 0, opened: [], requests: [] };
   const pods = {}; // by version: how many answers of each status, and how many of them were slow
   const load = {};
   let app = { hash: 'first', stable: 'first', phase: 'Healthy', weight: 0, generation: 1, seen: 1, ...start };
@@ -140,7 +142,39 @@ function pretend({ good = {}, bad = {}, rate = 4.65, broken = [], states = () =>
     const status = states(world, operation.hash ?? 'first');
     return JSON.stringify({ status: { ...status, operationState: { ...status.operationState, startedAt: operation.startedAt, ...operations(operation, world) } } });
   };
+  kubectl.tunnel = () => {
+    const problem = tunnels[world.opened.length];
+    world.opened.push(world.time);
+    world.open += 1;
+    assert.equal(world.open, 1, 'never two at once: they use the same port');
+    return { problem: () => problem && 'it ended with code 1', complaint: () => problem ?? '', close: async () => { world.open -= 1; if (closing) throw closing; } };
+  };
+  // The gateway, and behind it an app with one incident, number 7, like in docs/api.md of notes-api.
+  let incident;
+  const entries = [];
+  const send = async (method, path, { body } = {}) => {
+    assert.equal(world.open, 1, 'only through the tunnel');
+    if (path === '/') return { status: 404, text: '' };
+    assert.deepEqual([app.stable, app.hash, app.phase, app.weight], ['good', 'good', 'Healthy', 0], 'only while the new version has all requests');
+    const call = `${method} ${path}`;
+    const sent = body && JSON.parse(body);
+    world.requests.push({ call, sent, time: world.time });
+    let answer = { status: 404, body: { error: 'not_found' } };
+    if (call === 'POST /incidents') {
+      incident = { id: 7, ...sent, status: 'open', resolvedAt: null };
+      answer = { status: 201, body: incident };
+    } else if (incident && call === 'POST /incidents/7/entries') {
+      entries.push({ id: 3, ...sent });
+      answer = { status: 201, body: entries[0] };
+    } else if (incident && call === 'POST /incidents/7/resolve') {
+      incident = { ...incident, status: 'resolved', resolvedAt: new Date(START + world.time).toISOString().replace('.000Z', 'Z') };
+      answer = { status: 200, body: incident };
+    } else if (incident && call === 'GET /incidents/7') answer = { status: 200, body: { ...incident, entries } };
+    const { status, body: found, text = JSON.stringify(found) } = await (answers[call] ?? ((right) => right))(answer, world);
+    return { status, text };
+  };
   const { run } = createReleases({
+    send, timer,
     account: 'ACCOUNT', kubectl, expiresAt: expires === null ? undefined : new Date(START + expires).toISOString().replace('.000Z', 'Z'),
     aws: () => ({ DBInstances: [{ Endpoint: { Address: 'DATABASE' }, MasterUserSecret: { SecretArn: 'arn:aws:secretsmanager:us-east-2:ACCOUNT:secret:rds!db-some-id-AbC123' } }] }),
     renderChart: (chart, settings) => applications.replace(/^( +)databaseHost: DATABASE$/m, (line, space) => [line, ...Object.entries(settings).filter(([key]) => !(key in SETTINGS)).map(([key, value]) => `${space}${key}: ${JSON.stringify(value)}`)].join('\n')),
@@ -176,6 +210,129 @@ test('green: the good release goes through, the bad one is stopped by its number
   for (const share of ['10 %', '50 %', '100 %', '0 %, taken back']) assert.match(world.text, new RegExp(`^\\| ${share} \\|`, 'm'));
   assert.ok(world.time > 7 * MINUTE && world.time < 13 * MINUTE, `${world.time}`);
   assert.ok(world.asked.every((command) => /^(get|logs|apply) /.test(command) && !/secret/i.test(command)));
+});
+
+// The steps of the incident in the report, as "name: result".
+const stepsIn = ({ text }) => [...text.matchAll(/^\| (opening the tunnel|creating it|adding an entry|resolving it|reading it back) \| (.*) \|$/gm)].map(([, name, result]) => `${name}: ${result.replaceAll('\\', '')}`);
+
+test('between the releases, an incident is created, gets an entry, is resolved and read back', async () => {
+  const { run, world } = pretend();
+  await run();
+  assert.deepEqual(world.requests.map(({ call, sent }) => [call, sent]), [
+    ['POST /incidents', { title: 'Test by the job releases', severity: 'low', startedAt: world.requests[0].sent.startedAt }],
+    ['POST /incidents/7/entries', { text: 'Written through the gateway', at: world.requests[1].sent.at }],
+    ['POST /incidents/7/resolve', undefined], ['GET /incidents/7', undefined],
+  ]);
+  const { sent: { startedAt }, time } = world.requests[0];
+  const { at } = world.requests[1].sent;
+  assert.deepEqual([START + time - Date.parse(startedAt), START + time - Date.parse(at)], [2 * MINUTE, MINUTE]);
+  assert.deepEqual([world.opened.length, world.open], [1, 0]);
+  // The requests of scripts/deploy.js ended before this script started, and the app counts them for one minute.
+  assert.ok(time > 2 * MINUTE, `${time}`);
+  assert.deepEqual(stepsIn(world), [
+    'opening the tunnel: the gateway answers', `creating it: number 7, "Test by the job releases", severity low, started at ${startedAt}`,
+    `adding an entry: "Written through the gateway", at ${at}`, `resolving it: at ${new Date(START + time).toISOString().replace('.000Z', 'Z')}`,
+    'reading it back: title, severity, status, times and entry are the same',
+  ]);
+  assert.match(world.text, /## 1\. Good release: went through[^]*## Incident: created, resolved and read back\n\n\*\*As it should be[^]*## 2\. Bad release: was stopped/);
+});
+
+const CALLS = { 'creating it': 'POST /incidents', 'adding an entry': 'POST /incidents/7/entries', 'resolving it': 'POST /incidents/7/resolve', 'reading it back': 'GET /incidents/7' };
+const wrong = (changes) => ({ status, body }) => ({ status, body: { ...body, ...changes } });
+const everywhere = [
+  ['a wrong status', () => ({ status: 404, body: { error: 'not_found' } }), /the answer was 404 \{"error":"not_found"\}, not 20[01]/],
+  ['the limit', () => ({ status: 429, body: { error: 'rate_limited' } }), /the answer was 429/],
+  ['no database', () => ({ status: 503, body: { error: 'database_unavailable' } }), /the answer was 503/],
+  ['the 404 of the gateway', () => ({ status: 404, text: '' }), /the answer was 404, not 20[01]/],
+  ['no answer', () => { throw new Error('socket hang up'); }, /no answer: socket hang up/],
+  ['no JSON', ({ status }) => ({ status, text: '<html>' }), /the answer is no JSON: <html>/],
+  ['nothing', ({ status }) => ({ status, text: '' }), /the answer is no JSON: nothing/],
+  ['null', ({ status }) => ({ status, text: 'null' }), /the id is missing/],
+];
+const special = {
+  'creating it': [
+    ['no id', wrong({ id: undefined }), /the id is missing, not a number/], ['another title', wrong({ title: 'x' }), /title is "x", not "Test by the job releases"/],
+    ['another severity', wrong({ severity: 'high' }), /severity is "high", not "low"/], ['a wrong state', wrong({ status: 'resolved' }), /status is "resolved", not "open"/],
+    ['another start', wrong({ startedAt: '2026-01-31T00:00:00Z' }), /startedAt is "2026-01-31T00:00:00Z", not "2026/], ['an end', wrong({ resolvedAt: '2026-01-31T00:00:00Z' }), /resolvedAt is .*, not null/],
+  ],
+  'adding an entry': [['another text', wrong({ text: 'x' }), /text is "x", not "Written/], ['another time', wrong({ at: null }), /at is null, not "2026/]],
+  'resolving it': [
+    ['still open', wrong({ status: 'open' }), /status is "open", not "resolved"/], ['no end', wrong({ resolvedAt: null }), /resolvedAt is null, and the time is 2026/],
+    ['an end with another form', wrong({ resolvedAt: '2026-01-31 12:26:00' }), /resolvedAt is "2026-01-31 12:26:00"/], ['an end long ago', wrong({ resolvedAt: '2026-01-31T12:00:00Z' }), /resolvedAt is "2026-01-31T12:00:00Z"/],
+    ['another incident', wrong({ id: 8 }), /id is 8, not 7/],
+  ],
+  'reading it back': [
+    ['another incident', wrong({ id: 8 }), /id is 8, not 7/], ['another title', wrong({ title: 'x' }), /title is "x"/], ['another severity', wrong({ severity: 'high' }), /severity is "high"/],
+    ['open again', wrong({ status: 'open' }), /status is "open", not "resolved"/], ['another start', wrong({ startedAt: null }), /startedAt is null/],
+    ['another end', wrong({ resolvedAt: '2026-01-31T12:00:00Z' }), /resolvedAt is "2026-01-31T12:00:00Z", not "2026/],
+    ['no timeline', wrong({ entries: undefined }), /entries is missing, not \[\{/], ['an empty timeline', wrong({ entries: [] }), /entries is \[\], not \[\{/],
+    ['another entry', ({ status, body }) => ({ status, body: { ...body, entries: [{ ...body.entries[0], text: 'x' }] } }), /entries is \[\{.*"text":"x"/],
+    ['the entry twice', ({ status, body }) => ({ status, body: { ...body, entries: [...body.entries, ...body.entries] } }), /entries is \[\{/],
+  ],
+};
+const names = Object.keys(CALLS);
+for (const [index, name] of names.entries()) {
+  test(`red if the incident fails at "${name}", with the reason, and the bad release still shows whether it is stopped`, async () => {
+    for (const [what, change, expected] of [...everywhere, ...special[name]]) {
+      const world = await red({ answers: { [CALLS[name]]: change } }, new RegExp(`^The incident: ${name} failed: ${expected.source}`));
+      assert.deepEqual(world.requests.map(({ call }) => call), Object.values(CALLS).slice(0, index + 1), `${what}: nothing is asked twice, and nothing after it`);
+      assert.equal(world.open, 0, what);
+      const steps = stepsIn(world);
+      assert.equal(steps[index + 1], `${name}: **failed**`, what);
+      assert.ok(steps.slice(0, index + 1).every((step) => !/failed|not tried/.test(step)) && steps.slice(index + 2).every((step) => /: not tried$/.test(step)), `${what}: ${steps}`);
+      assert.match(world.text, new RegExp(`## Incident: ${name} failed\n\n\\*\\*Not as it should be\\.\\*\\* `), what);
+      assert.match(world.text, /## 2\. Bad release: was stopped\n\n\*\*As it should be/, what);
+      assert.equal(world.applied.length, 3, what);
+    }
+  });
+}
+
+test('red if no tunnel leads to the incident, if it breaks, or if it does not close', async () => {
+  const none = await red({ tunnels: Array(99).fill('error: lost connection to pod') }, /^The incident: opening the tunnel failed: no tunnel to the gateway: it ended with code 1\. error: lost connection to pod/);
+  assert.deepEqual([none.open, none.requests], [0, []]);
+  assert.ok(none.opened.length > 5 && none.opened.at(-1) - none.opened[0] <= INCIDENT.longest);
+  assert.deepEqual(stepsIn(none), ['opening the tunnel: **failed**', ...names.map((name) => `${name}: not tried`)]);
+  assert.match(none.text, /## 2\. Bad release: was stopped/);
+
+  const second = pretend({ tunnels: ['error: lost connection to pod'] });
+  await second.run();
+  assert.deepEqual([second.world.opened.length, second.world.open], [2, 0]);
+
+  const stuck = await red({ closing: new Error('docker does not answer') }, /^The incident: closing the tunnel failed: docker does not answer/);
+  assert.match(stuck.text, /## Incident: closing the tunnel failed/);
+});
+
+test('red if the check of the incident hangs, and the tunnel is closed all the same', async () => {
+  const waited = [];
+  // Only waits as long as the request that never ends has begun: no real time.
+  let begun;
+  const hanging = new Promise((resolve) => { begun = resolve; });
+  const world = await red({
+    answers: { 'POST /incidents/7/entries': () => { begun(); return new Promise(() => {}); } },
+    timer: async (time) => { waited.push(time); await hanging; },
+  }, /^The incident: adding an entry failed: the check took too long/);
+  assert.equal(world.open, 0);
+  assert.ok(waited.length === 1 && waited[0] > MINUTE && waited[0] <= INCIDENT.longest, `${waited}`);
+  assert.match(world.text, /## 2\. Bad release: was stopped/);
+});
+
+test('the check of the incident never takes the time of the bad release', async () => {
+  // Argo CD refuses the change for so long that the good release ends just before its limit, and then no tunnel works.
+  const late = [['apply', 0, 2 * MINUTE + 50_000]];
+  const world = await red({ broken: late, tunnels: Array(99).fill('x') }, /^The incident: opening the tunnel failed/);
+  assert.ok(world.opened[0] > UNTIL.good - 30_000 && world.opened[0] <= UNTIL.good, `${world.opened[0]}`);
+  assert.match(world.text, /## 2\. Bad release: was stopped/);
+  const fine = pretend({ broken: late });
+  await fine.run();
+});
+
+test('the incident is not checked if the good release fails, or without enough time, and the report says so', async () => {
+  const failed = await red({ good: { errors: 0.2 } }, /^Good release: stopped/);
+  const short = await red({ expires: 14 * MINUTE + 30_000 }, /nearly over: no time for the check of the incident\..*no time for the bad release/);
+  for (const world of [failed, short]) {
+    assert.deepEqual([world.opened, world.requests], [[], []]);
+    assert.match(world.text, /## Incident: not checked/);
+  }
 });
 
 test('both versions may be the same, and the report says so', async () => {
@@ -374,4 +531,6 @@ test('the limits fit into the job, into the sign-in, and to the steps in the cha
   assert.deepEqual(pauses, [2 * MINUTE, 2 * MINUTE]);
   assert.ok(NEEDS.good >= pauses[0] + pauses[1] + 90_000 && NEEDS.bad >= pauses[0] + 90_000);
   assert.ok(UNTIL.bad - UNTIL.good >= NEEDS.bad && UNTIL.restore - UNTIL.bad >= 2 * MINUTE);
+  // After the latest end of the good release, the incident still has its time, and then the bad one. 11 seconds for a last try to open the tunnel, 30 to close it.
+  assert.ok(UNTIL.good + NEEDS.incident + INCIDENT.before + NEEDS.bad <= UNTIL.bad && INCIDENT.before >= 41_000);
 });
