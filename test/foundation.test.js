@@ -302,6 +302,13 @@ test('environment can only create, change and delete what has our tags', () => {
           Resource: ['internet-gateway', 'route-table', 'security-group', 'subnet', 'vpc'].map(anyOf),
           Condition: onlyOurs,
         },
+        // For the drills: end a node of our group in our cluster, and nothing else. The tags come from EKS.
+        {
+          Effect: 'Allow',
+          Action: 'ec2:TerminateInstances',
+          Resource: anyOf('instance'),
+          Condition: { StringEquals: { 'aws:ResourceTag/eks:cluster-name': 'notes-api', 'aws:ResourceTag/eks:nodegroup-name': 'notes-api' } },
+        },
         // The only rights in IAM: hand over exactly these two roles, and only to EKS. The two after it only read.
         {
           Effect: 'Allow',
@@ -343,6 +350,8 @@ test('environment can only create, change and delete what has our tags', () => {
         },
         { Effect: 'Allow', Action: 'rds:CreateDBInstance', Resource: inRds('og:default:postgres-17', 'pg:default.postgres17') },
         { Effect: 'Allow', Action: ['rds:DeleteDBInstance', 'rds:DeleteDBSubnetGroup'], Resource: database, Condition: onlyOurs },
+        // For the drills: restart exactly our database.
+        { Effect: 'Allow', Action: 'rds:RebootDBInstance', Resource: inRds('db:notes-api')[0], Condition: onlyOurs },
         readDatabase,
         {
           Effect: 'Allow',
@@ -485,6 +494,20 @@ test('GitHub cannot read a password from AWS, and cannot change a role or a poli
     assert.ok(!actions.some((action) => /^secretsmanager:.*(GetSecretValue|Put|Update)/.test(action)), name);
     const inIam = [...new Set(actions.filter((action) => action.startsWith('iam:')))].sort(byText);
     assert.deepEqual(inIam, name === 'EnvironmentRole' ? ['iam:GetRole', 'iam:ListAttachedRolePolicies', 'iam:PassRole'] : [], name);
+  }
+});
+
+test('only the drills can end a machine or restart the database, and nobody can make another machine look like a node', () => {
+  const documents = ['CheckRole', 'EnvironmentRole', 'PublishRole'].flatMap((name) => [
+    ...resources[name].Properties.Policies.map(({ PolicyDocument }) => PolicyDocument), ...(name === 'EnvironmentRole' ? [resources.EnvironmentAccessPolicy.Properties.PolicyDocument] : []),
+  ]);
+  const statements = documents.flatMap(({ Statement }) => Statement).map((each) => ({ ...each, actions: [each.Action].flat(), places: [each.Resource].flat() }));
+  const changing = statements.flatMap(({ actions }) => actions).filter((action) => /^(ec2:.*Instance|rds:.*DBInstance$|autoscaling:)/.test(action) && !/:Describe/.test(action));
+  assert.deepEqual(changing.sort(byText), ['ec2:TerminateInstances', 'rds:CreateDBInstance', 'rds:CreateDBInstance', 'rds:DeleteDBInstance', 'rds:RebootDBInstance']);
+  // The right to end a machine depends on its tags. So no right to set tags may reach a machine, not even while something is created.
+  for (const { actions, places } of statements.filter(({ actions: list }) => list.some((action) => /^ec2:(CreateTags|DeleteTags|RunInstances|CreateFleet|CreateLaunchTemplate)/.test(action)))) {
+    assert.deepEqual(actions, ['ec2:CreateTags']);
+    assert.ok(places.every((place) => !/\*$/.test(place.replace(/\/\*$/, '')) && !/:instance\//.test(place)), `${places}`);
   }
 });
 

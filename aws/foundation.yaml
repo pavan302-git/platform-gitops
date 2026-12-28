@@ -173,7 +173,7 @@ Resources:
         - { Key: project, Value: notes-api }
         - { Key: layer, Value: permanent }
 
-  # For one workflow file on main of platform-gitops: create and remove the environment, and install the app in it.
+  # For one workflow file on main of platform-gitops: create and remove the environment, install the app in it, and break it on purpose.
   # It can hand over three of the roles below to EKS. It cannot create or change a role or a policy, and has no rights to this stack.
   EnvironmentRole:
     Type: AWS::IAM::Role
@@ -314,6 +314,15 @@ Resources:
                   StringEquals:
                     aws:ResourceTag/project: notes-api
                     aws:ResourceTag/layer: temporary
+              # For the workflow "drills": end one node. EKS puts both tags on a machine while it creates it for a group of nodes. This role
+              # has no right to put a tag on a machine, so it cannot make another machine look like a node.
+              - Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/eks:cluster-name: notes-api
+                    aws:ResourceTag/eks:nodegroup-name: notes-api
               # The cluster. All rights from here on are for the name notes-api, unless a comment says something else.
               # Hand over exactly these two roles, and only to EKS. This cannot create or change a role.
               - Effect: Allow
@@ -426,6 +435,14 @@ Resources:
                 Resource:
                   - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:notes-api"
                   - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:subgrp:notes-api"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/project: notes-api
+                    aws:ResourceTag/layer: temporary
+              # For the workflow "drills": restart our database.
+              - Effect: Allow
+                Action: rds:RebootDBInstance
+                Resource: !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:notes-api"
                 Condition:
                   StringEquals:
                     aws:ResourceTag/project: notes-api
