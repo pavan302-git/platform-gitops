@@ -186,11 +186,19 @@ The workflow `drills` causes three real failures. The program `load` in the clus
 | The database restarts | Through AWS. No copy of the app may restart, and a note from before must still be there | 2 minutes | no goal, it waits up to 4 minutes |
 | A node is ended | AWS ends the machine, without an orderly shutdown. It holds one of the two copies of the gateway and of the app | 1 minute | 8 minutes |
 
-The limits are goals, not measurements. If a run misses one, that is a result: decide whether the app gets better or the goal changes.
+The limits are goals. **Measured in the first run,** on 2026-12-28. That is only one run, and AWS can be slower:
+
+| Drill | Requests failed for | Everything healthy after |
+|---|---|---|
+| A copy of the app is killed | 0 seconds | 7 seconds |
+| The database restarts | 20 seconds | 47 seconds |
+| A node is ended | 30 seconds | 138 seconds |
+
+If a run misses one, that is a result: decide whether the app gets better or the goal changes.
 
 1. **Once, before the first time:** update the stack, see "To the template with the drills" below.
 2. Start `up`, and wait until its job `releases` is **green**.
-3. Within about 10 minutes, open Actions, `drills`, Run workflow, on `main`. All three should take 10 to 15 minutes, an estimate, and 20 at most.
+3. Within about 10 minutes, open Actions, `drills`, Run workflow, on `main`. In the first run, the whole job took 4 and a half minutes, and the script stops after 20 at most.
    It ends at least 5 minutes before the hour is over. If the time is too short for all three, the log says so before the first one.
 4. Read the report on the page Summary of that run. It also appears if the job is red.
 5. Run `verify-environment` afterwards, if you want. **While `drills` runs it can be red**, and says what is not ready.
@@ -347,8 +355,8 @@ start it again.
     If you cancelled it, or GitHub stopped it, its mark stays: no more drills in this environment. Run `down`, and then `up`.
   - **"not everything is healthy":** the message says what is not ready. Look at it, or wait and start again. After a drill, it means that this one did not recover.
 
-  The messages of a drill. "(read ... seconds before the end). The last question got no answer" can follow each of them: the state before it is the last one that
-  was really read. The time was over, or AWS or Kubernetes was silent.
+  The messages of a drill. "(read ... seconds before the end). The last question got no answer" can follow what is not healthy, also in "not everything is healthy"
+  above: the state before it is the last one that was really read. The time was over, or AWS, Kubernetes or Postgres was silent.
   - **"nobody measures":** the program `load` shows no numbers, so nothing was broken. Look at its pod in `notes-api`.
   - **"not everything was healthy again after ...":** the message names what is missing. "2 of 2 nodes are ready" means that AWS has not brought the
     new node: open EKS, the cluster, Compute, the group of nodes, Health issues. The removal works with two nodes too.
