@@ -1,0 +1,466 @@
+// Runs scripts/drills.js against a pretend cluster and a pretend AWS, in which each failure does what a test says.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { test } from 'node:test';
+import {
+  ASK_DATABASE, ASK_GATEWAY, chooseNode, createDrills, KILL, killerOf, LIMITS, measure, NEEDS, PARTS, problemOfMachine, readLines, SETTLE, stepsOf, UNTIL,
+} from '../scripts/drills.js';
+import { RESERVED, WRONG } from '../scripts/releases.js';
+
+const SECOND = 1000;
+const MINUTE = 60 * SECOND;
+const START = Date.parse('2026-01-31T12:20:00Z');
+const VPC = 'vpc-0123456789abcdef0';
+const machineOf = (number) => `i-0${String(number).repeat(16)}`;
+const containerId = (letter, number) => letter.repeat(62) + String(number).padStart(2, '0');
+const READY = [{ type: 'Ready', status: 'True' }];
+const NOT_READY = [{ type: 'Ready', status: 'False' }];
+const failure = (code) => Object.assign(new Error(`could not check: An error occurred (${code}) when calling the operation: no`), { code });
+
+// What a test can change:
+// copy, database, node: { fails: how many seconds requests fail, repair: seconds until everything is healthy, happens: false if nothing
+//   happens at all, error: what the command answers }. copy.code: how the container ended. database.restarts: a copy of the app restarts.
+//   database.forgets: the note is gone. database.silent: Postgres never says when it started.
+// loadOn: the number of its node. loadStops: from which second on it writes no lines, and loadGap: [from, to].
+// removal: from which second on "down" removes the nodes. expires: when the hour is over. change: a last change of the first state.
+function pretend({
+  copy = {}, database = {}, node = {}, loadOn = 3, moves = true, loadStops = Infinity, loadGap = [], removal = Infinity, expires = 40 * MINUTE, change = () => {}, missing = [], marked, up = {}, tags = {}, clusterTags, onAsk = () => {},
+} = {}) {
+  const drills = { copy: { fails: 0, repair: 8, code: 137, ...copy }, database: { fails: 40, repair: 60, ...database }, node: { fails: 20, repair: 200, ...node } };
+  const world = { time: 0, commands: [], logs: [], text: undefined, broken: [], mark: marked, cordoned: [], killer: false };
+  const failing = []; // from, to
+  const events = []; // what happens later: { at, change }
+  const later = (seconds, work) => events.push({ at: world.time + seconds * SECOND, work });
+  const pod = (namespace, name, labels, on, extra = {}) => ({
+    kind: 'Pod', metadata: { name, namespace, uid: `uid-${name}`, labels }, spec: { nodeName: `node-${on}`, containers: [{ image: 'REGISTRY/notes-api:x' }] }, status: { phase: 'Running', conditions: READY, ...extra },
+  });
+  const app = (name, letter, on) => pod('notes-api', name, { 'app.kubernetes.io/name': 'notes-api' }, on, {
+    containerStatuses: [{ name: 'notes-api', restartCount: 0, containerID: `containerd://${containerId(letter, 0)}`, state: { running: {} } }],
+  });
+  const gateway = (name, on) => pod('envoy-gateway-system', name, { 'gateway.envoyproxy.io/owning-gateway-name': 'notes-api' }, on);
+  const makeLoad = (name, on) => pod('notes-api', name, { 'app.kubernetes.io/name': 'load' }, on);
+  const makeNode = (number) => ({ kind: 'Node', metadata: { name: `node-${number}`, uid: `uid-node-${number}` }, spec: { providerID: `aws:///us-east-2a/${machineOf(number)}` }, status: { conditions: READY } });
+  const program = (kind, name) => ({ kind, metadata: { name, namespace: 'argocd', generation: 1 }, spec: { replicas: 1 }, status: { observedGeneration: 1, updatedReplicas: 1, readyReplicas: 1 } });
+  const state = {
+    nodes: [1, 2, 3].map(makeNode), pods: [app('app-a', 'a', 1), app('app-b', 'b', 2), gateway('gateway-1', 1), gateway('gateway-2', 2), makeLoad('load-1', loadOn), pod('argocd', 'argocd-0', {}, 1)],
+    programs: [program('Deployment', 'argo-rollouts'), program('StatefulSet', 'argocd-application-controller')],
+    applications: ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api'].map((name) => ({
+      kind: 'Application', metadata: { name, namespace: 'argocd' }, spec: { source: { helm: { valuesObject: { registry: 'x' } } } }, status: { sync: { status: 'Synced' }, health: { status: 'Healthy' }, operationState: { phase: 'Succeeded' } },
+    })),
+    rollout: { kind: 'Rollout', metadata: { name: 'notes-api', namespace: 'notes-api', generation: 4 }, spec: { template: { spec: { containers: [{ env: [] }] } } }, status: { phase: 'Healthy', currentPodHash: 'good', stableRS: 'good', observedGeneration: '4' } },
+    gateway: { kind: 'Gateway', metadata: { name: 'notes-api', namespace: 'notes-api' }, status: { conditions: [{ type: 'Programmed', status: 'True' }] } },
+    route: { kind: 'HTTPRoute', metadata: { name: 'notes-api', namespace: 'notes-api' }, spec: { rules: [{ backendRefs: [{ name: 'notes-api', weight: 100 }, { name: 'notes-api-canary', weight: 0 }] }] } },
+    versions: [[], [{ name: 'PGOPTIONS', value: WRONG }]].map((env) => ({ kind: 'ReplicaSet', spec: { template: { spec: { containers: [{ env }] } } } })),
+    database: 'available', postgres: START - 30 * MINUTE, notes: {}, machines: Object.fromEntries([1, 2, 3].map((number) => [machineOf(number), 'running'])),
+  };
+  change(state);
+  const [first] = state.pods.filter(({ metadata }) => metadata.labels['app.kubernetes.io/name'] === 'notes-api');
+
+  const answers = { 200: 5000, 429: 12 };
+  const lines = [];
+  let lastLine = 0;
+  function tick() {
+    world.time += SECOND;
+    for (const event of events.filter(({ at }) => at <= world.time)) { events.splice(events.indexOf(event), 1); event.work(); }
+    const key = failing.some(([from, to]) => world.time > from && world.time <= to) ? 503 : 200;
+    answers[key] = (answers[key] ?? 0) + 5;
+    const second = world.time / SECOND;
+    if (world.time - lastLine >= 5000) {
+      lastLine = world.time;
+      if (second < loadStops && !(second >= loadGap[0] && second < loadGap[1])) lines.push(JSON.stringify({ time: new Date(START + world.time).toISOString(), answers }));
+    }
+  }
+  const fail = (seconds) => { if (seconds > 0) failing.push([world.time, world.time + seconds * SECOND]); };
+  const healthyNow = (each, isIt) => { each.status.conditions = isIt ? READY : NOT_READY; };
+
+  function kill() {
+    world.broken.push('copy');
+    world.killer = true;
+    if (drills.copy.happens === false) return;
+    fail(drills.copy.fails);
+    const [status] = first.status.containerStatuses;
+    Object.assign(status, { restartCount: 1, lastState: { terminated: { exitCode: drills.copy.code, containerID: status.containerID } }, containerID: `containerd://${containerId('a', 1)}` });
+    healthyNow(first, false);
+    later(drills.copy.repair, () => healthyNow(first, true));
+  }
+  function reboot() {
+    world.broken.push('database');
+    if (drills.database.happens === false) return;
+    fail(drills.database.fails);
+    state.database = 'rebooting';
+    later(drills.database.repair - 10, () => { state.postgres = START + world.time; });
+    later(drills.database.repair, () => {
+      state.database = 'available';
+      if (drills.database.restarts) first.status.containerStatuses[0].restartCount += 1;
+      if (drills.database.forgets) state.notes = {};
+    });
+  }
+  function terminate(machine) {
+    world.broken.push('node');
+    world.ended = machine;
+    if (drills.node.happens === false) return;
+    fail(drills.node.fails);
+    state.machines[machine] = 'shutting-down';
+    const number = machineOf(1) === machine ? 1 : 2;
+    later(60, () => {
+      state.nodes = state.nodes.filter(({ metadata }) => metadata.name !== `node-${number}`);
+      state.pods = state.pods.filter(({ spec }) => spec.nodeName !== `node-${number}`);
+      state.pods.push(app('app-c', 'c', 3));
+    });
+    later(drills.node.repair, () => { state.nodes.push(makeNode(4)); state.pods.push(gateway('gateway-3', 4)); });
+  }
+
+  const isGone = () => world.time / SECOND >= removal;
+  const aws = (...args) => {
+    const command = args.join(' ');
+    world.commands.push(`aws ${command}`);
+    onAsk(command, world, state);
+    if (args[1] === 'describe-cluster') {
+      if (missing.includes('cluster')) throw failure('ResourceNotFoundException');
+      return { cluster: { status: 'ACTIVE', tags: clusterTags ?? { 'expires-at': new Date(START + expires).toISOString().replace('.000Z', 'Z') }, resourcesVpcConfig: { vpcId: VPC }, ...up.cluster } };
+    }
+    if (args[1] === 'describe-nodegroup') {
+      if (missing.includes('nodes')) throw failure('ResourceNotFoundException');
+      return { nodegroup: { status: isGone() ? 'DELETING' : 'ACTIVE' } };
+    }
+    if (args[1] === 'describe-db-instances') return { DBInstances: [{ DBInstanceStatus: state.database }] };
+    if (args[1] === 'describe-instances') {
+      const machine = args[3];
+      const list = { 'eks:cluster-name': 'notes-api', 'eks:nodegroup-name': 'notes-api', ...tags };
+      return { Reservations: [{ Instances: [{ InstanceId: machine, VpcId: VPC, State: { Name: state.machines[machine] }, Tags: Object.entries(list).map(([Key, Value]) => ({ Key, Value })) }] }] };
+    }
+    const [name, work] = { 'reboot-db-instance': ['database', reboot], 'terminate-instances': ['node', () => terminate(args[3])] }[args[1]];
+    assert.deepEqual(args, name === 'database' ? ['rds', 'reboot-db-instance', '--db-instance-identifier', 'notes-api'] : ['ec2', 'terminate-instances', '--instance-ids', args[3], '--skip-os-shutdown']);
+    if (drills[name].error) throw drills[name].error;
+    work();
+    return {};
+  };
+
+  const kubectl = (args, { input, timeout } = {}) => {
+    const command = args.join(' ');
+    world.commands.push(command.split('\n')[0]);
+    assert.ok(timeout >= 1000 && timeout <= 30_000, `${timeout}`);
+    onAsk(command, world, state);
+    const [verb, kind] = args;
+    if (verb === 'get' && kind.startsWith('applications.argoproj.io,')) {
+      const killer = world.killer ? [{ kind: 'Pod', metadata: { name: 'drill-kill', namespace: 'notes-api', uid: 'k' }, spec: { nodeName: 'node-1' }, status: { phase: drills.copy.killer ?? 'Succeeded' } }] : [];
+      for (const node of state.nodes) node.spec.unschedulable = world.cordoned.includes(node.metadata.name);
+      return JSON.stringify({ items: [...state.nodes, ...state.pods, ...killer, ...state.programs, ...state.applications, state.rollout, state.gateway, state.route] });
+    }
+    if (verb === 'get' && kind === 'replicasets.apps,rollouts.argoproj.io') return JSON.stringify({ items: [...state.versions, state.rollout] });
+    if (verb === 'get' && kind === 'applications.argoproj.io') return JSON.stringify(state.applications.at(-1));
+    if (verb === 'get' && kind === 'configmap') return JSON.stringify({ data: { run: world.mark } });
+    if (verb === 'create' && kind === 'configmap') {
+      if (world.mark) throw new Error('could not check: kubectl create: configmaps "drills" already exists');
+      world.mark = command.split('run=')[1];
+      return '';
+    }
+    if (verb === 'create') {
+      if (drills.copy.error) throw drills.copy.error;
+      assert.equal(JSON.parse(input).spec.containers[0].command.at(-1), first.status.containerStatuses[0].containerID.replace('containerd://', ''));
+      kill();
+      return '';
+    }
+    if (verb === 'delete' && kind === 'configmap') { world.mark = undefined; return ''; }
+    if (verb === 'delete' && args[2] === 'drill-kill') { world.killer = false; return ''; }
+    if (verb === 'delete') {
+      state.pods = state.pods.filter(({ metadata }) => metadata.name !== args[2]);
+      later(8, () => { state.pods.push(makeLoad('load-2', moves ? 3 : loadOn)); lines.length = 0; });
+      return '';
+    }
+    if (verb === 'cordon') { world.cordoned.push(kind); return ''; }
+    if (verb === 'uncordon') { world.cordoned = world.cordoned.filter((each) => each !== kind); return ''; }
+    if (verb === 'logs') return `${lines.join('\n')}\n`;
+    assert.equal(verb, 'exec');
+    if (args.includes(ASK_DATABASE)) {
+      if (state.database !== 'available' || drills.database.silent) return '{"problem":"ECONNREFUSED"}\n';
+      return `${JSON.stringify({ started: new Date(state.postgres).toISOString() })}\n`;
+    }
+    const [method, url, text] = args.slice(args.indexOf(ASK_GATEWAY) + 1);
+    if (method === 'POST') { state.notes[7] = text; return '{"status":201,"id":7}\n'; }
+    const note = state.notes[url.split('/').at(-1)];
+    return `${JSON.stringify(note ? { status: 200, id: 7, text: note } : { status: 404 })}\n`;
+  };
+
+  for (let second = 0; second < 20; second += 1) tick(); // the load program runs already
+  const zero = world.time;
+  const { run } = createDrills({
+    aws, kubectl, run: 'run-1', write: (text) => { world.text = text; }, clock: () => world.time - zero, now: () => START + world.time - zero,
+    sleep: async (time) => { for (let done = 0; done < time; done += SECOND) tick(); }, log: (line) => world.logs.push(line),
+  });
+  return { run, world, state };
+}
+
+const red = async (options, expected, broken) => {
+  const { run, world, state } = pretend(options);
+  await assert.rejects(run(), (error) => { assert.match(error.message, expected); return true; });
+  assert.match(world.text, /^# Drills: red/, 'the report also appears');
+  if (broken) assert.deepEqual(world.broken, broken);
+  assert.ok(world.time <= 20 * SECOND + UNTIL.end, `${world.time}`);
+  return { world, state };
+};
+const sectionOf = (text, number) => text.split(/^## /m)[number];
+
+test('green: all three failures happen, in this order, and stay within their limits', async () => {
+  const { run, world } = pretend();
+  await run();
+  assert.deepEqual(world.broken, ['copy', 'database', 'node']);
+  assert.match(world.text, /^# Drills: green/);
+  for (const title of ['A copy of the app is killed', 'The database restarts', 'A node is ended']) assert.match(world.text, new RegExp(`${title}: within its limits`));
+  assert.match(sectionOf(world.text, 2), /Requests failed for \| 40 seconds|Requests failed for \| 45 seconds/);
+  assert.match(sectionOf(world.text, 2), /No copy of the app restarted, and the note from before the drill is still there/);
+  assert.equal(world.mark, undefined, 'the next run can start');
+  assert.equal(world.killer, false);
+  // It changes nothing except these.
+  const changing = world.commands.filter((command) => !/^(get|logs|exec) |^aws \w+ describe-/.test(command)).map((command) => command.split(' ').slice(0, 3).join(' '));
+  assert.deepEqual(changing, [
+    'create configmap drills', 'delete pod drill-kill', 'create --filename -', 'delete pod drill-kill', 'aws rds reboot-db-instance', 'aws ec2 terminate-instances', 'delete configmap drills',
+  ]);
+});
+
+test('it refuses before it breaks anything, and says why', async () => {
+  const last = (state) => state.applications.at(-1);
+  for (const [name, options, expected] of [
+    ['no environment', { missing: ['cluster'] }, /there is no environment: AWS has no cluster/],
+    ['no nodes', { missing: ['nodes'] }, /there is no environment: AWS has no nodes/],
+    ['just being created', { up: { cluster: { status: 'CREATING' } } }, /the cluster is CREATING, not ACTIVE/],
+    ['just being removed', { removal: 0 }, /the group of nodes is DELETING, not ACTIVE/],
+    ['no time in the tags', { clusterTags: {} }, /does not say when its hour is over/],
+    ['no bad release yet', { change: (state) => { state.versions.pop(); } }, /"up" is not finished with its releases/],
+    ['the bad release runs', { change: (state) => { last(state).spec.source.helm.valuesObject.databaseOptions = WRONG; } }, /"up" is not finished with its releases/],
+    ['the good release runs', { change: (state) => { last(state).spec.source.helm.valuesObject.release = 'x'; } }, /"up" is not finished with its releases/],
+    ['the bad version is still there', { change: (state) => { state.rollout.spec.template.spec.containers[0].env = [{ name: 'PGOPTIONS', value: WRONG }]; } }, /"up" is not finished with its releases/],
+    ['a release runs', { change: (state) => { state.route.spec.rules[0].backendRefs[1].weight = 10; } }, /a release runs: the new version gets 10 percent/],
+    ['a stopped release', { change: (state) => { Object.assign(state.rollout.status, { phase: 'Degraded', abort: true }); } }, /the app is Degraded/],
+    ['two nodes', { change: (state) => { state.nodes.pop(); } }, /2 of 2 nodes are ready, not 3 of 3/],
+    ['a closed node', { onAsk: (command, world) => { world.cordoned = ['node-2']; } }, /2 of 3 nodes are ready/],
+    ['one copy of the gateway', { change: (state) => { state.pods.splice(3, 1); } }, /1 copies of the gateway are ready/],
+    ['both on one node', { change: (state) => { state.pods[3].spec.nodeName = 'node-1'; } }, /on 1 nodes, not 2 on 2/],
+    ['no load', { change: (state) => { state.pods.splice(4, 1); } }, /the program "load" does not run/],
+    ['one copy of the app', { change: (state) => { state.pods[1].status.conditions = NOT_READY; } }, /1 copies of notes-api are ready, not 2/],
+    ['the database', { change: (state) => { state.database = 'modifying'; } }, /the database is modifying/],
+    ['Argo CD', { change: (state) => { state.programs[1].status.readyReplicas = 0; } }, /not ready: argocd-application-controller/],
+    ['another run', { marked: 'run-0' }, /another run of drills is working, or was stopped in the middle/],
+    ['nearly over', { expires: RESERVED + NEEDS.copy - SECOND }, /no time even for the first drill/],
+  ]) {
+    const { world } = await red(options, expected, []);
+    assert.match(world.text, /A copy of the app is killed: not run/, name);
+    assert.ok(!world.commands.some((command) => /reboot|terminate|--filename|cordon/.test(command)), name);
+    if (name === 'another run') assert.equal(world.mark, 'run-0', 'the mark belongs to the other run');
+    else assert.equal(world.mark, undefined, name);
+  }
+});
+
+test('the question about the mark can get lost: the own mark is no other run', async () => {
+  const { run, world } = pretend({ marked: 'run-1' });
+  await run();
+  assert.equal(world.mark, undefined);
+});
+
+test('a missed limit is red, and the next drill still runs once everything is healthy', async () => {
+  for (const [options, expected, number] of [
+    [{ copy: { fails: 12, repair: 30 } }, /killed: missed its limits\. requests failed for (15|20) seconds, allowed are 10/, 1],
+    [{ copy: { repair: 150 } }, /killed: missed its limits\. not everything was healthy again after 2 minutes: 1 copies of notes-api are ready/, 1],
+    [{ database: { fails: 130, repair: 140 } }, /database restarts: missed its limits\. requests failed for 1[34][05] seconds, allowed are 120/, 2],
+    [{ database: { restarts: true } }, /a copy of the app restarted, so it did not recover by itself/, 2],
+    [{ database: { forgets: true } }, /the note from before the drill is gone/, 2],
+    [{ node: { fails: 70 } }, /A node is ended: missed its limits\. requests failed for (70|75|80) seconds, allowed are 60/, 3],
+  ]) {
+    const { world } = await red(options, expected, ['copy', 'database', 'node']);
+    assert.match(sectionOf(world.text, number), /Not as it should be/);
+    assert.equal(world.text.match(/As it should be/g).length, 2);
+  }
+});
+
+test('exactly at the limit is still good, and one step more is not', async () => {
+  // The line before the failure is up to 5 seconds old, so a failure of 5 seconds can touch two steps.
+  assert.equal((await (async () => { const { run, world } = pretend({ copy: { fails: 5, repair: 20 } }); await run(); return world; })()).broken.length, 3);
+  assert.deepEqual(LIMITS, { copy: { failing: 10_000, repair: 120_000 }, database: { failing: 120_000 }, node: { failing: 60_000, repair: 480_000 } });
+});
+
+test('a new node that never arrives: red after 8 minutes, and the script ends in time', async () => {
+  const { world } = await red({ node: { repair: 100_000 } }, /A node is ended: missed its limits.*not everything was healthy again after 8 minutes: 2 of 2 nodes are ready/, ['copy', 'database', 'node']);
+  assert.match(world.logs.at(-1), /A node is ended/);
+  assert.match(sectionOf(world.text, 3), /Everything was healthy again after \| missing \| at most 480 seconds/);
+});
+
+test('a drill that does not recover stops the others', async () => {
+  const { world } = await red({ copy: { repair: 100_000 } }, /The database restarts: not run\. not everything is healthy/, ['copy']);
+  assert.match(world.text, /A node is ended: not run/);
+});
+
+test('AWS or Kubernetes refuses: red with the reason, and no other drill starts', async () => {
+  for (const [options, expected, broken] of [
+    [{ copy: { error: new Error('could not check: kubectl create: Error from server (Forbidden): no') } }, /killed: refused\. it was refused, so nothing was broken.*Forbidden/, []],
+    [{ database: { error: failure('AccessDenied') } }, /The database restarts: refused\. it was refused, so nothing was broken.*AccessDenied/, ['copy']],
+    [{ node: { error: failure('UnauthorizedOperation') } }, /A node is ended: refused\. it was refused, so nothing was broken.*UnauthorizedOperation/, ['copy', 'database']],
+    [{ database: { error: new Error('could not check: spawnSync aws ETIMEDOUT') } }, /there was no clear answer, so nobody knows whether something was broken/, ['copy']],
+  ]) {
+    const { world } = await red(options, expected, broken);
+    if (broken.length < 2) assert.match(world.text, /A node is ended: not run/);
+    assert.equal(world.mark, undefined);
+  }
+});
+
+test('a failure that never happened is red, never "survived", and no other drill starts', async () => {
+  const neverHappened = /never happened\. the failure never happened, so this proves nothing/;
+  await red({ copy: { happens: false } }, neverHappened, ['copy']);
+  await red({ database: { happens: false } }, neverHappened, ['copy', 'database']);
+  await red({ node: { happens: false } }, neverHappened, ['copy', 'database', 'node']);
+  await red({ copy: { happens: false, killer: 'Failed' } }, /nothing was killed: the program that should do it has failed/, ['copy']);
+  // The copy ended in good order, for example because Kubernetes was faster.
+  await red({ copy: { code: 0 } }, /the copy ended with code 0, not because of signal 9/, ['copy']);
+});
+
+test('if Postgres cannot be asked afterwards, that is "nobody knows" and not "never happened"', async () => {
+  const { world } = await red({ onAsk: (command, { broken }, state) => { if (broken.includes('database')) state.database = 'rebooting'; } }, /not proven\. nobody knows whether the failure happened, so this proves nothing.*the database does not answer: ECONNREFUSED/, ['copy', 'database']);
+  assert.doesNotMatch(world.text, /The database restarts: never happened/);
+});
+
+test('without numbers from "load" it is red: nobody measured, and never 0 failed', async () => {
+  const stopped = await red({ loadStops: 25 }, /killed: nobody measured\. \d+ steps of 5 seconds have no numbers/);
+  assert.match(sectionOf(stopped.world.text, 1), /Requests that failed \| missing/);
+  assert.doesNotMatch(stopped.world.text, /\| 0 of/);
+  const gap = await red({ loadGap: [70, 90] }, /nobody measured/);
+  assert.match(gap.world.text, /steps are missing, so the chart leaves them out/);
+  await red({ loadStops: 0 }, /nothing was broken\. nobody measures: the program "load" shows no numbers/, []);
+});
+
+test('"down" during a drill: the drill is red and ends soon, and nothing else is broken', async () => {
+  // While the database is away, then "down" starts.
+  const { world } = await red({ removal: 60, database: { repair: 100 } }, /the environment is being removed/, ['copy', 'database']);
+  assert.ok(world.time < 150 * SECOND, `${world.time}`);
+  assert.match(world.text, /A node is ended: not run/);
+  const { run } = pretend({ removal: 60, database: { repair: 100 } });
+  await assert.rejects(run(), (error) => { assert.doesNotMatch(error.message, /The environment stays/); return true; });
+  // Between two drills.
+  await red({ removal: 40, copy: { repair: 14 } }, /The database restarts: not run\. the environment is being removed/, ['copy']);
+});
+
+test('the times: everything ends 5 minutes before the hour is over, and before GitHub stops the job', async () => {
+  assert.ok(UNTIL.first + Object.values(NEEDS).reduce((all, each) => all + each, 0) <= UNTIL.end);
+  for (const name of Object.keys(PARTS)) assert.equal(NEEDS[name], PARTS[name].prepare + PARTS[name].repair + SETTLE);
+  const { world } = await red({ expires: RESERVED + NEEDS.copy + 2 * MINUTE }, /The database restarts: not run\. no time/, ['copy']);
+  assert.ok(world.time - 20 * SECOND <= NEEDS.copy + 2 * MINUTE);
+  assert.match(world.logs[0], /^No time is left for: The database restarts, A node is ended\.$/, 'before the first drill');
+  assert.match(world.text, /Said before the first drill: No time is left for: The database restarts, A node is ended/);
+  const perhaps = await red({ expires: RESERVED + 11 * MINUTE }, /A node is ended: not run\. no time/, ['copy', 'database']);
+  assert.match(perhaps.world.logs[0], /^Only if the ones before are fast enough: A node is ended\.$/);
+  // Even when every drill uses all its time.
+  await red({ copy: { repair: 125 }, database: { fails: 200, repair: 235 }, node: { repair: 100_000 } }, /./);
+});
+
+test('only a node with "load" fits: it moves first, and the node is ended after that', async () => {
+  const change = (state) => { state.pods[3].spec.nodeName = 'node-3'; }; // then only node 1 has a copy of both
+  const { run, world } = pretend({ loadOn: 1, change });
+  await run();
+  assert.equal(world.ended, machineOf(1));
+  const order = world.commands.filter((command) => /cordon|delete pod load|terminate/.test(command)).map((command) => command.split(' ').slice(0, 3).join(' '));
+  assert.deepEqual(order, ['cordon node-1', 'delete pod load-1', 'aws ec2 terminate-instances']);
+  assert.match(world.text, /Before that, "load" was moved to another node/);
+  // Refused: the node opens again. So also if "load" finds no other place.
+  const refused = await red({ loadOn: 1, change, node: { error: failure('UnauthorizedOperation') } }, /it was refused/, ['copy', 'database']);
+  assert.deepEqual(refused.world.cordoned, []);
+  const stuck = await red({ loadOn: 1, change, moves: false }, /nothing was broken\. moving "load" to another node/, ['copy', 'database']);
+  assert.deepEqual(stuck.world.cordoned, []);
+});
+
+test('a machine that is not ours is never ended, whatever Kubernetes says', async () => {
+  for (const tags of [{ 'eks:cluster-name': 'other' }, { 'eks:nodegroup-name': 'other' }]) {
+    const { world } = await red({ tags }, /the machine of the node was not ended: it does not have the tags/, ['copy', 'database']);
+    assert.ok(!world.commands.some((command) => /terminate/.test(command)));
+  }
+  const good = { InstanceId: machineOf(1), VpcId: VPC, State: { Name: 'running' }, Tags: [{ Key: 'eks:cluster-name', Value: 'notes-api' }, { Key: 'eks:nodegroup-name', Value: 'notes-api' }] };
+  assert.equal(problemOfMachine(good, machineOf(1), VPC), undefined);
+  for (const [instance, vpc] of [
+    [undefined, VPC], [{ ...good, InstanceId: machineOf(2) }, VPC], [{ ...good, VpcId: 'vpc-other' }, VPC], [good, undefined], [{ ...good, State: { Name: 'stopped' } }, VPC], [{ ...good, Tags: undefined }, VPC], [{ ...good, Tags: good.Tags.slice(1) }, VPC], [{ ...good, Tags: good.Tags.slice(0, 1) }, VPC],
+  ]) assert.ok(problemOfMachine(instance, machineOf(1), vpc));
+});
+
+test('the node to end has exactly one copy of the gateway and one of the app, and rather no "load"', () => {
+  const choose = (places, nodes = {}) => {
+    const kinds = { app: ['notes-api', { 'app.kubernetes.io/name': 'notes-api' }], load: ['notes-api', { 'app.kubernetes.io/name': 'load' }], gateway: ['envoy-gateway-system', { 'gateway.envoyproxy.io/owning-gateway-name': 'notes-api' }] };
+    return chooseNode({
+      nodes: [1, 2, 3].map((number) => ({ metadata: { name: `n${number}`, uid: `u${number}` }, spec: { providerID: `aws:///us-east-2b/${machineOf(number)}` }, status: { conditions: READY }, ...nodes[number] })),
+      pods: places.map(([kind, on, conditions = READY]) => ({ metadata: { namespace: kinds[kind][0], labels: kinds[kind][1] }, spec: { nodeName: `n${on}` }, status: { conditions } })),
+    });
+  };
+  const both = [['app', 1], ['gateway', 1], ['app', 2], ['gateway', 2]];
+  assert.deepEqual(choose([...both, ['load', 1]]), { name: 'n2', uid: 'u2', machine: machineOf(2), isFree: true });
+  assert.deepEqual(choose([...both, ['load', 2]]), { name: 'n1', uid: 'u1', machine: machineOf(1), isFree: true });
+  assert.equal(choose([['app', 1], ['gateway', 1], ['app', 2], ['gateway', 3], ['load', 1]]).isFree, false);
+  assert.equal(choose([['app', 1], ['app', 2], ['gateway', 3], ['load', 3]]), undefined);
+  // Without both copies of the app, everything would be away.
+  assert.equal(choose([['app', 1], ['app', 1], ['gateway', 1], ['gateway', 2], ['load', 3]]), undefined);
+  assert.equal(choose([['app', 1, NOT_READY], ['gateway', 1], ['load', 3]]), undefined);
+  assert.equal(choose([...both, ['load', 3]], { 1: { status: { conditions: NOT_READY } } }).name, 'n2');
+  for (const providerID of [undefined, '', 'aws:///eu-west-1a/i-0123456789abcdef0', 'aws:///us-east-2b/i-0 --all']) assert.throws(() => choose([...both, ['load', 3]], { 1: { spec: { providerID } } }), /does not say which machine/);
+});
+
+test('the numbers of "load": steps, gaps, a new start, the rate limit, and lines that are cut', () => {
+  const line = (second, answers) => JSON.stringify({ time: new Date(START + second * SECOND).toISOString(), answers });
+  const lines = readLines([line(0, { 200: 100 }), line(5, { 200: 120, 503: 3 }), 'noise', '{"time":"x","answers":{}}', line(10, { 200: 140, 503: 3, none: 2, 429: 50 }), line(20, { 200: 180, 503: 3, none: 2, 429: 50 }), line(25, { 200: 4 }), line(30, { 200: 27 }), line(35, { 200: 27, 429: 9 }), '{"ti'].join('\n'));
+  const steps = stepsOf(lines, START);
+  assert.deepEqual(steps, [
+    { at: 0, total: 23, failed: 3 }, { at: 5000, total: 22, failed: 2 }, { at: 10_000 }, { at: 15_000 }, { at: 20_000 }, { at: 25_000, total: 23, failed: 0 }, { at: 30_000 },
+  ]);
+  assert.deepEqual(measure(steps, 35_000), { missing: 4, atLeast: 10_000 });
+  assert.deepEqual(measure(steps.slice(0, 2), 10_000), { missing: 0, failing: 10_000, requests: 45, failed: 5 });
+  assert.equal(measure(steps.slice(0, 2), 10_001).missing, 1);
+  assert.deepEqual(measure([], 15_000), { missing: 3, atLeast: 0 });
+  assert.deepEqual(stepsOf(lines, START - SECOND), [], 'the line from before the failure is gone, so nothing is known');
+});
+
+test('the program that kills gets only what it needs, and hits only the processes of one container', async () => {
+  const { spec } = killerOf({ spec: { nodeName: 'node-1', containers: [{ image: 'IMAGE' }] } }, 'ID');
+  const [{ command, image, securityContext }] = spec.containers;
+  assert.deepEqual([spec.nodeName, spec.hostPID, spec.hostNetwork, spec.restartPolicy, spec.activeDeadlineSeconds, spec.automountServiceAccountToken, image, spec.volumes], ['node-1', true, undefined, 'Never', 30, false, 'IMAGE', undefined]);
+  assert.deepEqual(securityContext.capabilities, { drop: ['ALL'], add: ['KILL'] });
+  assert.equal(securityContext.privileged, undefined);
+  assert.deepEqual(command, ['node', '-e', KILL, 'ID']);
+  // With a pretend /proc.
+  const killed = [];
+  const groups = { 1: '0::/init', 20: '0::/../cri-containerd-ID.scope', 21: '0::/../cri-containerd-other.scope', 22: undefined, self: '0::/../cri-containerd-ID.scope' };
+  const fs = { readdirSync: () => Object.keys(groups), readFileSync: (path) => { const text = groups[path.split('/')[2]]; if (!text) throw new Error('gone'); return text; } };
+  const runKill = (id) => new Function('require', 'process', KILL)(() => fs, { argv: ['node', id], kill: (...args) => killed.push(args), exit: (code) => killed.push(code) });
+  runKill('ID');
+  assert.deepEqual(killed.splice(0), [[20, 'SIGKILL']]);
+  runKill('nobody');
+  assert.deepEqual(killed, [1]);
+});
+
+test('the question to the gateway prints one line, also if nobody answers', async () => {
+  const { createServer } = await import('node:http');
+  const server = createServer((request, response) => {
+    let body = '';
+    request.on('data', (part) => { body += part; }).on('end', () => {
+      response.writeHead(request.method === 'POST' ? 201 : 200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 7, text: body ? JSON.parse(body).text : 'read', created: 'x' }));
+    });
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${server.address().port}/notes`;
+  const askIt = async (...values) => {
+    const child = spawn(process.execPath, ['--input-type=module', '--eval', ASK_GATEWAY, ...values]);
+    let text = '';
+    child.stdout.on('data', (part) => { text += part; });
+    await once(child, 'close');
+    return JSON.parse(text);
+  };
+  assert.deepEqual(await askIt('POST', url, 'hello'), { status: 201, id: 7, text: 'hello' });
+  assert.deepEqual(await askIt('GET', `${url}/7`), { status: 200, id: 7, text: 'read' });
+  server.close();
+  server.closeAllConnections();
+  await once(server, 'close');
+  assert.deepEqual(await askIt('GET', url), { problem: 'no answer' });
+});
+
+test('nothing private gets into the log or the report', async () => {
+  const account = '1234'.repeat(3);
+  const secret = `machine ${machineOf(1)} at ip-10-0-1-2.us-east-2.compute.internal 10.0.1.2 is not allowed for arn:aws:sts::${account}:assumed-role/x`;
+  const { run, world } = pretend({ node: { error: Object.assign(new Error(secret), { code: 'UnauthorizedOperation' }) } });
+  let message;
+  await assert.rejects(run(), (error) => { message = error.message; return true; });
+  for (const text of [message, world.text, ...world.logs]) assert.doesNotMatch(text, /i-0|ip-10|10\.0\.1|arn:|1234/);
+  assert.match(message, /\(a machine\)/);
+});

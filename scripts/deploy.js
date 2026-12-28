@@ -233,7 +233,7 @@ export function isRunning({ kind, metadata, spec, status = {} }) {
   return status.observedGeneration >= metadata.generation && (status.updatedReplicas ?? 0) >= replicas && (status.readyReplicas ?? 0) >= replicas;
 }
 
-const conditionOf = ({ status } = {}, type) => status?.conditions?.find((each) => each.type === type);
+export const conditionOf = ({ status } = {}, type) => status?.conditions?.find((each) => each.type === type);
 
 // What differs in every environment, for the charts.
 export function readSettings(aws, account) {
@@ -247,6 +247,25 @@ export function readSettings(aws, account) {
 
 // How many percent of the requests the new version gets. Not 0 means that a release runs.
 export const weightOf = (route) => route?.spec?.rules?.[0]?.backendRefs?.find(({ name }) => name === `${NAME}-canary`)?.weight;
+
+const gatewayState = ([gateway]) => {
+  const programmed = conditionOf(gateway, 'Programmed');
+  return { done: programmed?.status === 'True', text: `the gateway is not ready. ${safe(programmed?.message)}`.trim() };
+};
+
+// What is not healthy, or [] if everything is. pods: the copies of the app. verify-environment and the drills mean the same by it.
+export function problemsOfApp({ applications, pods, gateways, routes }) {
+  const gateway = gatewayState(gateways);
+  const weight = weightOf(routes[0]);
+  const ready = pods.filter((pod) => conditionOf(pod, 'Ready')?.status === 'True').length;
+  return [
+    ...APPLICATIONS.map((name) => ({ name, ...stateOf(applications.find(({ metadata }) => metadata.name === name)) }))
+      .filter(({ done }) => !done).map(({ name, text }) => `${name} is ${text}`),
+    ...(ready >= 2 ? [] : [`${ready} copies of notes-api are ready, not 2`]),
+    ...(gateway.done ? [] : [gateway.text]),
+    ...(weight === 0 ? [] : [weight === undefined ? 'could not check: the route has no share for a new version' : `a release runs: the new version gets ${safe(weight)} percent of the requests`]),
+  ];
+}
 
 export function createDeploy({
   account, aws, kubectl, renderChart = render, send = ask, test = (each) => testGateway(each, { limit: LIMIT }), version = readVersion, before = readBefore,
@@ -286,11 +305,7 @@ export function createDeploy({
     };
   });
 
-  const isProgrammed = (timeout) => {
-    const [gateway] = list(timeout, 'gateways.gateway.networking.k8s.io', '--namespace', NAME);
-    const programmed = conditionOf(gateway, 'Programmed');
-    return { done: programmed?.status === 'True', text: `the gateway is not ready. ${safe(programmed?.message)}`.trim() };
-  };
+  const listGateways = (timeout) => list(timeout, 'gateways.gateway.networking.k8s.io', '--namespace', NAME);
 
   // Right after the start, Kubernetes can refuse a tunnel although the gateway is ready. So another one is opened until the limit,
   // and never two at once. Returns one that has let a request through.
@@ -404,7 +419,7 @@ export function createDeploy({
       return { done: isOurs, broken: !isOurs, text: `another version runs, not ${tag}: something else has changed it since this run started` };
     });
     log(`notes-api runs, in the version ${tag}.`);
-    await until(UNTIL.gateway, 'the gateway', isProgrammed);
+    await until(UNTIL.gateway, 'the gateway', (timeout) => gatewayState(listGateways(timeout)));
 
     await testThroughTunnel();
     log('The test through the gateway passed.');
@@ -422,19 +437,11 @@ export function createDeploy({
   // For verify-environment, with rights that only read.
   async function check() {
     await until(clock() + MINUTE, 'the app or the gateway is not ready, or deploy still runs. It', (timeout) => {
-      const applications = list(timeout, 'applications.argoproj.io', '--namespace', 'argocd');
-      const pods = list(timeout, 'pods', '--namespace', NAME, '--selector', `app.kubernetes.io/name=${NAME}`);
-      const gateway = isProgrammed(timeout);
-      const [route] = list(timeout, 'httproutes.gateway.networking.k8s.io', '--namespace', NAME);
-      const weight = weightOf(route);
-      const ready = pods.filter((pod) => conditionOf(pod, 'Ready')?.status === 'True').length;
-      const problems = [
-        ...APPLICATIONS.map((name) => ({ name, ...stateOf(applications.find(({ metadata }) => metadata.name === name)) }))
-          .filter(({ done }) => !done).map(({ name, text }) => `${name} is ${text}`),
-        ...(ready >= 2 ? [] : [`${ready} copies of notes-api are ready, not 2`]),
-        ...(gateway.done ? [] : [gateway.text]),
-        ...(weight === 0 ? [] : [weight === undefined ? 'could not check: the route has no share for a new version' : `a release runs: the new version gets ${safe(weight)} percent of the requests`]),
-      ];
+      const problems = problemsOfApp({
+        applications: list(timeout, 'applications.argoproj.io', '--namespace', 'argocd'),
+        pods: list(timeout, 'pods', '--namespace', NAME, '--selector', `app.kubernetes.io/name=${NAME}`),
+        gateways: listGateways(timeout), routes: list(timeout, 'httproutes.gateway.networking.k8s.io', '--namespace', NAME),
+      });
       return { done: problems.length === 0, text: problems.join('; ') };
     });
     log('The app and the gateway are ready.');
