@@ -2,3 +2,7 @@
 registry: "" # the address of the image, without the version
 databaseHost: ""
 databaseSecret: "" # the name of the secret with the password, not the password
+# Only during a run of "up": see cluster/notes-api/values.yaml. Empty means what git says.
+version: ""
+release: ""
+databaseOptions: ""

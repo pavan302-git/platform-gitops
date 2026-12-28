@@ -16,6 +16,7 @@ spec:
     spec:
       restartPolicy: Never
       {{- include "pod.security" . | nindent 6 }}
+      {{- include "pod.certificate" . | nindent 6 }}
       containers:
         - name: migrations
           {{- include "container.common" . | nindent 10 }}

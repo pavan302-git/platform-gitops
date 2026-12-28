@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { render } from '../scripts/charts.js';
 import { read } from '../scripts/check-charts.js';
 import { ask, createDeploy, createKubectl, isRunning, safe, stateOf, testGateway, UNTIL } from '../scripts/deploy.js';
-import { checkImage, readVersion } from '../scripts/version.js';
+import { checkImage, readBefore, readVersion } from '../scripts/version.js';
 
 const MINUTE = 60_000;
 const TAG = 'a1'.repeat(20);
@@ -17,11 +17,12 @@ const items = (list) => JSON.stringify({ items: list });
 const pod = (name, namespace, status, image = `ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api:${TAG}`) =>
   ({ metadata: { name, namespace }, spec: { containers: [{ image }] }, status });
 const gateway = (status, message) => [{ metadata: { name: 'notes-api' }, status: { conditions: [{ type: 'Accepted', status: 'True' }, { type: 'Programmed', status, message }] } }];
+const route = (weight) => [{ metadata: { name: 'notes-api' }, spec: { rules: [{ backendRefs: [{ name: 'notes-api', weight: 100 - weight }, { name: 'notes-api-canary', weight }] }] } }];
 const READY = { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] };
 
 // states: what Argo CD says about an application, once it is installed. answers: what else the cluster says, by kind.
 // refuses: a kubectl command that fails, as often as the number says. Time only passes while the script sleeps.
-function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image = {}, tunnels = [], send, test: through = async () => {}, version = () => TAG } = {}) {
+function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image = {}, tunnels = [], send, test: through = async () => {}, version = () => TAG, before = version } = {}) {
   const world = { time: 0, applied: [], asked: [], asks: [], logs: [], open: 0, opened: [], tested: 0 };
   const installed = new Set();
   const aws = (service, command, ...args) => {
@@ -50,7 +51,7 @@ function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image
     if (args[0] === 'logs') return answers.logs ?? '';
     const [, kind] = args;
     if (kind === 'applications.argoproj.io') return items([...installed].map((app) => ({ metadata: { name: app }, status: states[app] ?? GREEN })));
-    const normal = { pods: [pod('app-1', 'notes-api', READY), pod('app-2', 'notes-api', READY)], 'gateways.gateway.networking.k8s.io': gateway('True') };
+    const normal = { pods: [pod('app-1', 'notes-api', READY), pod('app-2', 'notes-api', READY)], 'gateways.gateway.networking.k8s.io': gateway('True'), 'httproutes.gateway.networking.k8s.io': route(0) };
     const answer = answers[kind] ?? normal[kind] ?? [];
     return items(typeof answer === 'function' ? answer(world) : answer);
   };
@@ -63,9 +64,9 @@ function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image
     assert.equal(world.open, 1, 'never two at once: they use the same port');
     return { problem: () => problem && 'it ended with code 1', complaint: () => problem ?? '', close: async () => { world.open -= 1; } };
   };
-  const applications = ['external-secrets', 'envoy-gateway', 'notes-api'].map((name) => JSON.stringify({ kind: 'Application', metadata: { name } }));
+  const applications = ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api'].map((name) => JSON.stringify({ kind: 'Application', metadata: { name } }));
   const operations = createDeploy({
-    account: 'ACCOUNT', aws, kubectl, version,
+    account: 'ACCOUNT', aws, kubectl, version, before,
     renderChart: (chart, settings) => {
       if (settings) world.settings = settings;
       return chart === 'applications' ? ['{"kind":"AppProject","metadata":{"name":"notes-api"}}', ...applications].join('\n---\n') : `chart ${chart}`;
@@ -81,9 +82,9 @@ test('deploy installs in the right order and tests through the gateway', async (
   const { deploy, world, log } = pretend();
   await deploy();
   assert.deepEqual(world.applied.map((text) => text.match(/chart [\w-]+|(?<="name":")[\w-]+/g)), [
-    ['chart base'], ['chart argo-cd'], ['notes-api', 'external-secrets', 'envoy-gateway'], ['notes-api'],
+    ['chart base'], ['chart argo-cd'], ['notes-api', 'external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus'], ['notes-api'],
   ]);
-  assert.deepEqual(world.settings, { registry: 'ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api', databaseHost: 'DATABASE', databaseSecret: 'rds!db-some-id' });
+  assert.deepEqual(world.settings, { registry: 'ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api', databaseHost: 'DATABASE', databaseSecret: 'rds!db-some-id', version: TAG, release: 'first' });
   assert.match(world.asked[0], new RegExp(`^ecr describe-images --repository-name notes-api --image-ids imageTag=${TAG}$`));
   assert.deepEqual([world.tested, world.opened.length, world.open], [1, 1, 0]);
   assert.match(log(), /The test through the gateway passed/);
@@ -98,6 +99,22 @@ test('deploy refuses at once if nobody has chosen a version', async () => {
   const { deploy, world } = pretend({ version: () => readVersion(text('0'.repeat(40))) });
   await assert.rejects(deploy(), /nobody has chosen a version.*README/);
   assert.deepEqual([world.applied, world.time], [[], 0]);
+});
+
+test('deploy installs the version before, and refuses if one of the two is not there', async () => {
+  const BEFORE = 'b2'.repeat(20);
+  const image = `ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api:${BEFORE}`;
+  const { deploy, world, log } = pretend({ before: () => BEFORE, answers: { pods: [pod('app-1', 'notes-api', READY, image)] } });
+  await deploy();
+  assert.deepEqual(world.asked.filter((each) => each.startsWith('ecr')).map((each) => each.split('=')[1]), [TAG, BEFORE]);
+  assert.deepEqual([world.settings.version, world.settings.release], [BEFORE, 'first']);
+  assert.match(log(), new RegExp(`in the version ${BEFORE}`));
+  await assert.rejects(pretend({ before: () => BEFORE }).deploy(), /another version runs, not b2b2/);
+
+  const text = (each) => `version: "${TAG}"\nbefore: "${each}"\n`;
+  assert.deepEqual([readVersion(text(BEFORE)), readBefore(text(BEFORE))], [TAG, BEFORE]);
+  assert.throws(() => readBefore(text('0'.repeat(40))), /nobody has chosen a version/);
+  assert.throws(() => readBefore(`version: "${TAG}"\n`), /the version before in .* is not a full commit id/);
 });
 
 test('deploy names the version that the registry no longer has', async () => {
@@ -348,6 +365,20 @@ test('the test through the gateway passes with a right gateway, and fails with e
   }), /took almost a minute/);
 });
 
+test('the test through the gateway also works with a high limit, and never makes more requests at once than it needs', async () => {
+  await withGateway({ limit: 300 }, (send) => testGateway(send, { limit: 300 }));
+  await assert.rejects(withGateway({ limit: 301 }, (send) => testGateway(send, { limit: 300 })), /one request too many gives 200/);
+  await assert.rejects(withGateway({ limit: 299 }, (send) => testGateway(send, { limit: 300 })), /request 300 of 300 gives 429/);
+  let open = 0;
+  let most = 0;
+  await withGateway({ limit: 300 }, (send) => testGateway(async (...all) => {
+    open += 1;
+    most = Math.max(most, open);
+    try { return await send(...all); } finally { open -= 1; }
+  }, { limit: 300 }));
+  assert.equal(most, 10);
+});
+
 test('the test waits once for the limit of a run just before', async () => {
   const slept = [];
   await withGateway({ before: { '127.0.0.1': 10 } }, (send, counts) => testGateway(send, {
@@ -371,6 +402,82 @@ test('the log contains no password, and no line that GitHub takes for a command'
   assert.equal(safe('connect to postgres://notes:made-up@host:5432/notes failed'), 'connect to postgres://***@host:5432/notes failed');
   assert.equal(safe('x'.repeat(900)).length, 400);
   assert.equal(safe(undefined), '');
+});
+
+test('addresses disappear before a text is cut, and times and versions stay', () => {
+  const hosts = ['203.0.113.7', '203.0.113.7:443', '2600:1f16:abc:1::7', '::ffff:203.0.113.7', 'fe80:1:2:3:4:5:6:7', 'A1B2C3.gr7.us-east-2.eks.amazonaws.com', 'https://A1B2C3.gr7.us-east-2.eks.amazonaws.com:443/api', 'notes-api.a1b2c3.us-east-2.rds.amazonaws.com', 'ip-10-0-1-23.us-east-2.compute.internal'];
+  for (const host of hosts) {
+    const text = `dial tcp ${host}: i/o timeout`;
+    assert.match(safe(text), /^dial tcp \(an address[^)]*\)[^ ]* i\/o timeout$/, host);
+    // Cut anywhere, no part of it is left.
+    for (let length = 1; length <= text.length; length += 1) assert.doesNotMatch(safe(text, length), /203|113|1f16|ffff|fe80|A1B2|a1b2|gr7|10-0/, `${host} ${length}`);
+    for (const before of [380, 390, 395, 399]) assert.doesNotMatch(safe(`${'x'.repeat(before)} ${host}`), /203|2600|1f16|fe80|A1B|a1b|ip-/, `${host} after ${before}`);
+  }
+  // Kubernetes or kubectl has cut it already, after the region.
+  assert.doesNotMatch(safe('no answer from https://A1B2C3.gr7.us-east-2.eks.amaz'), /A1B2C3/);
+  for (const text of ['it took 9:00 of 14:30', 'at 2026-01-31T12:10:05Z', 'v3.13.7, 1.36.8 and 0.18.0', '12:10:05', 'us-east-2', 'result[0] <= 0.05', 'group/kind:notes-api/database']) assert.equal(safe(text), text);
+});
+
+test('the name and the tag of an image stay, so that everybody sees which version is missing, but not where it is', () => {
+  const account = '1234'.repeat(3);
+  const env = { AWS_ACCOUNT_ID: account };
+  const text = `Back-off pulling image "${account}.dkr.ecr.us-east-2.amazonaws.com/notes-api:${TAG}" from 203.0.113.7:443`;
+  assert.equal(safe(text, 400, env), `Back-off pulling image "(an address)/notes-api:${TAG}" from (an address)`);
+  assert.equal(safe(`https://${account}.dkr.ecr.us-east-2.amazonaws.com/v2/notes-api/manifests/${TAG}: not found`, 400, env), `(an address)/v2/notes-api/manifests/${TAG}: not found`);
+  for (let length = 1; length <= text.length; length += 1) {
+    // Cut by us, and cut by Kubernetes before we get it. That can leave a part of the name only before the region.
+    assert.doesNotMatch(safe(text, length, env), /1234|dkr|amazon|us-east|203/, `${length}`);
+    assert.doesNotMatch(safe(text.slice(0, length), 400, env), /1234|amazon/, `${length}`);
+  }
+  // Only for images. Everything else in AWS disappears as a whole.
+  assert.equal(safe('GET https://A1B2.gr7.us-east-2.eks.amazonaws.com/api/v1: refused'), 'GET (an address): refused');
+});
+
+// A link to a layer of an image, as the registry gives it: whoever has it can use it until it ends. All values are made up.
+const SIGNED = ['X-Amz-Algorithm=made-up-one', 'X-Amz-Credential=made-up-two%2Fus-east-2%2Fs3', 'X-Amz-Date=made-up-three', 'X-Amz-Expires=made-up-four', 'X-Amz-Security-Token=made-up-five%3D%3D', 'X-Amz-SignedHeaders=made-up-six', 'X-Amz-Signature=made-up-seven'];
+const LAYER = 'https://bucket.s3.us-east-2.amazonaws.com/some/layer';
+
+test('nothing after the ? of a link to AWS stays, and what follows the link does', () => {
+  const link = `${LAYER}?${SIGNED.join('&')}`;
+  assert.equal(safe(`Get "${link}": i/o timeout`), 'Get "(an address)": i/o timeout');
+  assert.equal(safe(`Get \\"${link}\\": i/o timeout`), 'Get \\"(an address)\\": i/o timeout');
+  assert.equal(safe(`Get ${link}: i/o timeout`), 'Get (an address): i/o timeout');
+  assert.equal(safe(`(see ${link}), then again`), '(see (an address)), then again');
+  // Also other names, for example of older signatures.
+  assert.equal(safe(`Get "${LAYER}?Signature=made-up&x-id=made-up": EOF`), 'Get "(an address)": EOF');
+  const image = `(an address)/notes-api:${TAG}`;
+  assert.equal(safe(`pulling "${'1234'.repeat(3)}.dkr.ecr.us-east-2.amazonaws.com/notes-api:${TAG}": Get "${link}": EOF`), `pulling "${image}": Get "(an address)": EOF`);
+  // Other questions stay.
+  for (const text of ['is it ready? no', 'GET /notes?limit=5: refused', 'a & b', 'code=137', 'replicas=2 of 3']) assert.equal(safe(text), text);
+});
+
+test('no value of a signed link stays, wherever the link is cut and however it is written', () => {
+  const plain = `${LAYER}?${SIGNED.join('&')}`;
+  const written = [plain, plain.toLowerCase(), plain.replaceAll('X-Amz-', 'X-AMZ-'), plain.replaceAll('&', '&amp;'), plain.replaceAll('&', '\\u0026'), encodeURIComponent(plain), plain.replaceAll('=', '%3d').replaceAll('&', '%26')];
+  for (const link of written) {
+    const text = `Get "${link}": i/o timeout`;
+    for (let length = 1; length <= text.length; length += 1) {
+      assert.doesNotMatch(safe(text, length), /made-|bucket/i, `cut by us: ${length} of ${link}`);
+      assert.doesNotMatch(safe(text.slice(0, length)), /made-/i, `the end is missing: ${length} of ${link}`);
+    }
+    // The beginning is missing, up to the name of the last value. After that nothing says any more what the rest is.
+    const last = link.lastIndexOf('made-up-seven');
+    const sign = link.slice(0, last).match(/(?:=|%3d)$/i)[0].length;
+    for (let start = 0; start < last - sign; start += 1) {
+      const rest = safe(`${link.slice(start)}": i/o timeout`);
+      assert.doesNotMatch(rest, /made-|-up-|seven/i, `the beginning is missing: ${start} of ${link}`);
+      assert.match(rest, /": i\/o timeout$/);
+    }
+    // Also after other words, if the name of a parameter is whole.
+    assert.equal(safe(`no answer from ${link.slice(link.search(/layer/))}: EOF`), 'no answer from (an address): EOF');
+    assert.equal(safe(`no answer from ${link.slice(link.search(/x-amz-signature/i))}: EOF`), 'no answer from (an address): EOF');
+    // Both are missing.
+    for (let start = link.search(/x-amz-security/i); start < link.search(/made-up-five/i) - sign; start += 1) {
+      for (let end = start + 1; end <= link.length; end += 1) assert.doesNotMatch(safe(link.slice(start, end)), /made-/i, `${start} to ${end} of ${link}`);
+    }
+    const inside = link.indexOf('made-up-five') + 3;
+    for (let end = link.search(/x-amz-signedheaders/i); end <= link.length; end += 1) assert.doesNotMatch(safe(link.slice(inside, end)), /e-up-/, `from the middle of a value to ${end} of ${link}`);
+  }
 });
 
 test('private values disappear before a text is cut, so that no part of them is left', () => {
@@ -470,18 +577,22 @@ test('the limits leave time for the diagnosis, before GitHub stops the job after
 test('verify-environment checks the app and the gateway, and only reads', async () => {
   const prepare = (options) => {
     const each = pretend(options);
-    ['external-secrets', 'envoy-gateway', 'notes-api'].forEach((name) => each.installed.add(name));
+    ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api'].forEach((name) => each.installed.add(name));
     return each;
   };
   const green = prepare({ answers: { 'gateways.gateway.networking.k8s.io': gateway('True') } });
   await green.check();
-  assert.ok(green.world.asked.every((command) => /^get (applications\.argoproj\.io|pods|gateways\.gateway\.networking\.k8s\.io) /.test(command)));
+  assert.ok(green.world.asked.every((command) => /^get (applications\.argoproj\.io|pods|gateways\.gateway\.networking\.k8s\.io|httproutes\.gateway\.networking\.k8s\.io) /.test(command)));
   for (const [options, expected] of [
     [{ answers: { 'gateways.gateway.networking.k8s.io': gateway('False') } }, /the gateway is not ready/],
     [{ answers: { 'gateways.gateway.networking.k8s.io': [] } }, /the gateway is not ready/],
     [{ answers: { pods: [pod('app-1', 'notes-api', READY)], 'gateways.gateway.networking.k8s.io': gateway('True') } }, /1 copies of notes-api are ready, not 2/],
     [{ states: { 'notes-api': { ...GREEN, health: { status: 'Degraded' } } }, answers: { 'gateways.gateway.networking.k8s.io': gateway('True') } }, /notes-api is Synced, Degraded/],
     [{ refuses: { pods: Infinity } }, /could not check/],
+    [{ answers: { 'httproutes.gateway.networking.k8s.io': route(10) } }, /a release runs: the new version gets 10 percent/],
+    [{ answers: { 'httproutes.gateway.networking.k8s.io': [] } }, /could not check: the route/],
+    [{ states: { prometheus: { ...GREEN, health: { status: 'Progressing' } } } }, /prometheus is Synced, Progressing/],
+    [{ states: { 'argo-rollouts': { ...GREEN, health: { status: 'Degraded' } } } }, /argo-rollouts is Synced, Degraded/],
   ]) {
     const red = prepare(options);
     await assert.rejects(red.check(), expected);

@@ -5,7 +5,7 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createAws } from './check-foundation.js';
-import { checkImage, readVersion } from './version.js';
+import { checkImage, readBefore, readVersion } from './version.js';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -19,7 +19,7 @@ const LOOKING = 5 * MINUTE; // the job "look" has 10 minutes, and the last quest
 const STATE_KEY = 'environment.tfstate';
 const TAGS = { project: 'notes-api', layer: 'temporary' };
 const NAME = 'notes-api'; // of the cluster, its nodes and the database. aws/foundation.yaml allows no other.
-const NODES = 2;
+const NODES = 3;
 // What environment/main.tf creates, as far as it can have tags.
 const COMPLETE = {
   vpc: 1, subnet: 4, 'internet-gateway': 1, 'route-table': 1, 'security-group': 1, 'security-group-rule': 1,
@@ -53,7 +53,7 @@ const bucketOf = (account) => `notes-api-terraform-state-${account}`;
 const asText = (time) => `${new Date(time).toISOString().slice(0, 19)}Z`;
 
 // Date.parse also reads other forms, and corrects days like 31 February. Only our own form counts.
-function readTime(text) {
+export function readTime(text) {
   const time = Date.parse(text);
   return !Number.isNaN(time) && asText(time) === text ? time : undefined;
 }
@@ -163,7 +163,7 @@ export async function readSchedule(env = process.env, request = fetch) {
 }
 
 export function createEnvironment({
-  account, aws: callAws, terraform, schedule, reader, version = readVersion, now = Date.now, clock = () => performance.now(), sleep = wait, log = console.log, passOn: tell = passOn,
+  account, aws: callAws, terraform, schedule, reader, version = readVersion, before = readBefore, now = Date.now, clock = () => performance.now(), sleep = wait, log = console.log, passOn: tell = passOn,
 }) {
   let until = Infinity; // no question to AWS starts after this
   function aws(...command) {
@@ -300,15 +300,16 @@ export function createEnvironment({
     add('db-backup', (attempt(() => unlessNone('DBInstanceAutomatedBackupNotFound', () =>
       ask('rds', 'describe-db-instance-automated-backups', 'DBInstanceAutomatedBackups', ...ofDatabase))) ?? []).map((each) => each.DbiResourceId));
 
-    add('secret', attempt(() => ask('secretsmanager', 'list-secrets', 'SecretList')).filter(({ Name, Tags = [] }) => {
+    attempt(() => ask('secretsmanager', 'list-secrets', 'SecretList')).filter(({ Name, Tags = [] }) => {
       const owner = Tags.find(({ Key }) => Key === 'aws:rds:primaryDBInstanceArn')?.Value;
       return Name.startsWith('rds!db-') && (owner === undefined || owner.endsWith(`:db:${NAME}`));
-    }).filter(({ ARN }) => {
+    }).forEach(({ ARN, Name: id }) => {
       // The list can be 5 minutes old, so ask for the secret itself.
-      // Without an answer, it counts as left.
-      const secret = attempt(() => unlessNone('ResourceNotFoundException', () => aws('secretsmanager', 'describe-secret', '--secret-id', ARN)), {});
-      return secret && !secret.DeletedDate;
-    }).map(({ Name }) => Name));
+      // Without an answer, it counts as left, and the message says so.
+      const secret = attempt(() => unlessNone('ResourceNotFoundException', () => aws('secretsmanager', 'describe-secret', '--secret-id', ARN)), null);
+      if (secret === undefined || secret?.DeletedDate) return;
+      found.push({ type: 'secret', id, canHaveTags: false, ...(secret === null && { status: 'could not be checked' }) });
+    });
     return found;
   }
 
@@ -373,7 +374,8 @@ export function createEnvironment({
   // Terraform deletes several things at once and can run for minutes after AWS refused one of them. So it tries again also
   // if AWS is not working on anything any more. But a lock or a missing right does not go away: after 3 such tries in a row it stops.
   async function destroy() {
-    for (let tries = 1; ; tries += 1) {
+    let failures = 0; // in a row, while AWS was not working on anything
+    for (;;) {
       let problem;
       try {
         // The time plays no role here, but Terraform wants a value.
@@ -384,15 +386,15 @@ export function createEnvironment({
         log(problem);
       }
       let busy = readBusy();
-      if (busy.length > 0) tries = 0;
-      if (tries === TRIES) return `${problem}. It failed ${TRIES} times, although AWS was not working on anything`;
+      failures = busy.length > 0 ? 0 : failures + 1;
+      if (failures === TRIES) return `${problem}. It failed ${TRIES} times, although AWS was not working on anything`;
       do {
         if (clock() + 30_000 >= UNTIL.destroy) {
           return busy.length > 0 ? `${problem}. ${explainBusy(busy)}` : problem;
         }
         await sleep(30_000);
         busy = readBusy();
-        if (busy.length > 0) tries = 0;
+        if (busy.length > 0) failures = 0;
       } while (busy.length > 0);
     }
   }
@@ -486,7 +488,7 @@ export function createEnvironment({
     if (problem) throw new Error(`up refuses: the GitHub secret AWS_READER_ARN ${problem}. See "Your access" in README.md`);
     // The job "deploy" needs it only after 12 minutes, and they cost money.
     try {
-      checkImage(aws, version());
+      for (const each of new Set([version(), before()])) checkImage(aws, each);
     } catch (error) {
       throw new Error(`up refuses: ${error.message}`);
     }

@@ -31,7 +31,7 @@ run "network" {
     error_message = "The public route table must have exactly one route, to the internet."
   }
 
-  # The cluster: standard support, no access for anybody, two nodes.
+  # The cluster: standard support, no access for anybody, three nodes.
   assert {
     condition     = aws_eks_cluster.this.version == "1.36" && aws_eks_cluster.this.upgrade_policy[0].support_type == "STANDARD"
     error_message = "Kubernetes must be 1.36, in standard support only. Extended support costs six times as much."
@@ -48,8 +48,8 @@ run "network" {
   }
 
   assert {
-    condition     = toset(aws_eks_node_group.this.instance_types) == toset(["t3.medium"]) && aws_eks_node_group.this.capacity_type == "ON_DEMAND" && [aws_eks_node_group.this.scaling_config[0].min_size, aws_eks_node_group.this.scaling_config[0].desired_size, aws_eks_node_group.this.scaling_config[0].max_size] == [2, 2, 2]
-    error_message = "There must be exactly two nodes of the type t3.medium."
+    condition     = toset(aws_eks_node_group.this.instance_types) == toset(["t3.medium"]) && aws_eks_node_group.this.capacity_type == "ON_DEMAND" && [aws_eks_node_group.this.scaling_config[0].min_size, aws_eks_node_group.this.scaling_config[0].desired_size, aws_eks_node_group.this.scaling_config[0].max_size] == [3, 3, 3]
+    error_message = "There must be exactly three nodes of the type t3.medium."
   }
 
   assert {

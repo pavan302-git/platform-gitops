@@ -1,4 +1,7 @@
-# The application notes-api in Argo CD fills these in: see cluster/applications. version.yaml has the version.
+# The application notes-api in Argo CD fills these in: see cluster/applications. version.yaml has the versions.
 registry: ""
 databaseHost: ""
 databaseSecret: ""
+# Only the job "releases" sets the next two, and only in the running cluster. scripts/check-charts.js refuses them in git.
+release: "" # another text makes a release, also if the version stays the same
+databaseOptions: "" # a wrong setting for the database, to see that such a version is stopped

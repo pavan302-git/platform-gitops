@@ -1,4 +1,4 @@
-# The temporary environment: a network, an EKS cluster with two nodes, and a Postgres database. About 22 cents per hour.
+# The temporary environment: a network, an EKS cluster with three nodes, and a Postgres database. About 27 cents per hour.
 # scripts/environment.js runs Terraform here. Nobody runs it by hand.
 terraform {
   required_version = ">= 1.17"
@@ -154,9 +154,9 @@ resource "aws_eks_node_group" "this" {
   tags            = local.tags
 
   scaling_config {
-    desired_size = 2
-    min_size     = 2
-    max_size     = 2
+    desired_size = 3
+    min_size     = 3
+    max_size     = 3
   }
 
   # The nodes need the way to the internet to join, and until they are gone.

@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus
+data:
+  prometheus.yml: |
+    # Often, because a step of a release lasts only 2 minutes.
+    global: { scrape_interval: 5s, scrape_timeout: 4s }
+    scrape_configs:
+      - job_name: notes-api
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces: { names: [notes-api] }
+        relabel_configs:
+          # Only the app: not the migrations, and not the program that sends requests.
+          - { source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name], regex: notes-api, action: keep }
+          - { source_labels: [__meta_kubernetes_pod_container_port_name], regex: http, action: keep }
+          - { source_labels: [__meta_kubernetes_pod_phase], regex: Running, action: keep }
+          - { source_labels: [__meta_kubernetes_pod_name], target_label: pod }
+          # Argo Rollouts gives each version its own value. The questions in cluster/notes-api use it.
+          - { source_labels: [__meta_kubernetes_pod_label_rollouts_pod_template_hash], target_label: pod_template_hash }

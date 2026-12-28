@@ -5,13 +5,13 @@ Where [notes-api](https://github.com/pavan302-git/notes-api) runs. It has two pa
 - **The permanent foundation in AWS:** sign-in from GitHub without stored keys, a registry for the image,
   a place for the state of Terraform, and an email before costs surprise us. It costs cents per month, and
   nothing in it is paid by the hour.
-- **An environment that removes itself.** An EKS cluster with two nodes and a Postgres database, for 1 hour. In the
-  cluster, Argo CD installs notes-api and a gateway from this repository. It costs about 22 cents per hour.
+- **An environment that removes itself.** An EKS cluster with three nodes and a Postgres database, for 1 hour. In the
+  cluster, Argo CD installs notes-api and a gateway from this repository. Then two releases show that a bad version is taken back. It costs about 27 cents per hour.
 
 `aws/foundation.yaml` describes the foundation. **You** create and update it, in the AWS console. GitHub
 has no right to change it, so no workflow can give itself more rights. The reasons are in
-`docs/decisions/0007-aws-foundation.md`, `0009-disposable-environment.md`, `0010-cluster-and-database.md` and
-`0011-app-on-the-cluster.md` of `notes-api`.
+`docs/decisions/0007-aws-foundation.md`, `0009-disposable-environment.md`, `0010-cluster-and-database.md`,
+`0011-app-on-the-cluster.md` and `0012-canary-releases.md` of `notes-api`.
 
 | Role in AWS | Who can use it | What it can do |
 |---|---|---|
@@ -66,7 +66,7 @@ the stack. The file contains no email address and no ids.
 Variables, New repository variable. Name: `AWS_ACCOUNT_ID`. Value: the 12 digits, without dashes.
 
 **4. Check the quota.** In the AWS console, in us-east-2, open Service Quotas, Amazon EC2, "Running On-Demand
-Standard (A, C, D, H, I, M, R, T, Z) instances". It must be at least 4, because the two nodes have 2 vCPUs each.
+Standard (A, C, D, H, I, M, R, T, Z) instances". It must be at least 6, because the three nodes have 2 vCPUs each.
 
 **5. Check it.** Open Actions, `check-foundation`, Run workflow, on `main`. It is green only if every
 check ran and passed.
@@ -88,34 +88,44 @@ Argo CD and the gateway, but no secrets, and you cannot change anything. Without
 
 ## Choose the version
 
-`cluster/notes-api/version.yaml` says which version of notes-api runs. It is the full commit id, 40 characters, of a commit on `main` of
-`notes-api`. As long as it has only zeros, `up` refuses, before it creates anything. It also refuses if the registry does not have that image.
+`cluster/notes-api/version.yaml` names two versions of notes-api. Each is the full commit id, 40 characters, of a commit on `main` of
+`notes-api`. As long as one has only zeros, `up` refuses, before it creates anything. It also refuses if the registry does not have both images.
+
+- **`version`:** the one that you want. `up` releases it in steps.
+- **`before`:** the one that `up` installs first. Normally the value that `version` had until now.
+- **Both can be the same.** The releases still happen, and the report says so. The first time they must be the same: `before` also needs
+  the setting `RATE_LIMIT_MAX` of ticket 016, and no older image has it. Without it, the test of `deploy` fails.
 
 1. In `notes-api`, open Actions, the newest green run of `verify` on `main`, and its job `publish`: it uploaded the image. Or open ECR
-   in the AWS console, in us-east-2, the repository `notes-api`: the tag of the image is the commit id. It must contain ticket 008,
+   in the AWS console, in us-east-2, the repository `notes-api`: the tag of the image is the commit id. It must contain ticket 016,
    or the test of `deploy` fails.
-2. Write it into `cluster/notes-api/version.yaml`, in a pull request, and merge it. Then start `up`.
+2. In `cluster/notes-api/version.yaml`, copy the old `version` to `before`, and write the new id into `version`. Do it in a pull request, and merge it. Then start `up`.
 
-The registry keeps only the 10 newest images. If an environment exists already, Argo CD notices a change on `main` by itself after some
-minutes: first the migrations run, then the new version starts. If the migrations fail, the old version goes on running.
+The registry keeps only the 10 newest images, so an old `before` can be gone.
+
+**A change while an environment exists** is also a release in steps, but only once the job `releases` has started its good release. Until then, Argo CD
+keeps the version `before`, whatever `main` says. If `deploy` is red, or `releases` ends before its good release, it stays like that until the
+hour is over. Do not change it while `releases` runs: the job then sees another version and is red.
+Afterwards, Argo CD notices a change on `main` by itself after some minutes: first the migrations run, then the new version gets 10 percent of
+the requests, 50, and all. If the migrations fail or the numbers are bad, the old version goes on running. **Going back does not undo the migrations,** so they must work with both versions.
 
 ## Use the environment
 
-**It costs money while it exists:** about 22 cents per hour, so roughly 5 dollars per day if it is forgotten.
+**It costs money while it exists:** about 27 cents per hour, so roughly 6 and a half dollars per day if it is forgotten.
 
 | Part | Cents per hour |
 |---|---|
 | The cluster | 10 |
-| Two nodes, `t3.medium` | 8 |
+| Three nodes, `t3.medium` | 12 |
 | The database, `db.t4g.micro` | 2 |
-| Public addresses and disks | about 2, an estimate |
+| Public addresses and disks | about 3, an estimate |
 
 Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 
 | Workflow | What it does |
 |---|---|
-| `up` | Creates the environment for **1 hour**, checks it, installs notes-api, waits, and removes it. The hour starts before creating, which takes about 12 minutes. If creating or checking fails, it removes what it created and stays red. If only installing fails, the environment stays, so that you can look at it. It refuses if anything exists already, or if the chosen version has no image, so running it again never extends the time |
-| `verify-environment` | Checks that the cluster, both nodes and the database are ready and closed, compares AWS with what should exist, and checks that notes-api and the gateway are ready. It only reads, and cannot connect to the database |
+| `up` | Creates the environment for **1 hour**, checks it, installs notes-api, releases it twice, waits, and removes it. The hour starts before creating, which takes about 12 minutes. If creating or checking fails, it removes what it created and stays red. If only installing or a release fails, the environment stays, so that you can look at it. It refuses if anything exists already, or if one of the two versions has no image, so running it again never extends the time |
+| `verify-environment` | Checks that the cluster, all three nodes and the database are ready and closed, compares AWS with what should exist, and checks that notes-api, the gateway, Prometheus and Argo Rollouts are ready. During a release it is red, and says so. It only reads, and cannot connect to the database |
 | `down` | Removes everything, then asks AWS whether anything is left. Green means that nothing is. It takes about 12 minutes. It stops trying after 43, or earlier if trying again does not help |
 | `remove-expired` | The backup, scheduled every 30 minutes. Removes the environment when its hour is over |
 
@@ -125,12 +135,15 @@ than 10 minutes longer than 1 hour.
 
 **How long it takes.** Measured in the first complete run. AWS can be slower or faster. The whole run took 1 hour and 14 minutes.
 
-- **Installing, 5 to 8 minutes:** an estimate, not measured yet. `deploy` stops after 18, and GitHub after 20.
+- **Installing, 3 and a half minutes:** measured before Prometheus and Argo Rollouts were part of it, so it can take longer now. `deploy` stops
+  after 18, and GitHub after 20.
+- **The two releases, about 11 minutes:** an estimate, not measured yet. The script stops after 17, and GitHub after 20. They also never run into
+  the last 5 minutes of the hour. About 30 minutes should be left for you.
 - **Creating, 12 minutes:** the cluster 8, then the nodes 2 and a half. The database takes 5, at the same time as the cluster.
 - **Removing, 12 minutes:** the nodes 8, then the cluster 2 and a half. The database takes 2, at the same time as the nodes.
 
-**If only the job `deploy` is red,** the environment stays until its hour is over. Then `wait` and `remove` do the same as always, and the run
-stays red. `down` ends it sooner, also while `deploy` still runs.
+**If only the job `deploy` or `releases` is red,** the environment stays until its hour is over. Then `wait` and `remove` do the same as always, and the run
+stays red. `down` ends it sooner, also while one of them still runs.
 
 **If creating fails or takes more than 25 minutes,** `up` removes everything at once and is red. If it cannot, it still
 waits for the hour, and `remove` tries again. The run stays red then, also if `remove` is green.
@@ -145,13 +158,29 @@ waits for the hour, and `remove` tries again. The run stays red then, also if `r
   "Nothing of ours is left in AWS." If `run` is skipped and the log of `look` says "Decision: nothing", something
   else removed it first: your `down`, or `remove-expired`. That run has the line above in its log.
 
+### Read the report of the releases
+
+Open the run of `up` and its page Summary. The report is below the jobs. It also appears if `releases` is red, with what is known until then.
+
+- **The first line** is green only if both releases ended as they should. Otherwise the reasons follow.
+- **1. Good release:** your version. It should go through 10 and 50 percent to 100.
+- **2. Bad release:** the same version with a wrong setting for the database. It starts and says that it is ready, but every request about notes
+  fails with 503. It should be stopped after 10 percent, because of its share of errors. That setting is never in git.
+- **"Requests that failed":** what the program in the cluster saw that sends steady requests, 4 to 5 in a second. In the bad release,
+  those of the bad version do not count, so this shows whether the old version went on answering. More than 1 percent is red.
+- **The table of the steps:** for each share, when it began, how long it lasted, and the numbers of the new and the old version.
+- **The table of the questions:** what Prometheus answered about the new version, and the limit. The new version needs at least 20 requests
+  after 10 percent, and 100 after 50. At most 5 percent of its answers may be 5xx, and 95 percent must come within half a second.
+- **The charts:** bars are the new version. The line is what the gateway was told, or the old version.
+- **"missing"** means that nobody could measure it. It never means 0.
+
 ### Look into the cluster
 
 Nothing in it can be reached from the internet, and it has no page of its own. In the AWS console, in us-east-2, after step 6 of the setup:
 
 - Open EKS, the cluster `notes-api`, tab Resources. **Pods:** choose all namespaces. notes-api runs in `notes-api`, Envoy in
-  `envoy-gateway-system`. A pod shows its state and its events.
-- **Argo CD and the gateway:** `verify-environment` is green only if all three applications are Synced and Healthy and the gateway is
+  `envoy-gateway-system`, Prometheus in `prometheus`, and Argo Rollouts in `argo-rollouts`. A pod shows its state and its events.
+- **Argo CD and the gateway:** `verify-environment` is green only if all five applications are Synced and Healthy and the gateway is
   ready. Otherwise it says which one is not. You have the right to read them yourself, but AWS does not document whether the console
   shows them. If it does, they are in the same tab under Extensions.
 - **A message that you have no access** to secrets, settings and other kinds is right. If it appears for pods too, compare `AWS_READER_ARN` with the
@@ -170,8 +199,10 @@ start it again.
   "has been taken" below. During the update, confirm that the stack creates IAM resources with custom names.
 - **To the template with the app (ticket 008):** merge it, update the stack, run `check-foundation`, and only then `up`. It adds one role
   and one policy. During the update, confirm that the stack creates IAM resources with custom names. No environment may exist meanwhile.
-- **A new version of Argo CD, External Secrets or Envoy Gateway:** Dependabot does not see them. Replace the file in `cluster/<name>/charts/`, and
-  in `Chart.yaml` its version, source and sha256. The images are in `values.yaml`, with their digests. For a new version of
+- **A new version of Argo CD, External Secrets, Envoy Gateway or Argo Rollouts:** Dependabot does not see them. Replace the file in `cluster/<name>/charts/`, and
+  in `Chart.yaml` its version, source and sha256. The images are in `values.yaml`, with their digests. The plugin of Argo Rollouts is
+  in its `values.yaml`, with its sha256: check that it was made for that version. The image of Prometheus is in `cluster/prometheus/values.yaml` and in
+  `.github/tools/Dockerfile`, and must be the same. For a new version of
   Kubernetes also replace `cluster/schemas/`. `verify.sh` says what does not fit together.
 - **Remove:** run `down` first, because AWS keeps the service roles while a cluster or a database exists. Then empty the bucket `notes-api-terraform-state-...` in the S3 console, with
   "Empty": that also deletes the old versions. Then delete the stack. A bucket that is not empty blocks this.
@@ -210,12 +241,50 @@ start it again.
   - **`ExternalSecret database` or `SecretStore aws` is not healthy:** the password did not arrive. "AccessDenied" means that the role
     `notes-api-secrets` is missing or different: update the stack.
   - **A pod does not start:** "ImagePullBackOff" is a wrong version or a registry that does not answer, "OOMKilled" too small a limit in
-    `cluster/`, "Insufficient memory" too little room on the two nodes.
+    `cluster/`, "Insufficient memory" too little room on the three nodes.
   - **"exceeded quota":** something in a chart asked for a load balancer or a disk. The cluster refused, as it should. Switch it off in `values.yaml`.
   - **"the test through the gateway failed" or "no tunnel to the gateway":** everything runs, but a request got the wrong answer. The message says which.
-  - **"another version runs":** `main` changed while `up` was running. Run `down`, and then `up`.
+  - **"another version runs":** something else changed the application while `up` was running. Run `down`, and then `up`.
+  - **`argo-rollouts` does not get ready:** at its start it downloads the plugin, 78 MB, from GitHub, and compares it. Its log says whether the
+    download or the sha256 is the problem. It tries again by itself.
   - **"took too long":** the message names what was still missing. If nothing explains it, run `down` and `up` once more.
-- **`verify-environment` is red with "the app or the gateway is not ready":** `deploy` still runs, or it failed. The run of `up` says why.
+- **`releases` is red:** the report on the page of the run says why. The environment stays until its hour is over. To try again, run `down`, and
+  then `up`.
+  - **"Good release: stopped ...":** your version had too many errors or was too slow. The old one goes on running.
+    Correct it in `notes-api`, and choose the new version. If the numbers are only just over a limit, it can be chance: try once more.
+  - **"it was not stopped by a question to Prometheus. Argo Rollouts says: ...":** the new version did not get ready within 3 minutes, so nothing
+    was measured. Look at its pods in `notes-api`, or run `up` again and look at once. The old version goes on running.
+  - **"it went through with ... good analyses, not 2":** the version runs, but Prometheus was not asked twice. The steps in
+    `cluster/notes-api/templates/app.yaml` are not what they should be, or Argo Rollouts saw nothing new.
+  - **"the bad version went through":** the most important alarm. Nothing would stop a bad version of yours either. From then on, **every request
+    about notes gets a 503**, until the job brings the good version back. That should take about 2 minutes, an estimate. Compare the answers of
+    Prometheus in the report with the limits, and correct `cluster/notes-api/templates/analysis.yaml` before you release anything.
+  - **"stopped, but not because of its numbers":** it was stopped, but the test proves nothing. The text after it says why.
+  - **"too few requests":** the program `load` sends too little, or most of its requests get a 429. Look at its pod in the namespace `notes-api`.
+  - **"Prometheus gave no usable answer" or "the answers of Prometheus took too long":** look at the pod in the namespace `prometheus`.
+  - **"the first measurement took too long" or "the last measurement took too long":** the reason follows. Prometheus, the pod `load` in `notes-api`,
+    or the cluster itself did not answer. Without both measurements, nobody could say what the release has changed.
+  - **"nobody knows how many requests failed":** the same reasons. The release may have been fine, but that is not proven.
+  - **"the app before the release took too long":** the version that already ran was not healthy, so no release started. Look at the pods in `notes-api`.
+  - **"too many requests failed":** requests were lost although the version was fine or was already stopped. Look at the warnings of the
+    pods in `notes-api` and `envoy-gateway-system`.
+  - **"it took too long":** the last state is in the message. "waiting" means that Argo CD has not installed the version, "running" that Argo Rollouts
+    did not go on.
+  - **"Argo CD could not install it":** often the migrations failed. The old version goes on running.
+  - **"nearly over":** creating and installing took so long that there was no time for a release. Nothing is wrong with the version.
+  - **"another version was released":** `main` changed while `up` was running.
+  - **"The wrong setting: ..." is not "taken back":** the report says what the script saw last. The workflow `down` ends each of these. The setting
+    is not in git, so the next `up` starts without it.
+    - **"perhaps still in the application in Argo CD":** the change back did not arrive, so the setting can stay until the hour is over.
+    - **"no longer in the application in Argo CD, but the app was not healthy in time":** the good version may still come back by itself.
+    - **"the old version gets all requests":** clients notice nothing.
+    - **"the bad version still gets a part of the requests":** those requests get a 503.
+    - **"the bad version gets all requests":** every request about notes gets a 503.
+    - **"nobody knows which version answers":** the cluster gave no answer. Run `down`.
+  - **There is no report:** somebody cancelled the job, or GitHub stopped it. Then nobody took the wrong setting back either, if the bad release had
+    already started: everything from the list above is possible. Run `down`.
+- **`verify-environment` is red with "the app or the gateway is not ready":** `deploy` or `releases` still runs, or one failed. "a release runs" is
+  normal in the meantime, and "notes-api is ... Degraded" after a version was stopped. The run of `up` says why.
 - **"terraform apply took too long":** AWS needed more than 25 minutes. `up` stopped to have time for the removal. Try again.
 - **The stack fails because the identity provider already exists:** an account can have only one for
   GitHub. In IAM, Identity providers, open `token.actions.githubusercontent.com`. If nothing uses it,

@@ -1,0 +1,12 @@
+# The chart of others is checked in under charts/, unchanged. So what is tested is what Argo CD installs, and it needs no other registry.
+# To update it: replace the file, the version, the source and the sha256, and the images in values.yaml. test/cluster.test.js compares them.
+apiVersion: v2
+name: argo-rollouts
+version: 0.0.0
+annotations:
+  source: https://github.com/argoproj/argo-helm/releases/download/argo-rollouts-2.44.0/argo-rollouts-2.44.0.tgz
+  sha256: 57ffb7ceb21c2f9a7c4c32269c084f44b7b7da805f5d0a27411cb3977fa5b84b
+dependencies:
+  - name: argo-rollouts
+    version: 2.44.0
+    repository: https://argoproj.github.io/argo-helm

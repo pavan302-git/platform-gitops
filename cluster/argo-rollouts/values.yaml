@@ -1,0 +1,34 @@
+# Brings a new version of notes-api in steps, and takes it back when the numbers are bad: see cluster/notes-api/templates/app.yaml.
+argo-rollouts:
+  # Roles that would add rights to the general ones of Kubernetes. Nobody here has those.
+  createClusterAggregateRoles: false
+  controller:
+    createClusterRole: false # templates/rights.yaml has a smaller one
+    replicas: 1
+    image:
+      tag: v1.11.0@sha256:33929dffd2f74bb328e16b0575c821a5afcee0c032465145b6ffd2ba491212fb
+    # The part that knows our kind of gateway. It has 78 MB, too much for git, so the controller downloads it each time it starts. If that
+    # fails, or if the file has another sha256, the controller ends, and Kubernetes starts it again.
+    trafficRouterPlugins:
+      - name: argoproj-labs/gatewayAPI
+        location: https://github.com/argoproj-labs/rollouts-plugin-trafficrouter-gatewayapi/releases/download/v0.18.0/gatewayapi-plugin-linux-amd64
+        sha256: b18ffefd53416f3c630d655e938fdf5b5b38bbf724326e20a124556bb134720d
+    # Without it, the controller would count as ready while it still downloads.
+    readinessProbe:
+      httpGet: { path: /healthz, port: healthz }
+      periodSeconds: 5
+    resources:
+      requests: { cpu: 50m, memory: 128Mi }
+      limits: { memory: 512Mi } # it reads the whole file into its memory to compare the sha256
+  providerRBAC:
+    providers: # only the gateway of our kind
+      istio: false
+      smi: false
+      ambassador: false
+      awsLoadBalancerController: false
+      awsAppMesh: false
+      traefik: false
+      apisix: false
+      contour: false
+      glooPlatform: false
+      gatewayAPI: true

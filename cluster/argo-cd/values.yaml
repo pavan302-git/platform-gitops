@@ -1,6 +1,6 @@
 # Only the parts that install from git: no page in the browser, no sign-in, no messages. So there is no password either,
 # except the one of Redis, which the chart makes in the cluster.
-# Every container has a limit, because two small nodes hold everything. scripts/check-charts.js adds them up.
+# Every container has a limit, because three small nodes hold everything. scripts/check-charts.js adds them up.
 argo-cd:
   global:
     image:

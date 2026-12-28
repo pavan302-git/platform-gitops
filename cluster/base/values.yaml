@@ -3,4 +3,6 @@ namespaces:
   - argocd
   - external-secrets
   - envoy-gateway-system
+  - argo-rollouts
+  - prometheus
   - notes-api

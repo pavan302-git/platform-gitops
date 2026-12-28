@@ -1,4 +1,5 @@
-{{- /* One application from this repository. Takes its name, its namespace and, if it has any, its own settings for Helm. */ -}}
+{{- /* One application from this repository. Takes its name, its namespace and, if it has any, its own settings for Helm.
+   releases: Argo Rollouts changes parts of it during a release. */ -}}
 {{- define "application" -}}
 apiVersion: argoproj.io/v1alpha1
 kind: Application
@@ -33,4 +34,16 @@ spec:
         maxDuration: 1m
     syncOptions:
       - ServerSideApply=true # some definitions are too large for the other way
+      {{- if .releases }}
+      - RespectIgnoreDifferences=true # what is ignored below also stays as it is when Argo CD applies the rest
+      {{- end }}
+  {{- if .releases }}
+  # Argo Rollouts decides these. Without this, Argo CD would set them back in the middle of a release.
+  ignoreDifferences:
+    - group: gateway.networking.k8s.io # the share of the requests
+      kind: HTTPRoute
+      jqPathExpressions: ['.spec.rules[].backendRefs[].weight']
+    - kind: Service # which copies belong to the old and to the new version
+      jsonPointers: [/spec/selector/rollouts-pod-template-hash]
+  {{- end }}
 {{- end }}

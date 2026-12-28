@@ -2,5 +2,9 @@
   "registry" (required "registry is missing" .Values.registry)
   "databaseHost" (required "databaseHost is missing" .Values.databaseHost)
   "databaseSecret" (required "databaseSecret is missing" .Values.databaseSecret) }}
+{{- /* Only in the running cluster, instead of what version.yaml and values.yaml in git say. */}}
+{{- range $key := list "version" "release" "databaseOptions" }}
+{{- with index $.Values $key }}{{ $_ := set $values $key . }}{{ end }}
+{{- end }}
 {{ include "application" (dict "name" "notes-api" "namespace" "notes-api"
-  "helm" (dict "valueFiles" (list "values.yaml" "version.yaml") "valuesObject" $values)) }}
+  "helm" (dict "valueFiles" (list "values.yaml" "version.yaml") "valuesObject" $values) "releases" true) }}

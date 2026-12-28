@@ -16,6 +16,7 @@ const NOW = Date.parse('2026-01-31T12:00:00Z');
 const LATER = '2026-01-31T13:00:00Z'; // 1 hour ahead, what "up" writes
 const EARLIER = '2026-01-31T11:00:00Z';
 const VERSION = 'a1'.repeat(20);
+const OLDER = 'b2'.repeat(20); // a version that the registry does not have
 // The same order on every computer, whatever its language.
 const byText = (one, other) => (one < other ? -1 : Number(one > other));
 
@@ -49,7 +50,7 @@ const refusal = (code) => Object.assign(new Error(`could not check: An error occ
 
 // What EKS and RDS create for us, without our tags.
 const related = () => ({
-  nodes: ['i-0', 'i-1'].map((InstanceId, index) => ({
+  nodes: ['i-0', 'i-1', 'i-2'].map((InstanceId, index) => ({
     InstanceId, State: { Name: 'running' }, BlockDeviceMappings: [{ Ebs: { VolumeId: `vol-${index}` } }],
   })),
   interfaces: ['eni-0'],
@@ -58,7 +59,7 @@ const related = () => ({
     { GroupId: 'sg-eks', GroupName: 'eks-cluster-sg-notes-api-1', IpPermissions: [{ UserIdGroupPairs: [{ GroupId: 'sg-eks' }], IpRanges: [] }] },
     { GroupId: 'security-group-0', GroupName: 'notes-api-database', IpPermissions: [] },
   ],
-  volumes: ['vol-0', 'vol-1'],
+  volumes: ['vol-0', 'vol-1', 'vol-2'],
   tagOnVolumes: true, // whether the disks have the tag of EKS
   snapshots: [],
   backups: [],
@@ -74,7 +75,7 @@ const tagsOf = ({ expiresAt }) => Object.entries({ project: 'notes-api', layer: 
 // changes: what an answer of EKS or RDS says differently, by type. left: what is related to us in AWS.
 // broken: AWS refuses this one command.
 function pretend({
-  resources = [], state, schedule = 'active', reader, version = () => VERSION, extraTags = [], now = () => NOW, clock = () => 0, changes = {}, broken,
+  resources = [], state, schedule = 'active', reader, version = () => VERSION, before = version, extraTags = [], now = () => NOW, clock = () => 0, changes = {}, broken,
   left = resources.length > 1 ? related() : nothingRelated(), ...terraformDoes
 } = {}) {
   const world = { resources, state, changes, left, commands: [], sleeps: 0, logs: [], passedOn: [] };
@@ -131,6 +132,7 @@ function pretend({
       return { ARN: arn, ...world.left.settings };
     },
     'describe-images': (args) => {
+      if (args[3] === `imageTag=${OLDER}`) throw refusal('ImageNotFoundException');
       assert.deepEqual(args, ['--repository-name', 'notes-api', '--image-ids', `imageTag=${VERSION}`]);
       if (terraformDoes.image instanceof Error) throw terraformDoes.image;
       return terraformDoes.image ?? { imageDetails: [{}] };
@@ -187,7 +189,7 @@ function pretend({
     return (terraformDoes[command] ?? normal[command])(args, world);
   };
   const environment = createEnvironment({
-    account: 'ACCOUNT', aws, terraform, reader, version, now, clock,
+    account: 'ACCOUNT', aws, terraform, reader, version, before, now, clock,
     schedule: async () => { if (schedule instanceof Error) throw schedule; return schedule; },
     sleep: async (duration) => { world.sleeps += 1; terraformDoes.onSleep?.(world, duration); },
     log: (line) => world.logs.push(line),
@@ -862,6 +864,30 @@ test('down that never learns whether AWS is done ends in time, and still says wh
   assert.ok(time < UNTIL.questions);
 });
 
+test('a leftover secret that could not be checked says so, and one that was checked does not', async () => {
+  const left = { ...nothingRelated(), secrets: ['rds!db-ours'] };
+  await assert.rejects(pretend({ left, broken: 'describe-secret' }).environment.down(), /AWS still has: secret rds!db-ours \(could not be checked\)\. could not check.*AccessDenied/);
+  await assert.rejects(pretend({ left }).environment.down(), /AWS still has: secret rds!db-ours\. /);
+});
+
+test('deciding and removing together fit into the job, also when AWS is as slow as it can be', async () => {
+  const workflow = readFileSync(new URL('../.github/workflows/environment-job.yml', import.meta.url), 'utf8');
+  const [, job] = /^ {2}run:[^]*?timeout-minutes: (\d+)/m.exec(workflow);
+  let time = 0;
+  let started;
+  const { environment, world, ran } = pretend({
+    resources: inAws(EARLIER), state: inState(EARLIER), clock: () => time, onSleep(_, duration) { time += duration; },
+    destroy() { started ??= time; time = UNTIL.destroy; return 0; }, // it uses all its time, and everything is still there
+  });
+  world.onAsk = () => { time += 120_000; }; // the longest that one question can take
+  await assert.rejects(environment.removeExpired(), /AWS still has/);
+  assert.deepEqual(ran(), ['destroy']);
+  // Deciding 5 minutes and its last answer 2, remembering the disks 2 and its last answer 2.
+  assert.ok(started <= 11 * 60_000, `${started}`);
+  assert.ok(UNTIL.destroy - started >= 2 * 12 * 60_000, 'removing took 12 minutes, so it has twice that');
+  assert.ok(time <= UNTIL.questions + 120_000 && time <= (job - 2) * 60_000, `${time}`);
+});
+
 test('the last questions end in time, whatever AWS does, and the message says what is known', async () => {
   // seconds: how long each question takes. start: when Terraform ends.
   for (const [seconds, start, rounds] of [[1, UNTIL.destroy, 6], [2, UNTIL.destroy, 3], [5, UNTIL.destroy, 1], [120, UNTIL.destroy, 1], [1, 0, 6]]) {
@@ -951,7 +977,7 @@ test('verify is red when the cluster, the nodes or the database are not ready, p
     ['cluster', { changes: { cluster: { status: 'UPDATING' } } }, /the cluster is UPDATING, not ACTIVE/],
     ['nodegroup', { changes: { nodegroup: { status: 'DEGRADED' } } }, /the nodegroup is DEGRADED/],
     ['health', { changes: { nodegroup: { health: { issues: [{ code: 'Unreachable' }] } } } }, /the nodes have a problem.*Unreachable/],
-    ['one node', { left: { ...related(), nodes: related().nodes.slice(1) } }, /1 nodes are running, not 2/],
+    ['one node', { left: { ...related(), nodes: related().nodes.slice(1) } }, /2 nodes are running, not 3/],
     ['a node that starts', { left: { ...related(), nodes: related().nodes.map((node) => ({ ...node, State: { Name: 'pending' } })) } }, /0 nodes are running/],
     ['open to all', { left: open({ IpRanges: [{ CidrIp: '0.0.0.0/0' }] }) }, /firewall groups let in addresses.*sg-open/],
     ['open to all with IPv6', { left: open({ Ipv6Ranges: [{ CidrIpv6: '::/0' }] }) }, /firewall groups.*sg-open/],
@@ -1035,6 +1061,8 @@ test('up refuses before it creates anything if no version is chosen or its image
   const zeros = () => readVersion(`version: "${'0'.repeat(40)}"\n`);
   for (const [name, options, expected] of [
     ['only zeros', { version: zeros }, /up refuses: nobody has chosen a version.*README/],
+    ['only zeros for the version before', { before: zeros }, /up refuses: nobody has chosen a version.*README/],
+    ['no image of the version before', { before: () => OLDER }, new RegExp(`up refuses: the registry has no image with the tag ${OLDER}`)],
     ['no such image', { image: refusal('ImageNotFoundException') }, new RegExp(`up refuses: the registry has no image with the tag ${VERSION}`)],
     ['no answer', { image: refusal('AccessDenied') }, /up refuses: could not check.*AccessDenied/],
     ['an empty answer', { image: {} }, /up refuses: could not check: AWS gave no image/],

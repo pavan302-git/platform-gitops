@@ -13,7 +13,7 @@ import { read } from './check-charts.js';
 import { imageOf, render } from './charts.js';
 import { createAws } from './check-foundation.js';
 import { namesToHide } from './environment.js';
-import { checkImage, readVersion } from './version.js';
+import { checkImage, readBefore, readVersion } from './version.js';
 
 const MINUTE = 60_000;
 const NAME = 'notes-api'; // of the cluster, the database, the registry and the application
@@ -24,10 +24,10 @@ export const UNTIL = {
 };
 const LONGEST_COMMAND = 90_000;
 const TOKEN_AGE = 10 * MINUTE; // AWS accepts it for 14 minutes
-const LIMIT = 10; // requests of one client in 60 seconds: docs/api.md of notes-api
+const LIMIT = 300; // requests of one client in 60 seconds: RATE_LIMIT_MAX in cluster/notes-api/templates/app.yaml
 const PORT = 18080;
-const APPLICATIONS = ['external-secrets', 'envoy-gateway', NAME];
-const PLACES = ['argocd', 'external-secrets', 'envoy-gateway-system', NAME];
+const APPLICATIONS = ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', NAME];
+const PLACES = ['argocd', 'external-secrets', 'envoy-gateway-system', 'argo-rollouts', 'prometheus', NAME];
 
 // GitHub hides a private value only where it appears as a whole. So it must go before a text is cut. Kubernetes cuts long messages
 // too, so a beginning of the account number at the very end goes as well. Dots can follow it. That only works at the end: clean every message
@@ -44,10 +44,43 @@ function hide(text, env) {
   return hidden;
 }
 
+// Addresses: names in AWS, also if somebody has cut them after the region, names of nodes, and IPv6 and IPv4. A time such as 12:10:05 is none.
+const ADDRESSES = [
+  // The registry. What follows it stays: it says which image is meant.
+  /(?<![\w.*/:@-])[\w.*/:@-]+\.dkr\.ecr\.[a-z\d-]+\.amazonaws\.com(?=\/)/g,
+  /(?<![\w.*/:@-])[\w.*/:@-]+\.(?:amazonaws\.com|[a-z]{2}-[a-z]+-\d\b)[\w.:/@-]*/g,
+  /\bip(?:-\d{1,3}){4}[\w.-]*/g,
+  /(?<![\w:])(?:[\da-f]{1,4}:){7}[\da-f]{1,4}(?!\w|:\w)/gi,
+  /(?<![\w:])(?=[\d:]*[\da-f])(?:[\da-f]{1,4}(?::[\da-f]{1,4}){0,6})?::(?:(?:[\da-f]{1,4}:){0,6}(?:(?:\d{1,3}\.){3}\d{1,3}|[\da-f]{1,4}))?(?!\w|:\w)/gi,
+  /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)(?::\d+)?/g,
+];
+const withoutAddresses = (text) => ADDRESSES.reduce((rest, each) => rest.replace(each, (found) => (/:$/.test(found) && !/::$/.test(found) ? '(an address):' : '(an address)')), text);
+
+// Whoever has a signed link to AWS can use it until it ends, for example the link to a layer of an image. So everything after the ? goes.
+// If the beginning of the link is missing, the names of its parameters show what it was, and the whole word goes. The first word of a text
+// can also begin in the middle of a name or of a value. Only a value without any name before it and without an & after it looks like any other word.
+const SIGNED = ['algorithm', 'credential', 'date', 'expires', 'security-token', 'signedheaders', 'signature'].map((name) => `x-amz-${name}`);
+function withoutSignedLinks(text) {
+  let isFirst = true;
+  return text.replace(/[^\s"'<>`]+/g, (word) => {
+    const mayMissBeginning = isFirst;
+    isFirst &&= !/\w/.test(word);
+    const end = /[\\:,.)\]]{0,3}$/.exec(word)[0]; // belongs to the sentence
+    const host = word.search(/amazonaws\.com|[a-z]{2}-[a-z]+-\d\b/i);
+    const question = host < 0 ? -1 : word.slice(host).search(/\?|%3f|x-amz-/i);
+    const kept = question < 0 ? word : word.slice(0, host + question) + end;
+    if (/x-amz-/i.test(kept)) return `(an address)${end}`;
+    if (!mayMissBeginning) return kept;
+    const [, name] = /^[^\w-]*([a-z-]+)(?:=|%3d)/i.exec(kept) ?? [];
+    const isRest = /&|%26|\\u0026/i.test(kept) || (name && SIGNED.some((each) => each.endsWith(name.toLowerCase())));
+    return isRest ? `(an address)${end}` : kept;
+  });
+}
+
 // One line for the public log. Messages come from the cluster: a line in them must not become a command for GitHub, and
-// an address of a database could have a password in it.
+// an address of a database could have a password in it. Everything private goes before the text is cut.
 export function safe(text, length = 400, env = process.env) {
-  return hide(String(text ?? ''), env).replace(/\b(\w+:\/\/)[^\s/@]*@/g, '$1***@').replace(/[\p{Cc}\s]+/gu, ' ').replaceAll('::', ': :').replaceAll('##[', '## [').trim().slice(0, length);
+  return withoutAddresses(withoutSignedLinks(hide(String(text ?? ''), env)).replace(/\b(\w+:\/\/)[^\s/@]*@/g, '$1***@')).replace(/[\p{Cc}\s]+/gu, ' ').replaceAll('::', ': :').replaceAll('##[', '## [').trim().slice(0, length);
 }
 
 // kubectl first repeats the same problem several times, and says it for people at the end.
@@ -131,7 +164,8 @@ export function ask(method, path, { headers = {}, body, port = PORT } = {}) {
 }
 
 // What a client sees. The tunnel makes all requests come from one address, so together they are one client.
-export async function testGateway(send, { sleep = pause, now = () => performance.now() } = {}) {
+// limit: how many requests it may make in 60 seconds. Without a setting, the app allows 10.
+export async function testGateway(send, { limit = 10, sleep = pause, now = () => performance.now() } = {}) {
   const expect = (condition, problem) => { if (!condition) throw new Error(`the test through the gateway failed: ${problem}`); };
   const shown = ({ status, text }) => `${status} ${safe(text, 100)}`;
   const post = () => send('POST', '/notes', { body: JSON.stringify({ text: 'from deploy' }) });
@@ -148,10 +182,16 @@ export async function testGateway(send, { sleep = pause, now = () => performance
   const note = await send('GET', `/notes/${id}`);
   expect(note.status === 200 && JSON.parse(note.text).text === 'from deploy', `reading the note gives ${shown(note)}`);
 
-  for (let number = 3; number <= LIMIT; number += 1) {
-    const answer = await send('GET', '/notes');
-    expect(answer.status === 200, `request ${number} of ${LIMIT} gives ${shown(answer)}, not 200`);
-  }
+  // Several at once if there are many, or they would take longer than the minute.
+  let next = 3;
+  await Promise.all(Array.from({ length: Math.ceil(limit / 30) }, async () => {
+    while (next <= limit) {
+      const number = next;
+      next += 1;
+      const answer = await send('GET', `/notes/${id}`);
+      expect(answer.status === 200, `request ${number} of ${limit} gives ${shown(answer)}, not 200`);
+    }
+  }));
   const over = [
     ['one request too many', {}],
     ['a forged address', { 'x-forwarded-for': '203.0.113.7' }],
@@ -195,8 +235,21 @@ export function isRunning({ kind, metadata, spec, status = {} }) {
 
 const conditionOf = ({ status } = {}, type) => status?.conditions?.find((each) => each.type === type);
 
+// What differs in every environment, for the charts.
+export function readSettings(aws, account) {
+  const [database] = aws('rds', 'describe-db-instances', '--db-instance-identifier', NAME).DBInstances ?? [];
+  const databaseHost = database?.Endpoint?.Address;
+  // The address of a secret ends in its name and 7 characters that AWS adds.
+  const databaseSecret = /:secret:(rds!db-.+)-\w{6}$/.exec(database?.MasterUserSecret?.SecretArn)?.[1];
+  if (!databaseHost || !databaseSecret) throw new Error('could not check: AWS does not say where the database or its password is');
+  return { registry: `${account}.dkr.ecr.us-east-2.amazonaws.com/${NAME}`, databaseHost, databaseSecret };
+}
+
+// How many percent of the requests the new version gets. Not 0 means that a release runs.
+export const weightOf = (route) => route?.spec?.rules?.[0]?.backendRefs?.find(({ name }) => name === `${NAME}-canary`)?.weight;
+
 export function createDeploy({
-  account, aws, kubectl, renderChart = render, send = ask, test = testGateway, version = readVersion,
+  account, aws, kubectl, renderChart = render, send = ask, test = (each) => testGateway(each, { limit: LIMIT }), version = readVersion, before = readBefore,
   sleep = pause, clock = () => performance.now(), log = console.log,
 }) {
   const list = (timeout, kinds, ...more) => JSON.parse(kubectl(['get', kinds, '--output', 'json', ...more], { timeout })).items;
@@ -223,17 +276,6 @@ export function createDeploy({
     kubectl(['apply', '--server-side', '--force-conflicts', '--filename', '-'], { input: text, timeout });
     return { done: true };
   });
-
-  // Before anything is installed: what a human must correct, and what differs in every environment.
-  function readSettings(tag) {
-    checkImage(aws, tag);
-    const [database] = aws('rds', 'describe-db-instances', '--db-instance-identifier', NAME).DBInstances ?? [];
-    const databaseHost = database?.Endpoint?.Address;
-    // The address of a secret ends in its name and 7 characters that AWS adds.
-    const databaseSecret = /:secret:(rds!db-.+)-\w{6}$/.exec(database?.MasterUserSecret?.SecretArn)?.[1];
-    if (!databaseHost || !databaseSecret) throw new Error('could not check: AWS does not say where the database or its password is');
-    return { registry: `${account}.dkr.ecr.us-east-2.amazonaws.com/${NAME}`, databaseHost, databaseSecret };
-  }
 
   const waitForApplications = (limit, names) => until(limit, names.join(' and '), (timeout) => {
     const found = list(timeout, 'applications.argoproj.io', '--namespace', 'argocd');
@@ -333,8 +375,10 @@ export function createDeploy({
   }
 
   async function install() {
-    const tag = version();
-    const settings = readSettings(tag);
+    // The job "releases" comes after this one, and needs the newer version. If its image is missing, a human must correct that first.
+    const tag = before();
+    for (const each of new Set([version(), tag])) checkImage(aws, each);
+    const settings = readSettings(aws, account);
     await apply(UNTIL.argo, 'the namespaces and the quotas', renderChart('base'));
     await apply(UNTIL.argo, 'Argo CD', renderChart('argo-cd'));
     await until(UNTIL.argo, 'Argo CD', (timeout) => {
@@ -343,13 +387,13 @@ export function createDeploy({
     });
     log('Argo CD runs.');
 
-    // notes-api needs the kinds and the gateway class of the other two.
-    const objects = read(renderChart('applications', settings));
+    // notes-api needs the kinds and the gateway class of the others. It starts with the version before, which is not what git says.
+    const objects = read(renderChart('applications', { ...settings, version: tag, release: 'first' }));
     const isApp = ({ kind, metadata }) => kind === 'Application' && metadata.name === NAME;
     const asText = (some) => some.map((each) => JSON.stringify(each)).join('\n---\n');
-    await apply(UNTIL.tools, 'External Secrets and Envoy Gateway', asText(objects.filter((each) => !isApp(each))));
+    await apply(UNTIL.tools, 'the tools', asText(objects.filter((each) => !isApp(each))));
     await waitForApplications(UNTIL.tools, APPLICATIONS.filter((name) => name !== NAME));
-    log('External Secrets and Envoy Gateway run.');
+    log('External Secrets, Envoy Gateway, Argo Rollouts and Prometheus run.');
 
     await apply(UNTIL.app, NAME, asText(objects.filter(isApp)));
     await waitForApplications(UNTIL.app, APPLICATIONS);
@@ -357,8 +401,7 @@ export function createDeploy({
     await until(UNTIL.gateway, 'the version', (timeout) => {
       const running = list(timeout, 'pods', '--namespace', NAME, '--selector', `app.kubernetes.io/name=${NAME}`).map(({ spec }) => spec.containers[0].image);
       const isOurs = running.includes(`${settings.registry}:${tag}`);
-      // Argo CD takes main as it is now, and this run the commit that it started with.
-      return { done: isOurs, broken: !isOurs, text: `another version runs, not ${tag}: main has changed since this run started` };
+      return { done: isOurs, broken: !isOurs, text: `another version runs, not ${tag}: something else has changed it since this run started` };
     });
     log(`notes-api runs, in the version ${tag}.`);
     await until(UNTIL.gateway, 'the gateway', isProgrammed);
@@ -382,12 +425,15 @@ export function createDeploy({
       const applications = list(timeout, 'applications.argoproj.io', '--namespace', 'argocd');
       const pods = list(timeout, 'pods', '--namespace', NAME, '--selector', `app.kubernetes.io/name=${NAME}`);
       const gateway = isProgrammed(timeout);
+      const [route] = list(timeout, 'httproutes.gateway.networking.k8s.io', '--namespace', NAME);
+      const weight = weightOf(route);
       const ready = pods.filter((pod) => conditionOf(pod, 'Ready')?.status === 'True').length;
       const problems = [
         ...APPLICATIONS.map((name) => ({ name, ...stateOf(applications.find(({ metadata }) => metadata.name === name)) }))
           .filter(({ done }) => !done).map(({ name, text }) => `${name} is ${text}`),
         ...(ready >= 2 ? [] : [`${ready} copies of notes-api are ready, not 2`]),
         ...(gateway.done ? [] : [gateway.text]),
+        ...(weight === 0 ? [] : [weight === undefined ? 'could not check: the route has no share for a new version' : `a release runs: the new version gets ${safe(weight)} percent of the requests`]),
       ];
       return { done: problems.length === 0, text: problems.join('; ') };
     });

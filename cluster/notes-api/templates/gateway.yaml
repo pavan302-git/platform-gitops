@@ -15,6 +15,7 @@ spec:
         namespaces: { from: Same }
 ---
 # Only /notes and what is below it. /metrics, /ready and /health get a 404 from Envoy.
+# Argo Rollouts changes the weights during a release. Argo CD leaves them alone: see cluster/applications.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -28,4 +29,5 @@ spec:
     - matches:
         - path: { type: PathPrefix, value: /notes }
       backendRefs:
-        - { group: "", kind: Service, name: notes-api, port: 80, weight: 1 }
+        - { group: "", kind: Service, name: notes-api, port: 80, weight: 100 }
+        - { group: "", kind: Service, name: notes-api-canary, port: 80, weight: 0 }

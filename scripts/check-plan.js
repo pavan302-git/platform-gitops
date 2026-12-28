@@ -3,7 +3,7 @@
 import { text } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 
-// The cluster, its nodes and the database cost about 22 cents per hour. The others cost nothing.
+// The cluster, its nodes and the database cost about 27 cents per hour. The others cost nothing.
 // Think about cost, and about the rights in aws/foundation.yaml, before you add one.
 const TYPES = {
   aws_db_instance: 1,

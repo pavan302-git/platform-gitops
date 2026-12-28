@@ -1,0 +1,30 @@
+# The questions to Prometheus about a new version. All three must be answered well. Otherwise Argo Rollouts takes the version back.
+# They count from the start of the new version, so the second time they include the 10 percent. A plain sum is exact here, because every copy
+# starts at 0. increase() would estimate, and not see the first error.
+# 429 is the rate limit. It says nothing about a version, so "requests" and "errors" do not count it. "slowest" does, because the app does not
+# measure the time by status: many 429, which are fast, would hide slow answers. The load program stays below the limit, so it gets none.
+# A container that restarts starts at 0 and forgets its errors. A version that crashes can so look better than it is.
+# Why these limits: docs/decisions/0012-canary-releases.md in notes-api.
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: new-version
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  args:
+    - name: new-version
+    - name: at-least
+  metrics:
+    # Too few say nothing, so they are not good.
+    - name: requests
+      successCondition: "len(result) == 1 && result[0] >= {{ `{{args.at-least}}` }}"
+      {{- include "prometheus" `sum(http_requests_total{pod_template_hash="{{args.new-version}}",status!="429"}) or vector(0)` | nindent 6 }}
+    # The share of answers with 5xx: at most 5 percent.
+    - name: errors
+      successCondition: "len(result) == 1 && result[0] <= 0.05"
+      {{- include "prometheus" `(sum(http_requests_total{pod_template_hash="{{args.new-version}}",status=~"5.."}) or vector(0)) / sum(http_requests_total{pod_template_hash="{{args.new-version}}",status!="429"})` | nindent 6 }}
+    # How long 95 percent of the requests take at most, in seconds: at most half a second.
+    - name: slowest
+      successCondition: "len(result) == 1 && result[0] <= 0.5"
+      {{- include "prometheus" `histogram_quantile(0.95, sum by (le) (http_request_duration_seconds_bucket{pod_template_hash="{{args.new-version}}"}))` | nindent 6 }}
