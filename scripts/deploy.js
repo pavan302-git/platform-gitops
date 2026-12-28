@@ -46,6 +46,8 @@ function hide(text, env) {
 
 // Addresses: names in AWS, also if somebody has cut them after the region, names of nodes, and IPv6 and IPv4. A time such as 12:10:05 is none.
 const ADDRESSES = [
+  // The registry. What follows it stays: it says which image is meant.
+  /(?<![\w.*/:@-])[\w.*/:@-]+\.dkr\.ecr\.[a-z\d-]+\.amazonaws\.com(?=\/)/g,
   /(?<![\w.*/:@-])[\w.*/:@-]+\.(?:amazonaws\.com|[a-z]{2}-[a-z]+-\d\b)[\w.:/@-]*/g,
   /\bip(?:-\d{1,3}){4}[\w.-]*/g,
   /(?<![\w:])(?:[\da-f]{1,4}:){7}[\da-f]{1,4}(?!\w|:\w)/gi,

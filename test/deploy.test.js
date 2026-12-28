@@ -418,6 +418,21 @@ test('addresses disappear before a text is cut, and times and versions stay', ()
   for (const text of ['it took 9:00 of 14:30', 'at 2026-01-31T12:10:05Z', 'v3.13.7, 1.36.8 and 0.18.0', '12:10:05', 'us-east-2', 'result[0] <= 0.05', 'group/kind:notes-api/database']) assert.equal(safe(text), text);
 });
 
+test('the name and the tag of an image stay, so that everybody sees which version is missing, but not where it is', () => {
+  const account = '1234'.repeat(3);
+  const env = { AWS_ACCOUNT_ID: account };
+  const text = `Back-off pulling image "${account}.dkr.ecr.us-east-2.amazonaws.com/notes-api:${TAG}" from 203.0.113.7:443`;
+  assert.equal(safe(text, 400, env), `Back-off pulling image "(an address)/notes-api:${TAG}" from (an address)`);
+  assert.equal(safe(`https://${account}.dkr.ecr.us-east-2.amazonaws.com/v2/notes-api/manifests/${TAG}: not found`, 400, env), `(an address)/v2/notes-api/manifests/${TAG}: not found`);
+  for (let length = 1; length <= text.length; length += 1) {
+    // Cut by us, and cut by Kubernetes before we get it. That can leave a part of the name only before the region.
+    assert.doesNotMatch(safe(text, length, env), /1234|dkr|amazon|us-east|203/, `${length}`);
+    assert.doesNotMatch(safe(text.slice(0, length), 400, env), /1234|amazon/, `${length}`);
+  }
+  // Only for images. Everything else in AWS disappears as a whole.
+  assert.equal(safe('GET https://A1B2.gr7.us-east-2.eks.amazonaws.com/api/v1: refused'), 'GET (an address): refused');
+});
+
 test('private values disappear before a text is cut, so that no part of them is left', () => {
   const account = '1234'.repeat(3);
   const env = { AWS_ACCOUNT_ID: account, TF_VAR_reader_arn: `arn:aws:iam::${account}:role/some/path/a-human` };

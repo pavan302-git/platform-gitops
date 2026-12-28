@@ -22,8 +22,8 @@ const applications = render('applications', SETTINGS);
 // lost: the share of requests to the old version that fail during it. ready: whether the new version ever gets ready. goes: what Argo Rollouts
 // does, whatever the numbers say. analysis: replaces the answer to one question. asks: false, if Argo Rollouts asks nothing.
 // rate: requests in a second. broken: which questions of the script get no answer, and from when to when, in milliseconds.
-function pretend({ good = {}, bad = {}, rate = 4.65, broken = [], states = () => GREEN, start = {}, expires = 40 * MINUTE, tag = TAG, before = BEFORE, restores = true, returns = true, comesBack = 'good', operations = () => ({}), image } = {}) {
-  const behaviour = { first: {}, other: {}, good, bad: { errors: 1, ...bad } };
+function pretend({ good = {}, bad = {}, rate = 4.65, broken = [], states = () => GREEN, start = {}, expires = 40 * MINUTE, tag = TAG, before = BEFORE, restores = true, returns = true, comesBack = 'good', other = {}, operations = () => ({}), image } = {}) {
+  const behaviour = { first: {}, other, good, bad: { errors: 1, ...bad } };
   const world = { time: 0, applied: [], asked: [], logs: [], text: undefined };
   const pods = {}; // by version: how many answers of each status, and how many of them were slow
   const load = {};
@@ -268,7 +268,16 @@ test('red if the bad version went through and the good one does not come back in
   const hanging = await red({ bad: { goes: 'hangs' }, broken: [['apply', 8 * MINUTE]] }, /changing the application/);
   assert.match(hanging.text, /perhaps still in the application in Argo CD.*a part of the requests/);
   const silent = await red({ broken: [['apply', 8 * MINUTE], ['rollouts', 6 * MINUTE + 30_000]] }, /it took too long/);
-  assert.match(silent.text, /perhaps still in the application in Argo CD/);
+  // The last look showed the old version, but the bad one had already started. Since then, nobody knows.
+  assert.match(silent.text, /perhaps still in the application in Argo CD.*nobody knows which version answers/);
+});
+
+test('another version, because main has changed, is not called the bad one', async () => {
+  for (const other of [{}, { goes: 'hangs' }]) { // it goes through, or stays at 10 percent
+    const world = await red({ comesBack: 'other', other }, /taking the wrong setting back took too long/);
+    assert.match(world.text, /no longer in the application in Argo CD.*nobody knows which version answers/);
+    assert.doesNotMatch(world.text, /the bad version (still )?gets/);
+  }
 });
 
 test('an operation of Argo CD that failed before the change says nothing about the change', async () => {

@@ -139,12 +139,12 @@ export function createReleases({
   const releases = [];
   let restored = 'unused';
   let isOut = false; // whether the change back has arrived in Argo CD
-  let seen; // the Rollout, as the cluster showed it last
+  let seen; // the Rollout, from the last question about it. undefined: no answer
 
   // Less than the limit, and never more than half a minute for one question.
   const ask = (limit, args, options) => kubectl(args, { ...options, timeout: Math.max(1000, Math.min(30_000, limit - passed())) });
   const get = (limit, ...args) => JSON.parse(ask(limit, ['get', ...args, '--output', 'json']));
-  const getRollout = (limit) => { seen = get(limit, 'rollouts.argoproj.io', NAME, '--namespace', NAME); return seen; };
+  const getRollout = (limit) => { seen = undefined; seen = get(limit, 'rollouts.argoproj.io', NAME, '--namespace', NAME); return seen; };
   const getApplication = (limit) => get(limit, 'applications.argoproj.io', NAME, '--namespace', 'argocd');
 
   // Repeats a question that got no answer. At the limit, it is an error.
@@ -326,12 +326,13 @@ export function createReleases({
     log('The wrong setting is taken back, and everything is healthy.');
   };
 
-  // Who answers, as far as the last look at the cluster shows.
-  function servingNow(good) {
-    const { stableRS: stable, canary } = seen?.status ?? {};
-    if (!good || !stable) return 'unknown';
-    if (stable !== good) return 'bad';
-    return canary?.weights?.canary?.weight > 0 ? 'part' : 'old';
+  // Who answers, as far as the last look at the cluster shows. Another version, because main has changed, is neither of the two.
+  function servingNow({ old: good, hash: bad } = {}) {
+    const { stableRS: stable, currentPodHash, canary } = seen?.status ?? {};
+    if (!stable || !good) return 'unknown';
+    if (stable === good && !(canary?.weights?.canary?.weight > 0)) return 'old';
+    if (stable === bad) return 'bad';
+    return stable === good && currentPodHash === bad ? 'part' : 'unknown';
   }
 
   // The report also appears if something breaks off, with what is known until then.
@@ -366,7 +367,7 @@ export function createReleases({
       problems.push(error.message);
     }
     try {
-      write(report({ version: tag, before: first, releases, problems, took: passed(), restored, left: { isOut, serving: servingNow(releases.at(-1)?.old) } }));
+      write(report({ version: tag, before: first, releases, problems, took: passed(), restored, left: { isOut, serving: servingNow(releases.at(-1)) } }));
     } catch (error) {
       problems.push(`no report: ${error.message}`);
     }

@@ -257,7 +257,7 @@ start it again.
   - **"it went through with ... good analyses, not 2":** the version runs, but Prometheus was not asked twice. The steps in
     `cluster/notes-api/templates/app.yaml` are not what they should be, or Argo Rollouts saw nothing new.
   - **"the bad version went through":** the most important alarm. Nothing would stop a bad version of yours either. From then on, **every request
-    about notes gets a 503**, until the job brings the good version back, about 2 minutes later. Compare the answers of
+    about notes gets a 503**, until the job brings the good version back. That should take about 2 minutes, an estimate. Compare the answers of
     Prometheus in the report with the limits, and correct `cluster/notes-api/templates/analysis.yaml` before you release anything.
   - **"stopped, but not because of its numbers":** it was stopped, but the test proves nothing. The text after it says why.
   - **"too few requests":** the program `load` sends too little, or most of its requests get a 429. Look at its pod in the namespace `notes-api`.
