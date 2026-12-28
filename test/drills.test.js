@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   ASK_DATABASE, ASK_GATEWAY, chooseNode, createDrills, isRefused, KILL, killerOf, LATE, LIMITS, measure, NEEDS, PARTS, problemOfMachine, readLines, SETTLE, stepsOf, UNTIL,
@@ -559,6 +560,28 @@ test('the question to the gateway prints one line, also if nobody answers', asyn
   server.closeAllConnections();
   await once(server, 'close');
   assert.deepEqual(await askIt('GET', url), { problem: 'no answer' });
+});
+
+test('README explains every message and every result of a red run, with the same words', () => {
+  const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
+  const script = read('../scripts/drills.js');
+  const [, part] = /^- \*\*`drills` is red:\*\*([^]*?)\n- \*\*/m.exec(read('../README.md'));
+  const readme = part.replace(/\s+/g, ' ');
+  // What the script says: on the left. If it changes there, this test must change too. On the right the words in README, if they are shorter.
+  for (const [said, explained = said] of [
+    ['there is no environment'], ['not ACTIVE'], ['the cluster does not say when its hour is over'], ['"up" is not finished', 'up is not finished'],
+    ['the hour of the environment is nearly over'], ['no time'], ['preparing it took too long'], ['marking the environment'], ['another run of drills is working, or was stopped in the middle'], ['not everything is healthy'],
+    ['nobody measures'], ['not everything was healthy again after'], ['the environment is being removed'], ['Kubernetes does not say which container the copy is'], ['nothing was killed: the program that should do it has failed'],
+    ['not because of signal 9'], ['asking the database when it started'], ['writing a note'], ['reading the note'], ['a copy of the app restarted'], ['the note from before the drill is gone'],
+    ['no node holds exactly one copy of the gateway and one of the app'], ['Kubernetes does not say which machine the node is'], ['moving "load" to another node', 'moving load to another node'], ['the pods have changed their places meanwhile'],
+    ['the machine of the node was not ended'], ['One node is still closed for new pods'], ['no report'], ['The mark of this run is still in the cluster'], ['nobody knows whether something was broken'], ['but it happened'], ['nothing was broken'],
+  ]) {
+    assert.ok(script.includes(said), `the script no longer says: ${said}`);
+    assert.ok(readme.includes(explained), `README does not explain: ${explained}`);
+  }
+  const outcomes = [...script.matchAll(/outcome(?: =|:) ([^;,]*)/g)].flatMap(([, value]) => [...value.matchAll(/'([^']+)'/g)].map(([, word]) => word));
+  assert.deepEqual([...new Set(outcomes)].sort(), ['broken off', 'missed its limits', 'never happened', 'no clear answer', 'nobody measured', 'not proven', 'not run', 'refused', 'within its limits']);
+  for (const outcome of outcomes.filter((each) => each !== 'within its limits')) assert.ok(readme.includes(`**"${outcome}":**`), outcome);
 });
 
 test('nothing private gets into the log or the report', async () => {
