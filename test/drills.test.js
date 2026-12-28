@@ -309,12 +309,12 @@ test('a drill that does not recover stops the others', async () => {
   assert.match(world.text, /A node is ended: not run/);
 });
 
-test('what fails until 6 seconds after "healthy" counts, whenever the last line of "load" was written and however slow the log is', async () => {
+test('what fails until 10 seconds after "healthy" counts, whenever the last line of "load" was written and however slow the log is', async () => {
   assert.ok(LATE >= 3000 + 5000, 'Envoy asks every 2 seconds and waits 1, and "load" waits 5 for an answer');
   for (const phase of [0, 1, 2, 3, 4]) {
-    for (const slowLog of [0, 3]) {
-      for (const repair of [8, 11]) {
-        const { run, world } = pretend({ phase, slowLog, copy: { repair, late: 6 } });
+    for (const slowLog of [0, 2, 4]) {
+      for (const repair of [8, 9, 10, 11, 12]) {
+        const { run, world } = pretend({ phase, slowLog, copy: { repair, late: LATE / SECOND - 1 } });
         await run();
         assert.match(sectionOf(world.text, 1), /Requests that failed \| 5 of/, `${phase} ${slowLog} ${repair}`);
       }
