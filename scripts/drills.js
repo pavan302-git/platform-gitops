@@ -73,8 +73,11 @@ setTimeout(() => process.exit(), 500).unref();`;
 export const ASK_GATEWAY = `const [method, url, text] = process.argv.slice(1);
 try {
   const answer = await fetch(url, { method, signal: AbortSignal.timeout(5000), ...(text && { body: JSON.stringify({ text }), headers: { 'content-type': 'application/json' } }) });
-  const note = await answer.json().catch(() => ({})); // an error of the gateway itself is no JSON
-  console.log(JSON.stringify({ status: answer.status, id: note.id, text: note.text }));
+  const { status } = answer;
+  const body = await answer.text().catch(() => undefined); // the status can arrive without the rest
+  let note = {};
+  try { note = JSON.parse(body) ?? {}; } catch { /* an error of the gateway itself is no JSON */ }
+  console.log(JSON.stringify(body === undefined ? { status, problem: 'the answer ' + status + ' did not arrive completely' } : { status, id: note.id, text: note.text, error: note.error }));
 } catch { console.log(JSON.stringify({ problem: 'no answer' })); }`;
 
 // For the moment, only its place matters. The app's own image is already on that node.
@@ -387,8 +390,14 @@ export function createDrills({
         async after(state, end) {
           const isSame = copies.every((copy) => state.pods.some((each) => each.metadata.uid === copy.metadata.uid && restartsOf(each) === restartsOf(copy)));
           if (!isSame) return 'a copy of the app restarted, so it did not recover by itself';
-          const note = await until(end, 'reading the note', () => { const answer = inApp(end, pod, ASK_GATEWAY, 'GET', `${GATEWAY}/notes/${id}`); return { done: answer.status === 200 || answer.status === 404, ...answer, text: answer.text ?? answer.problem ?? `the answer was ${answer.status}` }; });
-          return note.status === 200 && note.text === text ? undefined : 'the note from before the drill is gone';
+          // Only the app knows whether the note is there. Everything else is asked again.
+          const { isThere } = await until(end, 'reading the note', () => {
+            const { status, problem, error, ...note } = inApp(end, pod, ASK_GATEWAY, 'GET', `${GATEWAY}/notes/${id}`);
+            const isGone = !problem && status === 404 && error === 'not_found';
+            const isRead = !problem && status === 200 && note.id === id && typeof note.text === 'string';
+            return { done: isGone || isRead, isThere: isRead && note.text === text, text: problem ?? `the answer was ${status}${[200, 404].includes(status) ? ', but not one of the app' : ''}` };
+          });
+          return isThere ? undefined : 'the note from before the drill is gone';
         },
         good: 'No copy of the app restarted, and the note from before the drill is still there.',
       };

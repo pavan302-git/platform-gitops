@@ -198,7 +198,7 @@ If a run misses one, that is a result: decide whether the app gets better or the
 
 1. **Once, before the first time:** update the stack, see "To the template with the drills" below.
 2. Start `up`, and wait until its job `releases` is **green**.
-3. Within about 10 minutes, open Actions, `drills`, Run workflow, on `main`. In the first run, all three took 4 and a half minutes, and it stops after 20 at most.
+3. Within about 10 minutes, open Actions, `drills`, Run workflow, on `main`. In the first run, the whole job took 4 and a half minutes, and the script stops after 20 at most.
    It ends at least 5 minutes before the hour is over. If the time is too short for all three, the log says so before the first one.
 4. Read the report on the page Summary of that run. It also appears if the job is red.
 5. Run `verify-environment` afterwards, if you want. **While `drills` runs it can be red**, and says what is not ready.

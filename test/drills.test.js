@@ -209,9 +209,10 @@ function pretend({
     }
     const [method, url, text] = args.slice(args.indexOf(ASK_GATEWAY) + 1);
     if (method === 'POST') { state.notes[7] = text; return '{"status":201,"id":7}\n'; }
-    if (drills.database.readNote) return `${JSON.stringify(drills.database.readNote)}\n`;
+    const said = typeof drills.database.readNote === 'function' ? drills.database.readNote() : drills.database.readNote;
+    if (said) return `${JSON.stringify(said)}\n`;
     const note = state.notes[url.split('/').at(-1)];
-    return `${JSON.stringify(note ? { status: 200, id: 7, text: note } : { status: 404 })}\n`;
+    return `${JSON.stringify(note ? { status: 200, id: 7, text: note } : { status: 404, error: 'not_found' })}\n`;
   };
 
   let zero = 0;
@@ -551,6 +552,28 @@ test('a wrong answer about the note is named', async () => {
   await red({ database: { readNote: { problem: 'no answer' } } }, /reading the note: no answer/);
 });
 
+test('the note is only gone if the app itself says so', async () => {
+  const cut = { status: 200, problem: 'the answer 200 did not arrive completely' };
+  for (const [readNote, expected] of [
+    [cut, /reading the note: the answer 200 did not arrive completely/],
+    [{ ...cut, status: 404, problem: 'the answer 404 did not arrive completely' }, /reading the note: the answer 404 did not arrive completely/],
+    [{ status: 404 }, /reading the note: the answer was 404, but not one of the app/],
+    [{ status: 200 }, /reading the note: the answer was 200, but not one of the app/],
+    [{ status: 200, id: 8, text: 'another note' }, /reading the note: the answer was 200, but not one of the app/],
+  ]) {
+    const { world } = await red({ database: { readNote } }, expected, ['copy', 'database', 'node']);
+    assert.doesNotMatch(world.text, /is gone/);
+  }
+  await red({ database: { readNote: { status: 404, error: 'not_found' } } }, /the note from before the drill is gone/, ['copy', 'database', 'node']);
+  // Asked again, and then it is there.
+  for (const bad of [cut, { status: 404 }, { status: 503 }]) {
+    let asked = 0;
+    const { run } = pretend({ database: { readNote: () => { asked += 1; return asked === 1 ? bad : undefined; } } });
+    await run();
+    assert.equal(asked, 2);
+  }
+});
+
 test('opening the node again gets its own time, and a failure of that is never cut off', async () => {
   const change = (state) => { state.pods[3].spec.nodeName = 'node-3'; };
   // The preparation used all its time, and the answer needs 6 seconds.
@@ -743,6 +766,14 @@ test('the question to the gateway prints one line, also if nobody answers', asyn
     request.on('data', (part) => { body += part; }).on('end', () => {
       // Like the gateway, if it has no copy of the app: no JSON.
       if (request.url === '/broken') { response.writeHead(503).end('no healthy upstream'); return; }
+      if (request.url === '/foreign') { response.writeHead(404).end('nothing here'); return; }
+      if (request.url === '/null') { response.writeHead(200).end('null'); return; }
+      if (request.url === '/gone') { response.writeHead(404, { 'content-type': 'application/json' }).end('{"error":"not_found"}'); return; }
+      // The status arrives, and then the connection breaks, or nothing more comes.
+      if (['/cut', '/late'].includes(request.url)) {
+        response.writeHead(200, { 'content-type': 'application/json', 'content-length': 100 }).write('{"id":7,', () => { if (request.url === '/cut') setTimeout(() => response.destroy(), 200); });
+        return;
+      }
       response.writeHead(request.method === 'POST' ? 201 : 200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 7, text: body ? JSON.parse(body).text : 'read', created: 'x' }));
     });
   }).listen(0, '127.0.0.1');
@@ -758,7 +789,13 @@ test('the question to the gateway prints one line, also if nobody answers', asyn
   };
   assert.deepEqual(await askIt('POST', url, 'hello'), { status: 201, id: 7, text: 'hello' });
   assert.deepEqual(await askIt('GET', `${url}/7`), { status: 200, id: 7, text: 'read' });
-  assert.deepEqual(await askIt('GET', url.replace('/notes', '/broken')), { status: 503 });
+  const other = (path) => askIt('GET', url.replace('/notes', path));
+  assert.deepEqual(await other('/broken'), { status: 503 });
+  assert.deepEqual(await other('/foreign'), { status: 404 });
+  assert.deepEqual(await other('/null'), { status: 200 });
+  assert.deepEqual(await other('/gone'), { status: 404, error: 'not_found' });
+  // On a very slow computer even the status can come too late. Then it says "no answer", which is true as well.
+  for (const path of ['/cut', '/late']) assert.match((await other(path)).problem ?? 'nothing was said', /^(the answer 200 did not arrive completely|no answer)$/, path);
   server.close();
   server.closeAllConnections();
   await once(server, 'close');
