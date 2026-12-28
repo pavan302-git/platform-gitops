@@ -347,8 +347,8 @@ start it again.
     If you cancelled it, or GitHub stopped it, its mark stays: no more drills in this environment. Run `down`, and then `up`.
   - **"not everything is healthy":** the message says what is not ready. Look at it, or wait and start again. After a drill, it means that this one did not recover.
 
-  The messages of a drill. "(read ... seconds before the end). The last question got no answer" can follow each of them: the state before it is the last one that
-  was really read. The time was over, or AWS or Kubernetes was silent.
+  The messages of a drill. "(read ... seconds before the end). The last question got no answer" can follow what is not healthy, also in "not everything is healthy"
+  above: the state before it is the last one that was really read. The time was over, or AWS, Kubernetes or Postgres was silent.
   - **"nobody measures":** the program `load` shows no numbers, so nothing was broken. Look at its pod in `notes-api`.
   - **"not everything was healthy again after ...":** the message names what is missing. "2 of 2 nodes are ready" means that AWS has not brought the
     new node: open EKS, the cluster, Compute, the group of nodes, Health issues. The removal works with two nodes too.

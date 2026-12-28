@@ -73,7 +73,7 @@ setTimeout(() => process.exit(), 500).unref();`;
 export const ASK_GATEWAY = `const [method, url, text] = process.argv.slice(1);
 try {
   const answer = await fetch(url, { method, signal: AbortSignal.timeout(5000), ...(text && { body: JSON.stringify({ text }), headers: { 'content-type': 'application/json' } }) });
-  const note = await answer.json();
+  const note = await answer.json().catch(() => ({})); // an error of the gateway itself is no JSON
   console.log(JSON.stringify({ status: answer.status, id: note.id, text: note.text }));
 } catch { console.log(JSON.stringify({ problem: 'no answer' })); }`;
 
@@ -182,9 +182,14 @@ export function createDrills({
   function rounds() {
     let began;
     let fastest = 0;
+    let slowest = 0;
     return {
       begin() { began = passed(); },
-      complete() { fastest = Math.min(fastest || Infinity, passed() - began); },
+      complete() {
+        fastest = Math.min(fastest || Infinity, passed() - began);
+        slowest = Math.max(slowest, passed() - began);
+      },
+      isLong: () => passed() - began > slowest + 1000, // than every complete one before
       async pause(limit) {
         const next = Math.min(Math.max(began + EVERY, passed() + 1000), limit - fastest - 1000);
         if (next <= passed()) return false;
@@ -382,7 +387,7 @@ export function createDrills({
         async after(state, end) {
           const isSame = copies.every((copy) => state.pods.some((each) => each.metadata.uid === copy.metadata.uid && restartsOf(each) === restartsOf(copy)));
           if (!isSame) return 'a copy of the app restarted, so it did not recover by itself';
-          const note = await until(end, 'reading the note', () => { const answer = inApp(end, pod, ASK_GATEWAY, 'GET', `${GATEWAY}/notes/${id}`); return { done: answer.status === 200 || answer.status === 404, ...answer, text: answer.problem ?? answer.text }; });
+          const note = await until(end, 'reading the note', () => { const answer = inApp(end, pod, ASK_GATEWAY, 'GET', `${GATEWAY}/notes/${id}`); return { done: answer.status === 200 || answer.status === 404, ...answer, text: answer.text ?? answer.problem ?? `the answer was ${answer.status}` }; });
           return note.status === 200 && note.text === text ? undefined : 'the note from before the drill is gone';
         },
         good: 'No copy of the app restarted, and the note from before the drill is still there.',
@@ -511,8 +516,9 @@ export function createDrills({
       const round = rounds();
       let at;
       let silent;
-      let isDenied = false; // the last answer about the failure was "not yet", and nothing since then was left without an answer
-      let isQuiet = false;
+      let isDenied = false; // the last answer about the failure was "not yet", and nobody was silent for long since then
+      let quietSince; // only after an unclear answer: since when every round had answers, and none showed a problem or the failure
+      let isQuiet = false; // for a whole minute
       for (;;) {
         round.begin();
         try {
@@ -531,12 +537,14 @@ export function createDrills({
         } catch (error) {
           if (error.isFinal) throw error;
           silent = plain(error.message);
-          // The end of the time has cut this question off. That says nothing about the failure. Any other silence does: it can have come after the last "not yet".
-          if (passed() + 1 < limit) isDenied = false;
+          // If the end of the time has cut off a round that took no longer than usual, that says nothing about the failure. Any other silence does:
+          // it can have come after the last "not yet".
+          if (passed() + 1 < limit || round.isLong()) isDenied = false;
         }
         stopIfRemoved();
-        isQuiet = Boolean(drill.doubt) && isDenied && silent === undefined && problems.length === 0;
-        if (!await round.pause(isQuiet ? Math.min(limit, from + DOUBT) : limit)) break;
+        quietSince = drill.doubt && isDenied && silent === undefined && problems.length === 0 ? quietSince ?? at : undefined;
+        isQuiet = quietSince !== undefined && at - quietSince >= DOUBT;
+        if (isQuiet || !await round.pause(limit)) break;
       }
       state = told(problems.join('; '), at, silent) ?? '';
       if (drill.doubt) {

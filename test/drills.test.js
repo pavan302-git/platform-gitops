@@ -25,7 +25,7 @@ const failure = (code) => Object.assign(new Error(`could not check: An error occ
 //   database.forgets: the note is gone. database.silent: Postgres never says when it started. anyway: with an error, it happens all the same.
 //   late: so many seconds after the repair, one more second fails.
 // phase: how many seconds the last line of "load" is old at the start. slowLog: how many seconds a log needs to arrive.
-// takes: how many seconds each question needs. offset: so many seconds more for the one that causes a failure, and for the first of all.
+// takes: how many seconds each question needs, or a function that says it for the seconds since the failure that slows names. offset: so many seconds more for the one that causes a failure, and for the first of all.
 // slows: [drill, seconds]: so long after that failure, every question suddenly needs 12 seconds.
 // hangs: from which second on, no question gets an answer. slowMove: so many seconds until "load" runs again.
 // loadOn: the number of its node. loadStops: from which second on it writes no lines, and loadGap: [from, to].
@@ -86,7 +86,7 @@ function pretend({
     asked += 1;
     hang(timeout);
     if (world.broken.at(-1) === slows[0]) world.since ??= world.time;
-    const needed = (world.time - world.since >= slows[1] * SECOND ? 12 : takes) + (isCause || asked === 1 ? offset : 0);
+    const needed = (world.time - world.since >= slows[1] * SECOND ? 12 : typeof takes === 'function' ? takes((world.time - world.since) / SECOND) : takes) + (isCause || asked === 1 ? offset : 0);
     wait(Math.min(needed, Math.ceil(timeout / SECOND)));
     if (needed * SECOND > timeout) throw new Error('could not check: spawnSync docker ETIMEDOUT');
   };
@@ -209,6 +209,7 @@ function pretend({
     }
     const [method, url, text] = args.slice(args.indexOf(ASK_GATEWAY) + 1);
     if (method === 'POST') { state.notes[7] = text; return '{"status":201,"id":7}\n'; }
+    if (drills.database.readNote) return `${JSON.stringify(drills.database.readNote)}\n`;
     const note = state.notes[url.split('/').at(-1)];
     return `${JSON.stringify(note ? { status: 200, id: 7, text: note } : { status: 404 })}\n`;
   };
@@ -426,20 +427,39 @@ test('the last question suddenly takes too long: the last real state stays the r
   const limits = { copy: 120, database: 240, node: 480 };
   const titles = { copy: 'killed', database: 'The database restarts', node: 'A node is ended' };
   let cut = 0;
+  const outcomes = { 'never happened': 0, 'not proven': 0 };
   for (const [name, limit] of Object.entries(limits)) {
     for (let before = 4; before <= 26; before += 1) {
       const options = { takes: 1, slows: [name, limit - before] };
-      const never = await red({ ...options, [name]: { happens: false } }, new RegExp(`${titles[name]}: never happened\\. the failure never happened`));
-      assert.ok(never.world.time > 0);
+      // A normal round takes 3 seconds here. If the last question hung much longer than that, nobody knows what happened meanwhile.
+      const never = await red({ ...options, [name]: { happens: false } }, new RegExp(`${titles[name]}: (never happened\\. the failure never happened|not proven\\. nobody knows whether)`));
+      const text = never.world.logs.join(' ');
+      const outcome = new RegExp(`${titles[name]}: (never happened|not proven)`).exec(text)[1];
+      const silence = Number(/read (\d+) seconds before the end/.exec(text)?.[1] ?? 0);
+      outcomes[outcome] += 1;
+      if (silence >= 12) assert.equal(outcome, 'not proven', `${name} ${before}: ${silence}`);
+      if (!/ETIMEDOUT/.test(text)) assert.equal(outcome, 'never happened', `${name} ${before}`);
       const slow = { copy: { copy: { repair: 100_000 } }, database: { onAsk: notReady('database') }, node: { node: { repair: 100_000 } } }[name];
       const { world } = await red({ ...options, ...slow }, new RegExp(`${titles[name]}: missed its limits\\. .*not everything was healthy again after \\d minutes: (1 copies of notes-api|2 of 2 nodes) are ready`));
       if (new RegExp(`are ready, not (2|3 of 3).*${age}`).test(world.logs.join(' '))) cut += 1;
     }
   }
   assert.ok(cut > 20, `only ${cut} were cut off, so this shows too little`);
+  for (const number of Object.values(outcomes)) assert.ok(number > 5, JSON.stringify(outcomes));
   // until() too: before the first drill.
   const change = (state) => { state.pods[1].status.conditions = NOT_READY; };
   await red({ takes: 1, change, onAsk: (command, world) => { if (world.time > 95 * SECOND) { world.wait(30); throw new Error('could not check: spawnSync docker ETIMEDOUT'); } } }, new RegExp(`^not everything is healthy: 1 copies of notes-api are ready, not 2 ${age}`), []);
+});
+
+test('a last round that is cut off, but took no longer than others before, does not turn "never happened" into "not proven"', async () => {
+  let cut = 0;
+  for (let before = 2; before <= 9; before += 1) {
+    // Rounds of 10 seconds at first, then of 2, and the last one would need 6.
+    const takes = (since) => (Number.isNaN(since) ? 0 : since < 30 ? 5 : since < 120 - before ? 1 : 3);
+    const { world } = await red({ takes, slows: ['copy', Infinity], copy: { happens: false } }, /killed: never happened\. the failure never happened/, ['copy']);
+    if (/ETIMEDOUT/.test(world.logs.join(' '))) cut += 1;
+  }
+  assert.ok(cut > 0, 'nothing was cut off, so this shows nothing');
 });
 
 test('nobody ever answers after the failure: that is the reason', async () => {
@@ -493,6 +513,42 @@ test('no clear answer about the node: it stops after a minute if nothing shows a
     } }, /A node is ended: no clear answer\. there was no clear answer, but it happened/, ['copy', 'database']);
     assert.ok(world.time > 200 * SECOND);
   }
+});
+
+test('"healthy for a minute" is only said after a whole minute without any problem or silence', async () => {
+  const claim = /Everything stayed healthy for a minute/;
+  for (const takes of [0, 2]) {
+    for (const isSilent of [false, true]) {
+      let since;
+      let healed;
+      let lastLook;
+      const { world } = await red({ takes, node: { error: failure('InternalError') }, onAsk: (command, each, state) => {
+        if (/terminate-instances/.test(command)) since = each.time;
+        if (since === undefined) return;
+        const isSick = each.time >= since + 20 * SECOND && each.time < since + 70 * SECOND;
+        if (!isSilent) state.pods[1].status.conditions = isSick ? NOT_READY : READY;
+        if (/^get applications\.argoproj\.io,/.test(command)) {
+          if (isSick && isSilent) throw new Error('could not check: no route');
+          if (!isSick && each.time > since + 60 * SECOND) healed ??= each.time;
+          lastLook = each.time;
+        }
+      } }, claim, ['copy', 'database']);
+      assert.ok(lastLook - healed >= 58 * SECOND, `${takes} ${isSilent}: ${lastLook - healed}`);
+      assert.ok(world.time < since + 3.5 * MINUTE);
+    }
+  }
+  // The time for the copy is over before the minute is.
+  let since;
+  const { world } = await red({ copy: { error: failure('InternalError') }, onAsk: (command, each, state) => {
+    if (/^create --filename/.test(command)) since = each.time;
+    state.pods[1].status.conditions = since !== undefined && each.time < since + 80 * SECOND ? NOT_READY : READY;
+  } }, /killed: no clear answer/, []);
+  assert.doesNotMatch(world.text, claim);
+});
+
+test('a wrong answer about the note is named', async () => {
+  await red({ database: { readNote: { status: 503 } } }, /The database restarts: missed its limits\. reading the note: the answer was 503/, ['copy', 'database', 'node']);
+  await red({ database: { readNote: { problem: 'no answer' } } }, /reading the note: no answer/);
 });
 
 test('opening the node again gets its own time, and a failure of that is never cut off', async () => {
@@ -680,14 +736,17 @@ test('the program that kills gets only what it needs, and hits only the processe
   assert.deepEqual(killed, [1]);
 });
 
-test('the question to the gateway prints one line, also if nobody answers', async () => {
+test('the question to the gateway prints one line, also if nobody answers', async (context) => {
   const { createServer } = await import('node:http');
   const server = createServer((request, response) => {
     let body = '';
     request.on('data', (part) => { body += part; }).on('end', () => {
+      // Like the gateway, if it has no copy of the app: no JSON.
+      if (request.url === '/broken') { response.writeHead(503).end('no healthy upstream'); return; }
       response.writeHead(request.method === 'POST' ? 201 : 200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 7, text: body ? JSON.parse(body).text : 'read', created: 'x' }));
     });
   }).listen(0, '127.0.0.1');
+  context.after(() => { server.close(); server.closeAllConnections(); }); // otherwise a failed test would never end
   await once(server, 'listening');
   const url = `http://127.0.0.1:${server.address().port}/notes`;
   const askIt = async (...values) => {
@@ -699,6 +758,7 @@ test('the question to the gateway prints one line, also if nobody answers', asyn
   };
   assert.deepEqual(await askIt('POST', url, 'hello'), { status: 201, id: 7, text: 'hello' });
   assert.deepEqual(await askIt('GET', `${url}/7`), { status: 200, id: 7, text: 'read' });
+  assert.deepEqual(await askIt('GET', url.replace('/notes', '/broken')), { status: 503 });
   server.close();
   server.closeAllConnections();
   await once(server, 'close');
