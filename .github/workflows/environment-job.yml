@@ -135,3 +135,31 @@ jobs:
           role-duration-seconds: 1800 # longer than this job
           retry-max-attempts: 3
       - run: node scripts/deploy.js deploy
+
+  # Only for up, after a green deploy: one good and one bad release, and a report on the page of this run. Like deploy, it removes nothing and
+  # is outside the queue. It ends 5 minutes before the hour is over, so that the removal starts in time.
+  releases:
+    needs: [run, deploy]
+    if: ${{ !cancelled() && inputs.operation == 'up' && needs.deploy.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20 # scripts/releases.js stops before that, so that the report still appears
+    permissions:
+      contents: read
+      id-token: write # to sign in to AWS
+    env:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        id: sign-in
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/notes-api-environment
+          aws-region: us-east-2
+          role-duration-seconds: 1800 # longer than this job
+          retry-max-attempts: 3
+      - run: node scripts/releases.js
+        env:
+          EXPIRES_AT: ${{ needs.run.outputs.expires-at }}

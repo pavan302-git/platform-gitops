@@ -22,6 +22,7 @@ test('only the jobs that sign in may ask for an identity token', () => {
     { file: 'environment-job.yml', name: 'look', permissions },
     { file: 'environment-job.yml', name: 'run', permissions: alsoReadsWorkflows },
     { file: 'environment-job.yml', name: 'deploy', permissions },
+    { file: 'environment-job.yml', name: 'releases', permissions },
     { file: 'remove-expired.yml', name: 'remove-expired', permissions: alsoReadsWorkflows },
     { file: 'up.yml', name: 'up', permissions: alsoReadsWorkflows },
     { file: 'up.yml', name: 'remove', permissions: alsoReadsWorkflows },
@@ -63,11 +64,12 @@ test('up, down and remove-expired each run their own operation', () => {
   for (const name of ['up', 'down', 'remove-expired']) {
     assert.deepEqual(workflows[`${name}.yml`].jobs[name].with, { operation: name });
   }
-  const { look, run, deploy } = workflows['environment-job.yml'].jobs;
+  const { look, run, deploy, releases } = workflows['environment-job.yml'].jobs;
   const commands = ({ steps }) => steps.map((step) => step.run ?? '').filter((command) => command.startsWith('node'));
   assert.deepEqual(commands(look), ['node scripts/environment.js look']);
   assert.deepEqual(commands(run), ['node scripts/environment.js "$OPERATION"']);
   assert.deepEqual(commands(deploy), ['node scripts/deploy.js deploy']);
+  assert.deepEqual(commands(releases), ['node scripts/releases.js']);
   assert.deepEqual(commands(workflows['verify-environment-job.yml'].jobs['verify-environment']), ['node scripts/environment.js verify', 'node scripts/deploy.js check']);
 });
 
@@ -92,17 +94,18 @@ function runs(condition, { cancelled = false, inputs = {}, ...needs }) {
 
 // A pretend GitHub: runs up.yml with the results that a test gives for the jobs, and works out everything else itself.
 // time: what "run" passes on. Returns the result of each job, and of the whole run.
-function runUp({ run, deploy = 'success', time, wait = 'success', remove = 'success' }) {
+function runUp({ run, deploy = 'success', releases = 'success', time, wait = 'success', remove = 'success' }) {
   const results = {};
   const call = (caller, operation, result) => {
-    const { look, run: work, deploy: install } = workflows['environment-job.yml'].jobs;
+    const { look, run: work, deploy: install, releases: release } = workflows['environment-job.yml'].jobs;
     const inputs = { operation };
     const step = (name, job, needs, outcome) => { results[`${caller} / ${name}`] = runs(job.if, { inputs, ...needs }) ? outcome : 'skipped'; return results[`${caller} / ${name}`]; };
     const looked = step('look', look, {}, 'success');
     const worked = step('run', work, { look: { result: looked, outputs: { expired: 'true' } } }, result);
     const installed = step('deploy', install, { run: { result: worked } }, deploy);
+    const released = step('releases', release, { run: { result: worked }, deploy: { result: installed } }, releases);
     // Like GitHub: one bad job makes the whole call bad.
-    return [looked, worked, installed].find((each) => ['failure', 'cancelled'].includes(each)) ?? 'success';
+    return [looked, worked, installed, released].find((each) => ['failure', 'cancelled'].includes(each)) ?? 'success';
   };
   const { jobs } = workflows['up.yml'];
   const up = { result: call('up', jobs.up.with.operation, run), outputs: { 'expires-at': time } };
@@ -112,22 +115,23 @@ function runUp({ run, deploy = 'success', time, wait = 'success', remove = 'succ
   return results;
 }
 
-test('after a red deploy, wait and remove run as always, and the run stays red', () => {
+test('after a red deploy or red releases, wait and remove run as always, and the run stays red', () => {
   const time = '2026-01-31T13:00:00Z';
-  const removed = { wait: 'success', 'remove / look': 'success', 'remove / run': 'success', 'remove / deploy': 'skipped' };
+  const removed = { wait: 'success', 'remove / look': 'success', 'remove / run': 'success', 'remove / deploy': 'skipped', 'remove / releases': 'skipped' };
   const upRan = { 'up / look': 'skipped', 'up / run': 'success' };
-  assert.deepEqual(runUp({ run: 'success', time }), { ...upRan, 'up / deploy': 'success', ...removed, all: 'success' });
+  assert.deepEqual(runUp({ run: 'success', time }), { ...upRan, 'up / deploy': 'success', 'up / releases': 'success', ...removed, all: 'success' });
   // GitHub calls a job that ran out of time cancelled, although nobody cancelled the run.
-  for (const deploy of ['failure', 'cancelled']) assert.deepEqual(runUp({ run: 'success', deploy, time }), { ...upRan, 'up / deploy': deploy, ...removed, all: 'failure' });
+  for (const deploy of ['failure', 'cancelled']) assert.deepEqual(runUp({ run: 'success', deploy, time }), { ...upRan, 'up / deploy': deploy, 'up / releases': 'skipped', ...removed, all: 'failure' });
+  for (const releases of ['failure', 'cancelled']) assert.deepEqual(runUp({ run: 'success', releases, time }), { ...upRan, 'up / deploy': 'success', 'up / releases': releases, ...removed, all: 'failure' });
   // Without an environment there is nothing to install.
-  assert.deepEqual(runUp({ run: 'failure', time: '' }), { 'up / look': 'skipped', 'up / run': 'failure', 'up / deploy': 'skipped', wait: 'skipped', all: 'failure' });
-  assert.deepEqual(runUp({ run: 'failure', time }), { 'up / look': 'skipped', 'up / run': 'failure', 'up / deploy': 'skipped', ...removed, all: 'failure' });
+  assert.deepEqual(runUp({ run: 'failure', time: '' }), { 'up / look': 'skipped', 'up / run': 'failure', 'up / deploy': 'skipped', 'up / releases': 'skipped', wait: 'skipped', all: 'failure' });
+  assert.deepEqual(runUp({ run: 'failure', time }), { 'up / look': 'skipped', 'up / run': 'failure', 'up / deploy': 'skipped', 'up / releases': 'skipped', ...removed, all: 'failure' });
   // If the removal fails, the run is red too.
   assert.equal(runUp({ run: 'success', time, remove: 'failure' }).all, 'failure');
 });
 
 test('deploy only installs for up, has its own sign-in, and nothing waits for it', () => {
-  const { deploy, ...others } = workflows['environment-job.yml'].jobs;
+  const { deploy, releases, ...others } = workflows['environment-job.yml'].jobs;
   assert.deepEqual(Object.keys(deploy), ['needs', 'if', 'runs-on', 'timeout-minutes', 'permissions', 'env', 'steps'], 'no queue: "down" must work in the meantime');
   assert.equal(deploy.needs, 'run');
   assert.equal(deploy['timeout-minutes'], 20);
@@ -140,6 +144,23 @@ test('deploy only installs for up, has its own sign-in, and nothing waits for it
   assert.ok(signIn['role-duration-seconds'] >= 20 * 60 + 300, 'the rights must not end in the middle');
   // It gets no password, and not the identity of the human either.
   assert.deepEqual(deploy.env, { AWS_ACCOUNT_ID: '${{ secrets.AWS_ACCOUNT_ID }}' });
+});
+
+test('releases only runs after a green deploy, has its own sign-in, and nothing waits for it', () => {
+  const { deploy, releases, ...others } = workflows['environment-job.yml'].jobs;
+  assert.deepEqual(Object.keys(releases), Object.keys(deploy), 'no queue: "down" must work in the meantime');
+  assert.deepEqual(releases.needs, ['run', 'deploy']);
+  assert.equal(releases['timeout-minutes'], 20);
+  const ready = { inputs: { operation: 'up' }, run: { result: 'success' }, deploy: { result: 'success' } };
+  assert.equal(runs(releases.if, ready), true);
+  assert.equal(runs(releases.if, { ...ready, cancelled: true }), false);
+  for (const result of ['failure', 'cancelled', 'skipped']) assert.equal(runs(releases.if, { ...ready, deploy: { result } }), false, result);
+  for (const operation of ['down', 'remove-expired']) assert.equal(runs(releases.if, { ...ready, inputs: { operation } }), false, operation);
+  for (const { needs } of [deploy, ...Object.values(others)]) assert.ok(![needs].flat().includes('releases'));
+  assert.ok(releases.steps.find(({ id }) => id === 'sign-in').with['role-duration-seconds'] >= 20 * 60 + 300);
+  assert.deepEqual(releases.env, { AWS_ACCOUNT_ID: '${{ secrets.AWS_ACCOUNT_ID }}' });
+  // The time is data, and never part of the command.
+  assert.deepEqual(releases.steps.at(-1), { run: 'node scripts/releases.js', env: { EXPIRES_AT: '${{ needs.run.outputs.expires-at }}' } });
 });
 
 test('wait and remove also run when up breaks off, but not when up refused, removed everything itself, or was cancelled', () => {
@@ -214,6 +235,7 @@ test('each job signs in with its own role', () => {
     ['environment-job.yml look', 'notes-api-environment'],
     ['environment-job.yml run', 'notes-api-environment'],
     ['environment-job.yml deploy', 'notes-api-environment'],
+    ['environment-job.yml releases', 'notes-api-environment'],
     ['verify-environment-job.yml verify-environment', 'notes-api-check'],
   ]);
 });

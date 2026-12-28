@@ -1,0 +1,313 @@
+// Runs scripts/releases.js against a pretend cluster, in which Argo CD, Argo Rollouts, Prometheus and the load program do what a test says.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { render } from '../scripts/charts.js';
+import { read, SETTINGS } from '../scripts/check-charts.js';
+import { answersOf, createCounter, createReleases, NEEDS, placeOf, problemOfAnswers, reasonOf, RESERVED, UNTIL, WRONG } from '../scripts/releases.js';
+
+const MINUTE = 60_000;
+const START = Date.parse('2026-01-31T12:20:00Z');
+const TAG = 'a1'.repeat(20);
+const BEFORE = 'b2'.repeat(20);
+const IMAGE = 'ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api';
+const GREEN = { sync: { status: 'Synced' }, health: { status: 'Healthy' }, operationState: { phase: 'Succeeded' } };
+const charts = read(render('notes-api', SETTINGS));
+const CONDITIONS = charts.find(({ kind }) => kind === 'AnalysisTemplate').spec.metrics.map(({ name, successCondition }) => ({ name, successCondition }));
+const { steps: STEPS } = charts.find(({ kind }) => kind === 'Rollout').spec.strategy.canary;
+const applications = render('applications', SETTINGS);
+
+// good, bad: how each release behaves. errors: the share of 5xx of the new version. slow: the share of its requests that take almost a second.
+// lost: the share of requests to the old version that fail during it. ready: whether the new version ever gets ready. goes: what Argo Rollouts
+// does, whatever the numbers say. analysis: replaces the answer to one question. asks: false, if Argo Rollouts asks nothing.
+// rate: requests in a second. broken: which questions of the script get no answer, and from when to when, in milliseconds.
+function pretend({ good = {}, bad = {}, rate = 4.65, broken = [], states = () => GREEN, start = {}, expires = 40 * MINUTE, tag = TAG, before = BEFORE, restores = true, image } = {}) {
+  const behaviour = { first: {}, good, bad: { errors: 1, ...bad } };
+  const world = { time: 0, applied: [], asked: [], logs: [], text: undefined };
+  const pods = {}; // by version: how many answers of each status, and how many of them were slow
+  const load = {};
+  let app = { hash: 'first', stable: 'first', phase: 'Healthy', weight: 0, generation: 1, seen: 1, ...start };
+  let runs = [];
+  const analyse = (hash, atLeast, step) => {
+    const { answers = {}, slow = 0 } = pods[hash] ?? {};
+    const requests = Math.round(Object.values(answers).reduce((all, each) => all + each, 0));
+    const values = { requests, errors: requests ? Math.min(1, (answers[503] ?? 0) / requests) : undefined, slowest: requests ? (slow / requests > 0.05 ? 0.9 : 0.01) : undefined };
+    const right = { requests: requests >= Number(atLeast), errors: values.errors <= 0.05, slowest: values.slowest <= 0.5 };
+    const metricResults = CONDITIONS.map(({ name }) => ({
+      name, phase: right[name] ? 'Successful' : 'Failed', measurements: [{ value: values[name] === undefined ? '[]' : `[${values[name]}]` }], ...behaviour[hash].analysis?.[name],
+    }));
+    const phase = metricResults.find((each) => each.phase !== 'Successful')?.phase ?? 'Successful';
+    runs.push({ hash, item: { metadata: { name: `run-${step}` }, spec: { metrics: CONDITIONS, args: [{ name: 'new-version', value: hash }, { name: 'at-least', value: atLeast }] }, status: { phase, metricResults } } });
+    return phase === 'Successful';
+  };
+  // One second in the cluster.
+  function tick() {
+    world.time += 1000;
+    const { errors = 0, slow = 0, lost = 0, ready = true, goes, asks = true } = behaviour[app.hash];
+    const send = (hash, number, failing, late) => {
+      if (number <= 0) return;
+      const pod = (pods[hash] ??= { answers: {}, slow: 0 });
+      for (const [status, part] of [[200, number * (1 - failing)], [503, number * failing]]) {
+        if (part === 0) continue;
+        pod.answers[status] = (pod.answers[status] ?? 0) + part;
+        load[status] = (load[status] ?? 0) + part;
+      }
+      pod.slow += number * late;
+    };
+    const share = app.stable === app.hash ? 1 : app.weight / 100;
+    send(app.hash, rate * share, app.stable === app.hash ? 0 : errors, slow);
+    send(app.stable, rate * (1 - share), lost, 0);
+    if (app.next && world.time >= app.next.at) {
+      const { step } = app.next;
+      const last = STEPS[step];
+      delete app.next;
+      app.seen = app.generation;
+      if (!ready) {
+        Object.assign(app, { phase: 'Degraded', abort: true, weight: 0, message: 'it took more than 180 seconds' });
+        return;
+      }
+      app.phase = 'Progressing';
+      if (last === undefined) Object.assign(app, { stable: app.hash, phase: 'Healthy', weight: 0 });
+      else if (last.setWeight) Object.assign(app, { weight: last.setWeight, next: { step: step + 1, at: world.time + 3000 } });
+      else if (last.pause) Object.assign(app, { phase: 'Paused', next: { step: step + 1, at: world.time + (goes === 'hangs' ? Infinity : 2 * MINUTE) } });
+      else {
+        const isGood = !asks || analyse(app.hash, last.analysis.args[1].value, step);
+        if (isGood || goes === 'through') app.next = { step: step + 1, at: world.time + 3000 };
+        else Object.assign(app, { phase: 'Degraded', abort: true, weight: 0, message: 'metric assessed Failed' });
+      }
+    }
+  }
+  const release = (application) => {
+    const { valuesObject } = application.spec.source.helm;
+    const hash = valuesObject.databaseOptions ? 'bad' : valuesObject.release ?? 'good';
+    app = { ...app, hash, generation: app.generation + 1, options: valuesObject.databaseOptions, image: `${IMAGE}:${valuesObject.version ?? tag}`, abort: false, message: '' };
+    // What ran before needs no steps.
+    if (hash === app.stable) Object.assign(app, restores ? { phase: 'Healthy', weight: 0, seen: app.generation } : { phase: 'Degraded' });
+    else if (states(world, hash).operationState?.phase === 'Succeeded') app.next = { step: 0, at: world.time + 40_000 };
+  };
+  const kubectl = (args, { input, timeout } = {}) => {
+    const command = args.join(' ');
+    world.asked.push(command);
+    assert.ok(timeout >= 1000 && timeout <= 30_000);
+    if (broken.some(([part, from = 0, to = Infinity]) => command.includes(part) && world.time >= from && world.time < to)) throw new Error('could not check: kubectl: no route to host');
+    if (args[0] === 'apply') {
+      const application = JSON.parse(input);
+      assert.deepEqual([application.kind, application.metadata.name], ['Application', 'notes-api']);
+      world.applied.push(application.spec.source.helm.valuesObject);
+      release(application);
+      return '';
+    }
+    if (args[0] === 'logs') return `${JSON.stringify({ time: 'x', answers: Object.fromEntries(Object.entries(load).map(([status, number]) => [status, Math.round(number)])) })}\n`;
+    if (args[1] === '--raw') {
+      const result = Object.entries(pods).flatMap(([hash, { answers, slow }]) => {
+        const all = Object.values(answers).reduce((sum, each) => sum + each, 0);
+        const metric = { pod: `${hash}-1`, pod_template_hash: hash };
+        return [
+          ...Object.entries(answers).map(([status, number]) => ({ metric: { ...metric, status }, value: [0, String(Math.round(number))] })),
+          ...[['0.01', all - slow], ['0.5', all - slow], ['1', all], ['+Inf', all]].map(([le, number]) => ({ metric: { ...metric, le }, value: [0, String(Math.round(number))] })),
+        ];
+      });
+      return JSON.stringify({ status: 'success', data: { result } });
+    }
+    const [, kind] = args;
+    if (kind === 'rollouts.argoproj.io') {
+      return JSON.stringify({
+        metadata: { generation: app.generation },
+        spec: { strategy: { canary: { steps: STEPS } }, template: { spec: { containers: [{ image: image ?? app.image, env: app.options ? [{ name: 'PGOPTIONS', value: app.options }] : [] }] } } },
+        status: { observedGeneration: String(app.seen), currentPodHash: app.hash, stableRS: app.stable, abort: app.abort, phase: app.phase, message: app.message, canary: { weights: { canary: { weight: app.weight } } } },
+      });
+    }
+    if (kind === 'analysisruns.argoproj.io') return JSON.stringify({ items: runs.filter(({ hash }) => command.includes(`rollouts-pod-template-hash=${hash} `)).map(({ item }) => item) });
+    if (kind === 'httproutes.gateway.networking.k8s.io') return JSON.stringify({ items: [{ spec: { rules: [{ backendRefs: [{ name: 'notes-api', weight: 100 - app.weight }, { name: 'notes-api-canary', weight: app.weight }] }] } }] });
+    assert.equal(kind, 'applications.argoproj.io');
+    return JSON.stringify({ status: states(world, app.hash) });
+  };
+  const { run } = createReleases({
+    account: 'ACCOUNT', kubectl, expiresAt: expires === null ? undefined : new Date(START + expires).toISOString().replace('.000Z', 'Z'),
+    aws: () => ({ DBInstances: [{ Endpoint: { Address: 'DATABASE' }, MasterUserSecret: { SecretArn: 'arn:aws:secretsmanager:us-east-2:ACCOUNT:secret:rds!db-some-id-AbC123' } }] }),
+    renderChart: (chart, settings) => applications.replace(/^( +)databaseHost: DATABASE$/m, (line, space) => [line, ...Object.entries(settings).filter(([key]) => !(key in SETTINGS)).map(([key, value]) => `${space}${key}: ${JSON.stringify(value)}`)].join('\n')),
+    version: () => tag, before: () => before, write: (text) => { world.text = text; },
+    clock: () => world.time, now: () => START + world.time, sleep: async (time) => { for (let done = 0; done < time; done += 1000) tick(); }, log: (line) => world.logs.push(line),
+  });
+  for (let second = 0; second < 60; second += 1) tick(); // the load program runs already
+  world.time = 0;
+  return { run, world };
+}
+
+const red = async (options, expected) => {
+  const { run, world } = pretend(options);
+  await assert.rejects(run(), (error) => {
+    assert.match(error.message, expected);
+    assert.match(error.message, /The environment stays until its hour is over/);
+    return true;
+  });
+  assert.match(world.text, /^# Releases: red/, 'the report also appears');
+  assert.ok(world.time <= UNTIL.end, `${world.time}`);
+  return world;
+};
+
+test('green: the good release goes through, the bad one is stopped by its numbers, and the setting is taken back', async () => {
+  const { run, world } = pretend();
+  await run();
+  assert.deepEqual(world.applied, [{ ...SETTINGS }, { ...SETTINGS, databaseOptions: WRONG }, { ...SETTINGS }]);
+  assert.match(world.text, /^# Releases: green/);
+  assert.match(world.text, /## 1\. Good release: went through/);
+  assert.match(world.text, /## 2\. Bad release: was stopped/);
+  assert.match(world.text, /stopped after 10 percent: the share of errors was 100 %, allowed is at most 5 %/);
+  assert.match(world.text, /The wrong setting: taken back, and everything is healthy/);
+  for (const share of ['10 %', '50 %', '100 %', '0 %, taken back']) assert.match(world.text, new RegExp(`^\\| ${share} \\|`, 'm'));
+  assert.ok(world.time > 7 * MINUTE && world.time < 13 * MINUTE, `${world.time}`);
+  assert.ok(world.asked.every((command) => /^(get|logs|apply) /.test(command) && !/secret/i.test(command)));
+});
+
+test('both versions may be the same, and the report says so', async () => {
+  const { run, world } = pretend({ before: TAG });
+  await run();
+  assert.match(world.text, /Both are the same, so the good release brought nothing new/);
+});
+
+test('red if the bad release goes through', async () => {
+  const world = await red({ bad: { errors: 0 } }, /Bad release: the bad version went through/);
+  assert.equal(world.applied.length, 3, 'the wrong setting is taken back');
+  await red({ bad: { goes: 'through' } }, /Bad release: the bad version went through/);
+});
+
+test('red if the bad release stops for another reason than its numbers', async () => {
+  for (const [bad, expected] of [
+    [{ ready: false }, /not because of its numbers: it was not stopped by a question to Prometheus.*180 seconds/],
+    [{ analysis: { errors: { phase: 'Error', measurements: [{ phase: 'Error', message: 'connection refused' }] } } }, /no usable answer after 10 percent to the question "errors"\. connection refused/],
+    [{ analysis: { errors: { phase: 'Failed', measurements: [{ value: '[]' }] } } }, /no usable answer/],
+    [{ analysis: { errors: { phase: 'Failed', measurements: [{ value: '[NaN]' }] } } }, /no usable answer/],
+    [{ analysis: { requests: { phase: 'Failed', measurements: [{ value: '[7]' }] } } }, /not because of its numbers: too few requests after 10 percent: 7, at least 20 are needed/],
+  ]) {
+    const world = await red({ bad }, expected);
+    assert.equal(world.applied.length, 3);
+    assert.match(world.text, /taken back, and everything is healthy/);
+  }
+});
+
+test('red if the good release does not go through, and then the bad one does not start', async () => {
+  for (const [good, expected] of [
+    [{ errors: 0.2 }, /Good release: stopped after 10 percent: the share of errors was/],
+    [{ slow: 0.2 }, /Good release: stopped after 10 percent: the time that 95 percent stay below was 900 ms, allowed is at most 500 ms/],
+    [{ ready: false }, /Good release: it was not stopped by a question/],
+    [{ asks: false }, /it went through with 0 good analyses, not 2/],
+  ]) {
+    const world = await red({ good }, expected);
+    assert.equal(world.applied.length, 1);
+    assert.match(world.text, /The wrong setting: never used/);
+  }
+  await red({ image: `${IMAGE}:other` }, /another version was released/);
+});
+
+test('red with "too few requests" if the load program sends too little', async () => {
+  const world = await red({ rate: 1 }, /Good release: too few requests after 10 percent: \d+, at least 20 are needed/);
+  assert.match(world.text, /\*\*no\*\*/);
+  await red({ rate: 0 }, /the first measurement took too long/);
+});
+
+test('red if the old version loses requests while the bad one is taken back', async () => {
+  const world = await red({ bad: { lost: 0.03 } }, /Bad release: stopped after 10 percent.*But too many requests failed outside the new version: [23][\d.]* %, at most 1 %/);
+  assert.equal(world.applied.length, 3);
+  await red({ good: { lost: 0.05 } }, /Good release: too many requests failed/);
+});
+
+test('red if a release hangs, with the last state in the report, and the wrong setting is taken back', async () => {
+  const good = await red({ good: { goes: 'hangs' } }, /Good release: it took too long\. The last state: running, 10 percent/);
+  assert.ok(good.time <= UNTIL.good + 30_000);
+  const bad = await red({ bad: { goes: 'hangs' } }, /Bad release: it took too long/);
+  assert.equal(bad.applied.length, 3);
+  assert.match(bad.text, /broken off/);
+  assert.match(bad.text, /taken back, and everything is healthy/);
+  const waiting = await red({ states: () => ({ ...GREEN, operationState: { phase: 'Running', message: 'waiting for the migrations' } }) }, /The last state: waiting, 0 percent.*Argo CD: .*waiting for the migrations/);
+  assert.ok(waiting.time <= UNTIL.good);
+});
+
+test('red if Argo CD cannot install the new version, for example because the migrations failed', async () => {
+  const world = await red({ states: (_, hash) => (hash === 'first' ? GREEN : { operationState: { phase: 'Failed', message: 'migrations failed' } }) }, /Argo CD could not install it, so no release started:.*migrations failed/);
+  assert.ok(world.time < 2 * MINUTE);
+});
+
+test('red if the wrong setting cannot be taken back, and the report says so', async () => {
+  const world = await red({ restores: false }, /taking the wrong setting back took too long: the app is Degraded/);
+  assert.match(world.text, /still in the cluster, or nobody could check/);
+});
+
+test('it never runs into the last 5 minutes of the hour', async () => {
+  for (let left = 0; left <= 26; left += 1) {
+    const { run, world } = pretend({ expires: left * MINUTE, good: { goes: left % 2 ? 'hangs' : undefined }, bad: { goes: 'hangs' } });
+    await assert.rejects(run());
+    if (left > 5) assert.ok(world.time <= left * MINUTE - RESERVED, `${left}: ${world.time}`);
+    assert.ok(world.applied.length !== 2, `${left}: the wrong setting is never left without a try to take it back`);
+    if (left < 14) assert.deepEqual(world.applied, [], `${left}`);
+  }
+  await red({ expires: 10 * MINUTE }, /nearly over: no time for the good release/);
+  await red({ expires: null }, /the time when the hour is over is missing/);
+});
+
+test('missing numbers do not stop a release that is fine, but the first and the last must be there', async () => {
+  const gap = pretend({ broken: [['--raw', 2 * MINUTE, 3 * MINUTE]] });
+  await gap.run();
+  assert.match(gap.world.text, /measurements are missing, so the charts leave them out/);
+  await red({ broken: [['--raw', 2 * MINUTE]] }, /the last measurement took too long.*no route to host/);
+  await red({ broken: [['logs']] }, /the first measurement took too long.*no route to host/);
+  await red({ broken: [['analysisruns']] }, /the answers of Prometheus took too long/);
+  await red({ broken: [['apply']] }, /changing the application in Argo CD took too long/);
+  await red({ broken: [['rollouts']] }, /the app before the release took too long/);
+  const late = pretend({ broken: [['apply', 0, MINUTE]] });
+  await late.run();
+});
+
+test('it does not start from an app that is not healthy', async () => {
+  const world = await red({ start: { phase: 'Degraded' } }, /the app before the release took too long: it is Degraded/);
+  assert.deepEqual(world.applied, []);
+});
+
+test('requests that nobody counted, or too few of them, never pass', () => {
+  const numbers = (errors) => ({ new: { answers: { 503: errors }, buckets: {} } });
+  const samples = [{ load: { 200: 10 }, numbers: {} }, { load: { 200: 510, 503: 60, none: 2 }, numbers: numbers(60) }];
+  const all = answersOf({ samples, isBad: true, hash: 'new' });
+  assert.deepEqual([all.total, all.failed, problemOfAnswers(all)], [502, 2, undefined]);
+  assert.match(problemOfAnswers(answersOf({ samples, isBad: false })), /too many requests failed: 11 %/);
+  // The last measurement has no numbers of the load program, or none of Prometheus.
+  for (const last of [{ numbers: numbers(60) }, { load: { 200: 510 } }]) {
+    assert.match(problemOfAnswers(answersOf({ samples: [...samples, last], isBad: true, hash: 'new' })), /nobody knows how many requests failed/);
+  }
+  assert.match(problemOfAnswers(answersOf({ samples: [], isBad: false })), /nobody knows/);
+  assert.match(problemOfAnswers(answersOf({ samples: [{ load: { 200: 1 } }, { load: { 200: 100 } }], isBad: false })), /too few requests: the load program sent only 99/);
+  assert.equal(problemOfAnswers(answersOf({ samples: [{ load: { 200: 1 } }, { load: { 200: 101 } }], isBad: false })), undefined);
+});
+
+test('the bad release does not start without enough time, although the good one was fine', async () => {
+  // Argo CD refuses the change at first, so the good release ends late.
+  const world = await red({ expires: 14 * MINUTE + 30_000, broken: [['apply', 0, 20_000]] }, /nearly over: no time for the bad release/);
+  assert.equal(world.applied.length, 1);
+  assert.match(world.text, /## 1\. Good release: went through/);
+});
+
+test('a counter that starts again at 0 goes on, and one that is gone stays', () => {
+  const add = createCounter();
+  [5, 9, 2, 3].forEach((value) => add('a', value));
+  assert.equal(add('b', 1).get('a'), 12);
+});
+
+test('a state that Argo Rollouts has not looked at yet says nothing about the new version', () => {
+  const rollout = (generation, status) => ({ metadata: { generation }, status: { observedGeneration: '2', currentPodHash: 'new', stableRS: 'new', phase: 'Healthy', ...status } });
+  assert.equal(placeOf(rollout(3), 'old').place, 'waiting');
+  assert.equal(placeOf(rollout(2), 'old').place, 'through');
+  assert.equal(placeOf(rollout(2), 'new').place, 'waiting');
+  assert.equal(placeOf({ metadata: { generation: 1 } }, 'new').place, 'waiting');
+  assert.equal(placeOf(rollout(2, { stableRS: 'old', abort: true, canary: { weights: { canary: { weight: 10 } } } }), 'old').place, 'running', 'not before the old one has all requests');
+  assert.equal(reasonOf([], undefined).byNumbers, false);
+});
+
+test('the limits fit into the job, into the sign-in, and to the steps in the chart', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/environment-job.yml', import.meta.url), 'utf8');
+  const [, job] = /^ {2}releases:[^]*?timeout-minutes: (\d+)/m.exec(workflow);
+  assert.ok(UNTIL.end + 2 * MINUTE <= Number(job) * MINUTE);
+  assert.ok(UNTIL.good < UNTIL.bad && UNTIL.bad < UNTIL.restore && UNTIL.restore < UNTIL.end);
+  const pauses = STEPS.filter(({ pause }) => pause).map(({ pause: { duration } }) => Number(/^(\d+)m$/.exec(duration)[1]) * MINUTE);
+  assert.deepEqual(pauses, [2 * MINUTE, 2 * MINUTE]);
+  assert.ok(NEEDS.good >= pauses[0] + pauses[1] + 90_000 && NEEDS.bad >= pauses[0] + 90_000);
+  assert.ok(UNTIL.bad - UNTIL.good >= NEEDS.bad && UNTIL.restore - UNTIL.bad >= 2 * MINUTE);
+});

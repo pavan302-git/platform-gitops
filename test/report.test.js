@@ -1,0 +1,113 @@
+// The report of scripts/releases.js on its own: what it shows, what it says when something is missing, and what it never shows.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { between, clean, percent, quantile, report, stepsOf } from '../scripts/report.js';
+
+const side = (ok, bad = 0) => ({ answers: { 200: ok, 503: bad, 429: 7 }, buckets: { 0.01: ok + bad, '+Inf': ok + bad } });
+const sample = (at, weight, old, fresh) => ({ at, weight, numbers: { old: side(...old), ...(fresh && { new: side(...fresh) }) } });
+const results = (errors, phase) => [
+  { name: 'requests', phase: 'Successful', value: 55, limit: 20 }, { name: 'errors', phase, value: errors, limit: 0.05 }, { name: 'slowest', phase: 'Successful', value: 0.0095, limit: 0.5 },
+];
+const answers = { what: '', total: 1000, failed: 0, share: 0, limit: 0.01 };
+const good = () => ({
+  title: 'Good release', outcome: 'went through', isRight: true, reason: 'both times, Prometheus gave good answers', hash: 'new', answers,
+  samples: [sample(0, 0, [1000]), sample(30_000, 10, [1140]), sample(150_000, 50, [1640], [55]), sample(270_000, 100, [1920], [335]), sample(300_000, 100, [1920], [475])],
+  analyses: [{ step: 10, phase: 'Successful', results: results(0, 'Successful') }, { step: 50, phase: 'Successful', results: results(0, 'Successful') }],
+});
+const bad = () => ({
+  title: 'Bad release', outcome: 'was stopped', isRight: true, reason: 'stopped after 10 percent: the share of errors was 100 %', hash: 'new', answers: { ...answers, what: 'outside the new version' },
+  samples: [sample(0, 0, [1000]), sample(30_000, 10, [1140]), sample(150_000, 0, [1640], [0, 55]), sample(170_000, 0, [1730], [0, 55])],
+  analyses: [{ step: 10, phase: 'Failed', results: results(1, 'Failed') }],
+});
+const write = (changes) => report({ version: 'a1'.repeat(20), before: 'b2'.repeat(20), releases: [good(), bad()], problems: [], took: 600_000, restored: 'yes', ...changes });
+const row = (text, start) => text.split('\n').filter((line) => line.startsWith(`| ${start} |`));
+
+test('a good and a bad release: versions, steps, numbers of both sides, limits, decision and charts', () => {
+  const text = write();
+  assert.match(text, /^# Releases: green/);
+  assert.match(text, /\| Before \| (b2){20} \|\n\| Released \| (a1){20} \|/);
+  assert.deepEqual(row(text, '10 %').slice(0, 3), [
+    '| 10 % | 0:30 | 2:00 | 55 / 500 | 0 % / 0 % | 10 ms / 10 ms |',
+    '| 10 % | Requests to the new version | 55 | at least 20 | yes |',
+    '| 10 % | Share of answers with 5xx | 0 % | at most 5 % | yes |',
+  ]);
+  assert.deepEqual(row(text, '100 %'), ['| 100 % | 4:30 | 0:30 | 140 / 0 | 0 % / - | 10 ms / - |']);
+  assert.deepEqual(row(text, '10 %').at(-2), '| 10 % | Share of answers with 5xx | 100 % | at most 5 % | **no** (Failed) |');
+  assert.deepEqual(row(text, '0 %, taken back'), ['| 0 %, taken back | 2:30 | 0:20 | 0 / 90 | - / 0 % | - / 10 ms |']);
+  assert.match(text, /## 2\. Bad release: was stopped\n\n\*\*As it should be\.\*\* stopped after 10 percent/);
+  assert.match(text, /Requests that failed outside the new version: 0 of 1000, so 0 %\. The limit is 1 %\./);
+  assert.equal(text.match(/```mermaid\nxychart-beta\n/g).length, 4);
+  // What the new version got in each part, and what the gateway was told to give it.
+  assert.match(text, /x-axis "minutes since the start" \["0:30", "2:30", "4:30", "5:00"\]\n {2}y-axis "percent" 0 --> 100\n {2}bar \[0, 9\.9, 50, 100\]\n {2}line \[0, 10, 50, 100\]/);
+  assert.match(text, /title "Share of errors"\n {2}x-axis .*\["2:30"\]\n.*\n {2}bar \[100\]\n {2}line \[0\]/);
+});
+
+test('a missing number is shown as missing, never as 0', () => {
+  const one = good();
+  delete one.samples[1].numbers;
+  one.samples[3].weight = undefined;
+  one.answers = { what: '', limit: 0.01 };
+  one.analyses[1].results[1] = { name: 'errors', phase: 'Error', value: undefined, limit: 0.05 };
+  const text = write({ releases: [one], problems: ['it broke'], version: undefined, restored: 'no' });
+  assert.match(text, /^# Releases: red\n\n- it broke/);
+  assert.match(text, /\| Released \| missing \|/);
+  assert.deepEqual(row(text, '10 %')[0], '| 10 % | 0:30 | 2:00 | missing / missing | missing / missing | missing / missing |');
+  assert.match(text, /Requests that failed: missing of missing, so missing/);
+  assert.match(text, /\| 50 % \| Share of answers with 5xx \| missing \| at most 5 % \| \*\*no\*\* \(Error\) \|/);
+  assert.match(text, /2 of 4 measurements are missing/);
+  assert.match(text, /still in the cluster, or nobody could check/);
+
+  const nothing = write({ releases: [{ ...good(), analyses: [], samples: [{ at: 0 }], outcome: 'broken off', isRight: false, answers: undefined }], problems: ['x'] });
+  assert.match(nothing, /Good release: broken off\n\n\*\*Not as it should be/);
+  assert.match(nothing, /Questions to Prometheus: missing/);
+  assert.match(nothing, /Share of the requests: missing\./);
+  assert.match(write({ releases: [], problems: ['the hour is nearly over'], restored: 'unused' }), /- the hour is nearly over[^]*never used/);
+  for (const nobody of [undefined, Number.NaN, null]) assert.equal(percent(nobody), 'missing');
+});
+
+test('both versions are the same: the report says so', () => {
+  assert.match(write({ before: 'a1'.repeat(20) }), /Both are the same/);
+  assert.doesNotMatch(write(), /Both are the same/);
+});
+
+test('private values and signs of Markdown disappear, wherever a text comes from the cluster', () => {
+  const account = '1234'.repeat(3);
+  const old = process.env.AWS_ACCOUNT_ID;
+  process.env.AWS_ACCOUNT_ID = account;
+  try {
+    const database = ['notes:made-up', 'db.abc.us-east-2.rds.amazonaws.com:5432/notes'].join('@'); // together it would look like an email address
+    const text = `pull ${account}.dkr.ecr.us-east-2.amazonaws.com/notes-api:x failed at postgres://${database} for arn:aws:iam::${account}:role/x\n::error::y | <img src=x> [a](http://x) \`code\` # z ${account.slice(0, 7)}`;
+    const one = good();
+    Object.assign(one, { reason: text, isRight: false });
+    one.analyses[0].phase = text;
+    one.analyses[0].results[0] = { name: text, phase: text, value: 1, limit: 2 };
+    for (const shown of [clean(text), write({ releases: [one], problems: [text], version: text, before: text })]) {
+      assert.doesNotMatch(shown, /1234|made-up|amazonaws|arn:|::|(?<!\\)<|(?<!\\)\[a|(?<!\\)`code/);
+      assert.match(shown, /\(an address in AWS\)/);
+    }
+    // Cut anywhere, no part of the number is left.
+    for (let length = 1; length < 200; length += 1) assert.doesNotMatch(clean(text, length), /1234/);
+  } finally {
+    if (old === undefined) delete process.env.AWS_ACCOUNT_ID; else process.env.AWS_ACCOUNT_ID = old;
+  }
+});
+
+test('the report stays far below the limit of GitHub, 1 MiB, also after the longest release', () => {
+  const long = { ...good(), reason: '|'.repeat(5000), samples: Array.from({ length: 120 }, (_, index) => sample(index * 10_000, index % 2 ? 10 : 50, [index * 40], [index * 5, index])) };
+  const text = write({ releases: [long, long], problems: ['<'.repeat(5000)] });
+  assert.ok(Buffer.byteLength(text) < 100_000, `${Buffer.byteLength(text)}`);
+  for (const [, list] of text.matchAll(/ {2}bar \[(.*)\]/g)) assert.ok(list.split(',').length <= 25);
+});
+
+test('the numbers of a step belong to it alone, and are worked out like in Prometheus', () => {
+  const [one] = [good()];
+  assert.deepEqual(stepsOf(one).map(({ weight, from, to }) => [weight, from.at, to.at]), [[0, 0, 30_000], [10, 30_000, 150_000], [50, 150_000, 270_000], [100, 270_000, 300_000]]);
+  const { requests, errors, share } = between(sample(0, 0, [100, 5]), sample(1, 0, [190, 15]), (each) => each === 'old');
+  assert.deepEqual([requests, errors, share], [100, 10, 0.1]);
+  assert.equal(between({}, sample(0, 0, [1]), () => true), undefined);
+  // The same as in test/analysis.test.js, where the real Prometheus gave these answers.
+  assert.equal(quantile({ '+Inf': 50, 0.005: 45, 0.5: 45, 1: 50 }), 0.75);
+  assert.equal(Math.round(quantile({ 0.005: 55, 0.5: 55, 1: 55, '+Inf': 55 }) * 1e5), 475);
+  assert.equal(quantile({ 0.005: 0, 10: 1, '+Inf': 50 }), 10, 'nobody knows more than that it is slower');
+  for (const none of [{}, { '+Inf': 0 }, { 1: 5 }]) assert.equal(quantile(none), undefined);
+});
