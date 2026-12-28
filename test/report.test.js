@@ -1,7 +1,7 @@
 // The report of scripts/releases.js on its own: what it shows, what it says when something is missing, and what it never shows.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { between, clean, percent, quantile, report, stepsOf } from '../scripts/report.js';
+import { between, clean, percent, plain, quantile, report, showBeside, stepsOf } from '../scripts/report.js';
 
 const side = (ok, bad = 0) => ({ answers: { 200: ok, 503: bad, 429: 7 }, buckets: { 0.01: ok + bad, '+Inf': ok + bad } });
 const sample = (at, weight, old, fresh) => ({ at, weight, numbers: { old: side(...old), ...(fresh && { new: side(...fresh) }) } });
@@ -48,20 +48,21 @@ test('a missing number is shown as missing, never as 0', () => {
   one.samples[3].weight = undefined;
   one.answers = { what: '', limit: 0.01 };
   one.analyses[1].results[1] = { name: 'errors', phase: 'Error', value: undefined, limit: 0.05 };
-  const text = write({ releases: [one], problems: ['it broke'], version: undefined, restored: 'no' });
+  const text = write({ releases: [one], problems: ['it broke'], version: undefined, restored: 'no', left: { isOut: false, serving: 'unknown' } });
   assert.match(text, /^# Releases: red\n\n- it broke/);
   assert.match(text, /\| Released \| missing \|/);
   assert.deepEqual(row(text, '10 %')[0], '| 10 % | 0:30 | 2:00 | missing / missing | missing / missing | missing / missing |');
   assert.match(text, /Requests that failed: missing of missing, so missing/);
   assert.match(text, /\| 50 % \| Share of answers with 5xx \| missing \| at most 5 % \| \*\*no\*\* \(Error\) \|/);
   assert.match(text, /2 of 4 measurements are missing/);
-  assert.match(text, /still in the cluster, or nobody could check/);
+  assert.match(text, /perhaps still in the application.*nobody knows which version answers/);
 
   const nothing = write({ releases: [{ ...good(), analyses: [], samples: [{ at: 0 }], outcome: 'broken off', isRight: false, answers: undefined }], problems: ['x'] });
   assert.match(nothing, /Good release: broken off\n\n\*\*Not as it should be/);
   assert.match(nothing, /Questions to Prometheus: missing/);
   assert.match(nothing, /Share of the requests: missing\./);
   assert.match(write({ releases: [], problems: ['the hour is nearly over'], restored: 'unused' }), /- the hour is nearly over[^]*never used/);
+  assert.match(write({ restored: 'no' }), /nobody knows which version answers/);
   for (const nobody of [undefined, Number.NaN, null]) assert.equal(percent(nobody), 'missing');
 });
 
@@ -90,6 +91,41 @@ test('private values and signs of Markdown disappear, wherever a text comes from
   } finally {
     if (old === undefined) delete process.env.AWS_ACCOUNT_ID; else process.env.AWS_ACCOUNT_ID = old;
   }
+});
+
+test('no address is left in the report, also of one that would be cut in the middle', () => {
+  const name = 'https://A1B2C3.gr7.us-east-2.eks.amazonaws.com:443/api';
+  for (const before of [150, 270, 290, 380, 395, 570, 590]) {
+    const text = `${'y'.repeat(before)} ${name} dial tcp 203.0.113.7:443: i/o timeout, [2600:1f16::7]:443`;
+    const shown = write({ problems: [text], releases: [{ ...good(), isRight: false, reason: text }] });
+    assert.doesNotMatch(shown, /A1B2|gr7|203|113|1f16/, `${before}`);
+    assert.doesNotMatch(plain(text), /A1B2|gr7|203|113|1f16/, `${before}`);
+  }
+  assert.equal(plain('x'.repeat(900), 800).length, 800);
+  // Also the name of a role, which follows the number of the account.
+  assert.equal(plain('refused for arn:aws:sts::***:assumed-role/some-role/name today'), 'refused for (an address in AWS) today');
+  assert.match(write({ took: 9 * 60_000 }), /took 9:00 minutes/);
+});
+
+test('a number that is just over the limit does not look like the limit', () => {
+  assert.deepEqual([0.0504, 0.05, 0.050004, 0.051, 0.0496, 1].map((value) => showBeside('errors', value, 0.05)), ['5.04 %', '5 %', '5.0004 %', '5.1 %', '4.96 %', '100 %']);
+  assert.deepEqual([0.5004, 0.5, 0.51, 0.0095].map((value) => showBeside('slowest', value, 0.5)), ['500.4 ms', '500 ms', '510 ms', '10 ms']);
+  assert.equal(showBeside('errors', undefined, 0.05), 'missing');
+  const one = good();
+  one.analyses[0].results = results(0.0504, 'Failed');
+  one.answers = { ...answers, failed: 1004, total: 100_000, share: 0.01004 };
+  const text = write({ releases: [one], problems: ['x'] });
+  assert.match(text, /\| 5\.04 % \| at most 5 % \| \*\*no\*\*/);
+  assert.match(text, /so 1\.004 %\. The limit is 1 %/);
+});
+
+test('if the wrong setting is not taken back, the report says what a client sees, and what ends it', () => {
+  const line = (isOut, serving) => /^The wrong setting: .*$/m.exec(write({ problems: ['x'], restored: 'no', left: { isOut, serving } }))[0];
+  assert.match(line(false, 'old'), /perhaps still in the application in Argo CD.*the old version gets all requests.*down ends it/);
+  assert.match(line(false, 'part'), /a part of the requests.*503/);
+  assert.match(line(true, 'bad'), /no longer in the application in Argo CD, but the app was not healthy in time.*the bad version gets all requests, so every request about notes gets a 503/);
+  assert.match(line(true, 'unknown'), /nobody knows which version answers/);
+  assert.match(line(true, 'old'), /no longer in the application.*the old version gets all requests/);
 });
 
 test('the report stays far below the limit of GitHub, 1 MiB, also after the longest release', () => {

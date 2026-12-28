@@ -8,16 +8,16 @@ import { fileURLToPath } from 'node:url';
 import { read } from './check-charts.js';
 import { render } from './charts.js';
 import { createAws } from './check-foundation.js';
-import { createKubectl, readSettings, safe, stateOf, weightOf } from './deploy.js';
+import { createKubectl, readSettings, stateOf, weightOf } from './deploy.js';
 import { readTime } from './environment.js';
-import { between, report, showLimit, showValue, sidesOf } from './report.js';
+import { between, plain, report, showBeside, showLimit, sidesOf } from './report.js';
 import { readBefore, readVersion } from './version.js';
 
 const MINUTE = 60_000;
 const NAME = 'notes-api';
-// When each part must be over, counted from the start of this script. GitHub stops the job after 20 minutes, and up to 2 pass before it starts.
+// When each part must be over, counted from the start of this script. GitHub stops the job after 20 minutes, and up to 3 pass before it starts.
 // Normally: good 6, bad 4, restore 1 and a half.
-export const UNTIL = { good: 9 * MINUTE, bad: 14 * MINUTE + 30_000, restore: 17 * MINUTE, end: 18 * MINUTE };
+export const UNTIL = { good: 8 * MINUTE + 30_000, bad: 13 * MINUTE + 30_000, restore: 16 * MINUTE, end: 17 * MINUTE };
 export const NEEDS = { good: 6 * MINUTE, bad: 4 * MINUTE }; // with less time left, a release does not start
 export const RESERVED = 5 * MINUTE; // the end of the hour belongs to the removal
 const EVERY = 10_000;
@@ -92,16 +92,16 @@ export function readAnalysis({ spec, status = {} }, steps) {
 // Why a release was stopped. byNumbers: Prometheus gave clear answers about enough requests, and one of them was bad.
 export function reasonOf(analyses, message) {
   const run = analyses.find(({ phase }) => phase !== 'Successful');
-  if (!run) return { byNumbers: false, text: `it was not stopped by a question to Prometheus. Argo Rollouts says: ${safe(message) || 'nothing'}` };
+  if (!run) return { byNumbers: false, text: `it was not stopped by a question to Prometheus. Argo Rollouts says: ${plain(message) || 'nothing'}` };
   const at = run.step === undefined ? '' : ` after ${run.step} percent`;
   const requests = run.results.find(({ name }) => name === 'requests');
   if (requests?.phase === 'Failed' && requests.value !== undefined) return { byNumbers: false, text: `too few requests${at}: ${requests.value}, ${showLimit('requests', requests.limit)} are needed` };
   const silent = run.results.find(({ phase, value }) => !['Successful', 'Failed'].includes(phase) || value === undefined);
-  if (silent) return { byNumbers: false, text: `Prometheus gave no usable answer${at} to the question "${silent.name}". ${safe(silent.message)}`.trim() };
+  if (silent) return { byNumbers: false, text: `Prometheus gave no usable answer${at} to the question "${silent.name}". ${plain(silent.message)}`.trim() };
   const bad = run.results.filter(({ phase }) => phase === 'Failed');
-  if (bad.length === 0) return { byNumbers: false, text: `the questions to Prometheus ended${at} as ${safe(run.phase) || 'unknown'}` };
+  if (bad.length === 0) return { byNumbers: false, text: `the questions to Prometheus ended${at} as ${plain(run.phase) || 'unknown'}` };
   const names = { errors: 'the share of errors', slowest: 'the time that 95 percent stay below' };
-  return { byNumbers: true, text: `stopped${at}: ${bad.map(({ name, value, limit }) => `${names[name] ?? name} was ${showValue(name, value)}, allowed is ${showLimit(name, limit)}`).join(', and ')}` };
+  return { byNumbers: true, text: `stopped${at}: ${bad.map(({ name, value, limit }) => `${names[name] ?? name} was ${showBeside(name, value, limit)}, allowed is ${showLimit(name, limit)}`).join(', and ')}` };
 }
 
 // How many requests failed, as the load program saw it. A bad version may fail, so its own errors, which Prometheus counted, do not count
@@ -127,7 +127,7 @@ export function answersOf({ samples, isBad, hash }) {
 export const problemOfAnswers = ({ what, total, share }) => {
   if (total === undefined) return 'nobody knows how many requests failed, because the first or the last measurement is missing';
   if (total < ENOUGH) return `too few requests: the load program sent only ${total}${what ? ` ${what}` : ''}`;
-  return share <= FAILED ? undefined : `too many requests failed${what ? ` ${what}` : ''}: ${showValue('errors', share)}, ${showLimit('errors', FAILED)} are allowed`;
+  return share <= FAILED ? undefined : `too many requests failed${what ? ` ${what}` : ''}: ${showBeside('errors', share, FAILED)}, ${showLimit('errors', FAILED)} are allowed`;
 };
 
 export function createReleases({
@@ -138,11 +138,13 @@ export function createReleases({
   const passed = () => clock() - started;
   const releases = [];
   let restored = 'unused';
+  let isOut = false; // whether the change back has arrived in Argo CD
+  let seen; // the Rollout, as the cluster showed it last
 
   // Less than the limit, and never more than half a minute for one question.
   const ask = (limit, args, options) => kubectl(args, { ...options, timeout: Math.max(1000, Math.min(30_000, limit - passed())) });
   const get = (limit, ...args) => JSON.parse(ask(limit, ['get', ...args, '--output', 'json']));
-  const getRollout = (limit) => get(limit, 'rollouts.argoproj.io', NAME, '--namespace', NAME);
+  const getRollout = (limit) => { seen = get(limit, 'rollouts.argoproj.io', NAME, '--namespace', NAME); return seen; };
   const getApplication = (limit) => get(limit, 'applications.argoproj.io', NAME, '--namespace', 'argocd');
 
   // Repeats a question that got no answer. At the limit, it is an error.
@@ -156,24 +158,35 @@ export function createReleases({
         if (result.broken) throw Object.assign(new Error(`${what}: ${reason}`), { isFinal: true });
       } catch (error) {
         if (error.isFinal) throw error;
-        reason = safe(error.message);
+        reason = plain(error.message);
       }
       if (passed() + EVERY >= limit) throw new Error(`${what} took too long: ${reason}`);
       await sleep(EVERY);
     }
   }
 
-  const install = (limit, application) => insist(limit, 'changing the application in Argo CD', () => {
-    ask(limit, ['apply', '--server-side', '--force-conflicts', '--filename', '-'], { input: application });
-    return { done: true };
-  });
+  // Returns a question: what does Argo CD say about this change? An operation that began before it can have failed for another reason.
+  async function install(limit, application) {
+    const startOf = ({ status }) => status?.operationState?.startedAt;
+    let before;
+    await insist(limit, 'changing the application in Argo CD', () => {
+      before ??= { start: startOf(getApplication(limit)) };
+      ask(limit, ['apply', '--server-side', '--force-conflicts', '--filename', '-'], { input: application });
+      return { done: true };
+    });
+    return () => {
+      const found = getApplication(limit);
+      const state = stateOf(found);
+      return { ...state, broken: state.broken && startOf(found) !== before.start };
+    };
+  }
 
   const measureNumbers = createNumbers();
   const countLoad = createCounter();
   // Each part can be missing on its own. problem: why nobody knows where the release is.
   function measure(release, limit) {
     const sample = {};
-    const attempt = (look) => { try { return look(); } catch (error) { sample.problem ??= safe(error.message); return undefined; } };
+    const attempt = (look) => { try { return look(); } catch (error) { sample.problem ??= plain(error.message); return undefined; } };
     sample.numbers = attempt(() => measureNumbers(ask(limit, ['get', '--raw', `${PROMETHEUS}${encodeURIComponent(QUERY)}`])));
     sample.load = attempt(() => {
       const { answers } = JSON.parse(ask(limit, ['logs', 'deployment/load', '--namespace', NAME, '--tail', '1']));
@@ -213,7 +226,7 @@ export function createReleases({
     const { rollout } = await insist(limit, 'the app before the release', () => {
       const found = getRollout(limit);
       const { currentPodHash, stableRS, phase } = found.status ?? {};
-      return { rollout: found, done: phase === 'Healthy' && currentPodHash && currentPodHash === stableRS, text: `it is ${safe(phase) || 'unknown'}` };
+      return { rollout: found, done: phase === 'Healthy' && currentPodHash && currentPodHash === stableRS, text: `it is ${plain(phase) || 'unknown'}` };
     });
     release.old = rollout.status.stableRS;
     release.startedAt = passed();
@@ -224,7 +237,7 @@ export function createReleases({
       return { done: numbers && load && place, text: problem };
     });
     if (release.isBad) restored = 'no';
-    await install(limit, application);
+    const askArgo = await install(limit, application);
     for (let last; ;) {
       const { place, weight, problem } = measure(release, limit);
       let installing = '';
@@ -238,11 +251,11 @@ export function createReleases({
       }
       if (place === 'waiting') {
         let state = {};
-        try { state = stateOf(getApplication(limit)); } catch { /* asked again in the next round */ }
+        try { state = askArgo(); } catch { /* asked again in the next round */ }
         installing = state.text ? ` Argo CD: ${state.text}.` : '';
         if (state.broken) throw new Error(`Argo CD could not install it, so no release started: ${state.text}`);
       }
-      if (passed() + EVERY + SETTLE >= limit) throw new Error(`it took too long. The last state: ${place ?? 'unknown'}, ${weight ?? 'unknown'} percent. ${[safe(release.message), problem].filter(Boolean).join('. ')}${installing}`.trim());
+      if (passed() + EVERY + SETTLE >= limit) throw new Error(`it took too long. The last state: ${place ?? 'unknown'}, ${weight ?? 'unknown'} percent. ${[plain(release.message), problem].filter(Boolean).join('. ')}${installing}`.trim());
       await sleep(EVERY);
     }
     // The last requests must arrive in the numbers too.
@@ -263,7 +276,7 @@ export function createReleases({
       each.outcome = each.place === 'through' ? 'went through' : 'was stopped';
       Object.assign(each, judge(each));
     } catch (error) {
-      each.reason = safe(error.message, 600);
+      each.reason = plain(error.message, 600);
       each.answers ??= answersOf(each);
       // It may still be known what Prometheus said.
       if (each.hash && each.analyses.length === 0) try { each.analyses = readAnalyses(each, limit); } catch { /* stays missing */ }
@@ -283,28 +296,43 @@ export function createReleases({
   };
 
   const judgeBad = ({ place, analyses, message, answers }) => {
-    if (place !== 'stopped') return { reason: 'the bad version went through, so nothing protects against one like it' };
+    if (place !== 'stopped') return { reason: 'the bad version went through, so nothing protects against one like it. Until it is taken back, every request about notes gets a 503' };
     const { byNumbers, text } = reasonOf(analyses, message);
     if (!byNumbers) return { reason: `stopped, but not because of its numbers: ${text}` };
     const problem = problemOfAnswers(answers);
     return problem ? { reason: `${text}. But ${problem}` } : { isRight: true, reason: text };
   };
 
-  const takeBack = async (limit, application) => {
-    await install(limit, application);
+  // good: the version that has passed. If the bad one went through, it comes back at once: a second release of 5 minutes would prove nothing,
+  // and everybody would get errors for so long. This is what "kubectl argo rollouts promote --full" does.
+  const takeBack = async (limit, application, good) => {
+    const askArgo = await install(limit, application);
+    isOut = true;
     await insist(limit, 'taking the wrong setting back', () => {
       const rollout = getRollout(limit);
-      const { phase, abort, currentPodHash, stableRS, observedGeneration, canary } = rollout.status;
-      const isHealthy = phase === 'Healthy' && !abort && currentPodHash === stableRS && observedGeneration === String(rollout.metadata.generation) && !canary?.weights?.canary?.weight;
-      const isOut = !rollout.spec.template.spec.containers[0].env.some(({ name }) => name === 'PGOPTIONS');
-      if (!isHealthy || !isOut) return { text: `the app is ${safe(phase)}${isOut ? '' : ', and still has the setting'}` };
-      const { done, broken, text } = stateOf(getApplication(limit));
+      const { phase, abort, currentPodHash, stableRS, observedGeneration, promoteFull, canary } = rollout.status;
+      const isSeen = observedGeneration === String(rollout.metadata.generation);
+      if (isSeen && currentPodHash === good && stableRS !== good && !promoteFull) {
+        ask(limit, ['patch', 'rollouts.argoproj.io', NAME, '--namespace', NAME, '--subresource', 'status', '--type', 'merge', '--patch', '{"status":{"promoteFull":true}}']);
+      }
+      const isHealthy = phase === 'Healthy' && !abort && currentPodHash === good && stableRS === good && isSeen && !canary?.weights?.canary?.weight;
+      const isClean = !rollout.spec.template.spec.containers[0].env.some(({ name }) => name === 'PGOPTIONS');
+      if (!isHealthy || !isClean) return { text: `the app is ${plain(phase)}${isClean ? '' : ', and still has the setting'}` };
+      const { done, broken, text } = askArgo();
       const [route] = get(limit, 'httproutes.gateway.networking.k8s.io', '--namespace', NAME).items;
       return { done: done && weightOf(route) === 0, broken, text };
     });
     restored = 'yes';
     log('The wrong setting is taken back, and everything is healthy.');
   };
+
+  // Who answers, as far as the last look at the cluster shows.
+  function servingNow(good) {
+    const { stableRS: stable, canary } = seen?.status ?? {};
+    if (!good || !stable) return 'unknown';
+    if (stable !== good) return 'bad';
+    return canary?.weights?.canary?.weight > 0 ? 'part' : 'old';
+  }
 
   // The report also appears if something breaks off, with what is known until then.
   async function run() {
@@ -333,16 +361,16 @@ export function createReleases({
       } catch (error) {
         problems.push(error.message);
       }
-      if (restored === 'no') await takeBack(limits.restore, good);
+      if (restored === 'no') await takeBack(limits.restore, good, releases.at(-1).old);
     } catch (error) {
       problems.push(error.message);
     }
     try {
-      write(report({ version: tag, before: first, releases, problems, took: passed(), restored }));
+      write(report({ version: tag, before: first, releases, problems, took: passed(), restored, left: { isOut, serving: servingNow(releases.at(-1)?.old) } }));
     } catch (error) {
       problems.push(`no report: ${error.message}`);
     }
-    if (problems.length > 0) throw new Error(`${problems.map((problem) => safe(problem, 800)).join('. ')}. The environment stays until its hour is over. To end it sooner, run down`);
+    if (problems.length > 0) throw new Error(`${problems.map((problem) => plain(problem, 800)).join('. ')}. The environment stays until its hour is over. To end it sooner, run down`);
   }
 
   return { run, releases };
@@ -358,7 +386,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     }).run();
     console.log('RELEASES PASSED');
   } catch (error) {
-    console.log(`::error::${safe(error.message, 2000)}`);
+    console.log(`::error::${plain(error.message, 2000)}`);
     process.exitCode = 1;
   } finally {
     kubectl.close();

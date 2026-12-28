@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { parse } from 'yaml';
 import { render } from '../scripts/charts.js';
 import { read, SETTINGS } from '../scripts/check-charts.js';
 import { answersOf, createCounter, createReleases, NEEDS, placeOf, problemOfAnswers, reasonOf, RESERVED, UNTIL, WRONG } from '../scripts/releases.js';
@@ -21,8 +22,8 @@ const applications = render('applications', SETTINGS);
 // lost: the share of requests to the old version that fail during it. ready: whether the new version ever gets ready. goes: what Argo Rollouts
 // does, whatever the numbers say. analysis: replaces the answer to one question. asks: false, if Argo Rollouts asks nothing.
 // rate: requests in a second. broken: which questions of the script get no answer, and from when to when, in milliseconds.
-function pretend({ good = {}, bad = {}, rate = 4.65, broken = [], states = () => GREEN, start = {}, expires = 40 * MINUTE, tag = TAG, before = BEFORE, restores = true, image } = {}) {
-  const behaviour = { first: {}, good, bad: { errors: 1, ...bad } };
+function pretend({ good = {}, bad = {}, rate = 4.65, broken = [], states = () => GREEN, start = {}, expires = 40 * MINUTE, tag = TAG, before = BEFORE, restores = true, returns = true, comesBack = 'good', operations = () => ({}), image } = {}) {
+  const behaviour = { first: {}, other: {}, good, bad: { errors: 1, ...bad } };
   const world = { time: 0, applied: [], asked: [], logs: [], text: undefined };
   const pods = {}; // by version: how many answers of each status, and how many of them were slow
   const load = {};
@@ -57,6 +58,11 @@ function pretend({ good = {}, bad = {}, rate = 4.65, broken = [], states = () =>
     const share = app.stable === app.hash ? 1 : app.weight / 100;
     send(app.hash, rate * share, app.stable === app.hash ? 0 : errors, slow);
     send(app.stable, rate * (1 - share), lost, 0);
+    if (app.arrives && world.time >= app.arrives.at) {
+      operation = app.arrives;
+      if (app.hash === app.stable) app.seen = app.generation;
+      delete app.arrives;
+    }
     if (app.next && world.time >= app.next.at) {
       const { step } = app.next;
       const last = STEPS[step];
@@ -77,12 +83,15 @@ function pretend({ good = {}, bad = {}, rate = 4.65, broken = [], states = () =>
       }
     }
   }
+  // Operations of Argo CD have a time at which they started. Each change starts one, some seconds later. Until then, the old one is still there.
+  let operation = { startedAt: 'at first' };
   const release = (application) => {
     const { valuesObject } = application.spec.source.helm;
-    const hash = valuesObject.databaseOptions ? 'bad' : valuesObject.release ?? 'good';
+    const hash = valuesObject.databaseOptions ? 'bad' : valuesObject.release ?? (world.applied.length === 3 ? comesBack : 'good');
     app = { ...app, hash, generation: app.generation + 1, options: valuesObject.databaseOptions, image: `${IMAGE}:${valuesObject.version ?? tag}`, abort: false, message: '' };
+    app.arrives = { at: world.time + 5000, startedAt: `after change ${world.applied.length}`, hash };
     // What ran before needs no steps.
-    if (hash === app.stable) Object.assign(app, restores ? { phase: 'Healthy', weight: 0, seen: app.generation } : { phase: 'Degraded' });
+    if (hash === app.stable) Object.assign(app, restores ? { phase: 'Healthy', weight: 0 } : { phase: 'Degraded' });
     else if (states(world, hash).operationState?.phase === 'Succeeded') app.next = { step: 0, at: world.time + 40_000 };
   };
   const kubectl = (args, { input, timeout } = {}) => {
@@ -95,6 +104,14 @@ function pretend({ good = {}, bad = {}, rate = 4.65, broken = [], states = () =>
       assert.deepEqual([application.kind, application.metadata.name], ['Application', 'notes-api']);
       world.applied.push(application.spec.source.helm.valuesObject);
       release(application);
+      return '';
+    }
+    if (args[0] === 'patch') {
+      world.promoted = (world.promoted ?? 0) + 1;
+      assert.equal(command, 'patch rollouts.argoproj.io notes-api --namespace notes-api --subresource status --type merge --patch {"status":{"promoteFull":true}}');
+      assert.deepEqual([app.hash, app.stable], ['good', 'bad'], 'only for the version that has passed, and only while the bad one runs');
+      app.next = { step: STEPS.length, at: returns ? world.time + 20_000 : Infinity };
+      app.promoteFull = true;
       return '';
     }
     if (args[0] === 'logs') return `${JSON.stringify({ time: 'x', answers: Object.fromEntries(Object.entries(load).map(([status, number]) => [status, Math.round(number)])) })}\n`;
@@ -114,13 +131,14 @@ function pretend({ good = {}, bad = {}, rate = 4.65, broken = [], states = () =>
       return JSON.stringify({
         metadata: { generation: app.generation },
         spec: { strategy: { canary: { steps: STEPS } }, template: { spec: { containers: [{ image: image ?? app.image, env: app.options ? [{ name: 'PGOPTIONS', value: app.options }] : [] }] } } },
-        status: { observedGeneration: String(app.seen), currentPodHash: app.hash, stableRS: app.stable, abort: app.abort, phase: app.phase, message: app.message, canary: { weights: { canary: { weight: app.weight } } } },
+        status: { observedGeneration: String(app.seen), currentPodHash: app.hash, stableRS: app.stable, abort: app.abort, promoteFull: app.promoteFull, phase: app.phase, message: app.message, canary: { weights: { canary: { weight: app.weight } } } },
       });
     }
     if (kind === 'analysisruns.argoproj.io') return JSON.stringify({ items: runs.filter(({ hash }) => command.includes(`rollouts-pod-template-hash=${hash} `)).map(({ item }) => item) });
     if (kind === 'httproutes.gateway.networking.k8s.io') return JSON.stringify({ items: [{ spec: { rules: [{ backendRefs: [{ name: 'notes-api', weight: 100 - app.weight }, { name: 'notes-api-canary', weight: app.weight }] }] } }] });
     assert.equal(kind, 'applications.argoproj.io');
-    return JSON.stringify({ status: states(world, app.hash) });
+    const status = states(world, operation.hash ?? 'first');
+    return JSON.stringify({ status: { ...status, operationState: { ...status.operationState, startedAt: operation.startedAt, ...operations(operation, world) } } });
   };
   const { run } = createReleases({
     account: 'ACCOUNT', kubectl, expiresAt: expires === null ? undefined : new Date(START + expires).toISOString().replace('.000Z', 'Z'),
@@ -169,6 +187,10 @@ test('both versions may be the same, and the report says so', async () => {
 test('red if the bad release goes through', async () => {
   const world = await red({ bad: { errors: 0 } }, /Bad release: the bad version went through/);
   assert.equal(world.applied.length, 3, 'the wrong setting is taken back');
+  assert.equal(world.promoted, 1, 'the good version comes back without steps');
+  assert.match(world.text, /The wrong setting: taken back, and everything is healthy/);
+  assert.match(world.text, /Until it is taken back, every request about notes gets a 503/);
+  assert.ok(world.time < UNTIL.end);
   await red({ bad: { goes: 'through' } }, /Bad release: the bad version went through/);
 });
 
@@ -230,7 +252,34 @@ test('red if Argo CD cannot install the new version, for example because the mig
 
 test('red if the wrong setting cannot be taken back, and the report says so', async () => {
   const world = await red({ restores: false }, /taking the wrong setting back took too long: the app is Degraded/);
-  assert.match(world.text, /still in the cluster, or nobody could check/);
+  assert.match(world.text, /no longer in the application in Argo CD, but the app was not healthy in time.*the old version gets all requests/);
+});
+
+test('red if the bad version went through and the good one does not come back in time, and the report says what a client sees', async () => {
+  const world = await red({ bad: { errors: 0 }, returns: false }, /went through.*taking the wrong setting back took too long/);
+  assert.equal(world.promoted, 1);
+  assert.match(world.text, /no longer in the application in Argo CD, but the app was not healthy in time.*the bad version gets all requests, so every request about notes gets a 503.*down ends it/);
+  // Another version, because main has changed meanwhile, has not passed. So it does not come back at once.
+  const other = await red({ bad: { errors: 0 }, comesBack: 'other' }, /taking the wrong setting back took too long/);
+  assert.equal(other.promoted, undefined);
+  // If the change back never arrives, that is something else.
+  const refused = await red({ bad: { errors: 0 }, broken: [['apply', 8 * MINUTE]] }, /changing the application in Argo CD took too long/);
+  assert.match(refused.text, /perhaps still in the application in Argo CD.*the bad version gets all requests/);
+  const hanging = await red({ bad: { goes: 'hangs' }, broken: [['apply', 8 * MINUTE]] }, /changing the application/);
+  assert.match(hanging.text, /perhaps still in the application in Argo CD.*a part of the requests/);
+  const silent = await red({ broken: [['apply', 8 * MINUTE], ['rollouts', 6 * MINUTE + 30_000]] }, /it took too long/);
+  assert.match(silent.text, /perhaps still in the application in Argo CD/);
+});
+
+test('an operation of Argo CD that failed before the change says nothing about the change', async () => {
+  // The one of the bad release fails late, and is still what Argo CD shows when the change back begins. The next one is fine.
+  const { run, world } = pretend({ operations: ({ startedAt }, { applied }) => (startedAt === 'after change 2' && applied.length === 3 ? { phase: 'Failed', message: 'an old problem' } : { phase: 'Succeeded' }) });
+  await run();
+  assert.match(world.text, /^# Releases: green/);
+  const first = pretend({ operations: ({ startedAt }) => ({ phase: startedAt === 'at first' ? 'Failed' : 'Succeeded' }) });
+  await first.run();
+  // But the one of the change itself counts.
+  await red({ operations: ({ startedAt }) => ({ phase: startedAt === 'after change 3' ? 'Failed' : 'Succeeded', message: 'a new problem' }) }, /taking the wrong setting back: .*a new problem/);
 });
 
 test('it never runs into the last 5 minutes of the hour', async () => {
@@ -304,7 +353,13 @@ test('a state that Argo Rollouts has not looked at yet says nothing about the ne
 test('the limits fit into the job, into the sign-in, and to the steps in the chart', () => {
   const workflow = readFileSync(new URL('../.github/workflows/environment-job.yml', import.meta.url), 'utf8');
   const [, job] = /^ {2}releases:[^]*?timeout-minutes: (\d+)/m.exec(workflow);
-  assert.ok(UNTIL.end + 2 * MINUTE <= Number(job) * MINUTE);
+  // Also if every step before the script uses all its time.
+  const { steps } = parse(workflow).jobs.releases;
+  const [script, ...earlier] = steps.toReversed();
+  assert.equal(script.run, 'node scripts/releases.js');
+  assert.ok(earlier.length === 3 && earlier.every((step) => step['timeout-minutes'] > 0), 'every step has a limit, so a late start does not delay "wait"');
+  assert.ok(earlier.reduce((all, step) => all + step['timeout-minutes'], 0) * MINUTE + UNTIL.end <= Number(job) * MINUTE);
+  assert.ok(earlier.reduce((all, step) => all + step['timeout-minutes'], 0) * MINUTE < RESERVED);
   assert.ok(UNTIL.good < UNTIL.bad && UNTIL.bad < UNTIL.restore && UNTIL.restore < UNTIL.end);
   const pauses = STEPS.filter(({ pause }) => pause).map(({ pause: { duration } }) => Number(/^(\d+)m$/.exec(duration)[1]) * MINUTE);
   assert.deepEqual(pauses, [2 * MINUTE, 2 * MINUTE]);

@@ -404,6 +404,20 @@ test('the log contains no password, and no line that GitHub takes for a command'
   assert.equal(safe(undefined), '');
 });
 
+test('addresses disappear before a text is cut, and times and versions stay', () => {
+  const hosts = ['203.0.113.7', '203.0.113.7:443', '2600:1f16:abc:1::7', '::ffff:203.0.113.7', 'fe80:1:2:3:4:5:6:7', 'A1B2C3.gr7.us-east-2.eks.amazonaws.com', 'https://A1B2C3.gr7.us-east-2.eks.amazonaws.com:443/api', 'notes-api.a1b2c3.us-east-2.rds.amazonaws.com', 'ip-10-0-1-23.us-east-2.compute.internal'];
+  for (const host of hosts) {
+    const text = `dial tcp ${host}: i/o timeout`;
+    assert.match(safe(text), /^dial tcp \(an address[^)]*\)[^ ]* i\/o timeout$/, host);
+    // Cut anywhere, no part of it is left.
+    for (let length = 1; length <= text.length; length += 1) assert.doesNotMatch(safe(text, length), /203|113|1f16|ffff|fe80|A1B2|a1b2|gr7|10-0/, `${host} ${length}`);
+    for (const before of [380, 390, 395, 399]) assert.doesNotMatch(safe(`${'x'.repeat(before)} ${host}`), /203|2600|1f16|fe80|A1B|a1b|ip-/, `${host} after ${before}`);
+  }
+  // Kubernetes or kubectl has cut it already, after the region.
+  assert.doesNotMatch(safe('no answer from https://A1B2C3.gr7.us-east-2.eks.amaz'), /A1B2C3/);
+  for (const text of ['it took 9:00 of 14:30', 'at 2026-01-31T12:10:05Z', 'v3.13.7, 1.36.8 and 0.18.0', '12:10:05', 'us-east-2', 'result[0] <= 0.05', 'group/kind:notes-api/database']) assert.equal(safe(text), text);
+});
+
 test('private values disappear before a text is cut, so that no part of them is left', () => {
   const account = '1234'.repeat(3);
   const env = { AWS_ACCOUNT_ID: account, TF_VAR_reader_arn: `arn:aws:iam::${account}:role/some/path/a-human` };

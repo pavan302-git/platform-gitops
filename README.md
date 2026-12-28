@@ -101,8 +101,11 @@ Argo CD and the gateway, but no secrets, and you cannot change anything. Without
    or the test of `deploy` fails.
 2. In `cluster/notes-api/version.yaml`, copy the old `version` to `before`, and write the new id into `version`. Do it in a pull request, and merge it. Then start `up`.
 
-The registry keeps only the 10 newest images, so an old `before` can be gone. If an environment exists already, Argo CD notices a change on
-`main` by itself after some minutes: first the migrations run, then the new version gets 10 percent of the requests, 50, and all. If the
+The registry keeps only the 10 newest images, so an old `before` can be gone.
+
+**A change while an environment exists** is also a release in steps, but only once the job `releases` has started its good release. Until then, Argo CD
+keeps the version `before`, whatever `main` says. If `deploy` is red, or `releases` ends before its good release, it stays like that until the
+hour is over. Do not change it while `releases` runs: the job then sees another version and is red. Afterwards, Argo CD notices a change on `main` by itself after some minutes: first the migrations run, then the new version gets 10 percent of the requests, 50, and all. If the
 migrations fail or the numbers are bad, the old version goes on running. **Going back does not undo the migrations,** so they must work with both versions.
 
 ## Use the environment
@@ -133,7 +136,7 @@ than 10 minutes longer than 1 hour.
 
 - **Installing, 3 and a half minutes:** measured before Prometheus and Argo Rollouts were part of it, so it can take longer now. `deploy` stops
   after 18, and GitHub after 20.
-- **The two releases, about 11 minutes:** an estimate, not measured yet. The script stops after 18, and GitHub after 20. They also never run into
+- **The two releases, about 11 minutes:** an estimate, not measured yet. The script stops after 17, and GitHub after 20. They also never run into
   the last 5 minutes of the hour. About 30 minutes should be left for you.
 - **Creating, 12 minutes:** the cluster 8, then the nodes 2 and a half. The database takes 5, at the same time as the cluster.
 - **Removing, 12 minutes:** the nodes 8, then the cluster 2 and a half. The database takes 2, at the same time as the nodes.
@@ -246,13 +249,22 @@ start it again.
   - **"took too long":** the message names what was still missing. If nothing explains it, run `down` and `up` once more.
 - **`releases` is red:** the report on the page of the run says why. The environment stays until its hour is over. To try again, run `down`, and
   then `up`.
-  - **"Good release: stopped ...":** your version had too many errors or was too slow, or it did not get ready. The old one goes on running.
+  - **"Good release: stopped ...":** your version had too many errors or was too slow. The old one goes on running.
     Correct it in `notes-api`, and choose the new version. If the numbers are only just over a limit, it can be chance: try once more.
-  - **"the bad version went through":** the most important alarm. Nothing would stop a bad version of yours either. Compare the answers of
+  - **"it was not stopped by a question to Prometheus. Argo Rollouts says: ...":** the new version did not get ready within 3 minutes, so nothing
+    was measured. Look at its pods in `notes-api`, or run `up` again and look at once. The old version goes on running.
+  - **"it went through with ... good analyses, not 2":** the version runs, but Prometheus was not asked twice. The steps in
+    `cluster/notes-api/templates/app.yaml` are not what they should be, or Argo Rollouts saw nothing new.
+  - **"the bad version went through":** the most important alarm. Nothing would stop a bad version of yours either. From then on, **every request
+    about notes gets a 503**, until the job brings the good version back, about 2 minutes later. Compare the answers of
     Prometheus in the report with the limits, and correct `cluster/notes-api/templates/analysis.yaml` before you release anything.
   - **"stopped, but not because of its numbers":** it was stopped, but the test proves nothing. The text after it says why.
   - **"too few requests":** the program `load` sends too little, or most of its requests get a 429. Look at its pod in the namespace `notes-api`.
-  - **"Prometheus gave no usable answer" or "the first measurement took too long":** look at the pod in the namespace `prometheus`.
+  - **"Prometheus gave no usable answer" or "the answers of Prometheus took too long":** look at the pod in the namespace `prometheus`.
+  - **"the first measurement took too long" or "the last measurement took too long":** the reason follows. Prometheus, the pod `load` in `notes-api`,
+    or the cluster itself did not answer. Without both measurements, nobody could say what the release has changed.
+  - **"nobody knows how many requests failed":** the same reasons. The release may have been fine, but that is not proven.
+  - **"the app before the release took too long":** the version that already ran was not healthy, so no release started. Look at the pods in `notes-api`.
   - **"too many requests failed":** requests were lost although the version was fine or was already stopped. Look at the warnings of the
     pods in `notes-api` and `envoy-gateway-system`.
   - **"it took too long":** the last state is in the message. "waiting" means that Argo CD has not installed the version, "running" that Argo Rollouts
@@ -260,8 +272,16 @@ start it again.
   - **"Argo CD could not install it":** often the migrations failed. The old version goes on running.
   - **"nearly over":** creating and installing took so long that there was no time for a release. Nothing is wrong with the version.
   - **"another version was released":** `main` changed while `up` was running.
-  - **"The wrong setting: still in the cluster":** the old version answers, but the application in Argo CD has the setting until the hour is over. It
+  - **"The wrong setting: ..." is not "taken back":** the report says what the script saw last. The workflow `down` ends each of these. The setting
     is not in git, so the next `up` starts without it.
+    - **"perhaps still in the application in Argo CD":** the change back did not arrive, so the setting can stay until the hour is over.
+    - **"no longer in the application in Argo CD, but the app was not healthy in time":** the good version may still come back by itself.
+    - **"the old version gets all requests":** clients notice nothing.
+    - **"the bad version still gets a part of the requests":** those requests get a 503.
+    - **"the bad version gets all requests":** every request about notes gets a 503.
+    - **"nobody knows which version answers":** the cluster gave no answer. Run `down`.
+  - **There is no report:** somebody cancelled the job, or GitHub stopped it. Then nobody took the wrong setting back either, if the bad release had
+    already started: everything from the list above is possible. Run `down`.
 - **`verify-environment` is red with "the app or the gateway is not ready":** `deploy` or `releases` still runs, or one failed. "a release runs" is
   normal in the meantime, and "notes-api is ... Degraded" after a version was stopped. The run of `up` says why.
 - **"terraform apply took too long":** AWS needed more than 25 minutes. `up` stopped to have time for the removal. Try again.

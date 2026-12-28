@@ -5,17 +5,21 @@ import { safe } from './deploy.js';
 const MISSING = 'missing';
 const POINTS = 24; // more would not be readable in a chart
 
-// A text from the cluster: like in the log, and without addresses in AWS. Then every sign that Markdown or HTML could use is made harmless.
+// A text from the cluster, for the log and the report: everything private goes before it is cut. safe() has made ": :" of "::".
+export const plain = (text, length = 400) => safe(text, Infinity).replace(/\barn:aws[\w-]*:(?:\S| (?=:))+/g, '(an address in AWS)').slice(0, length);
+
+// For the report, every sign that Markdown or HTML could use is made harmless too.
 export function clean(text, length = 300) {
-  return safe(text, 20_000).replace(/arn:aws[\w-]*:\S+/g, '(an address in AWS)').replace(/[\w.*/:@-]+\.amazonaws\.com[\w.:/@-]*/g, '(an address in AWS)')
-    .slice(0, length).replace(/[^\p{L}\p{N}\s.,:;()'"=/+%-]/gu, (sign) => `\\${sign}`);
+  return plain(text, length).replace(/[^\p{L}\p{N}\s.,:;()'"=/+%-]/gu, (sign) => `\\${sign}`);
 }
 
 const isNumber = (value) => typeof value === 'number' && Number.isFinite(value);
 const sum = (values) => values.reduce((all, each) => all + each, 0);
-export const percent = (share) => (isNumber(share) ? `${Math.round(share * 1000) / 10} %` : MISSING);
+// digits: how many after the point.
+const rounded = (value, digits) => Number(value.toFixed(digits));
+export const percent = (share, digits = 1) => (isNumber(share) ? `${rounded(share * 100, digits)} %` : MISSING);
 const count = (value) => (isNumber(value) ? String(value) : MISSING);
-const milliseconds = (seconds) => (isNumber(seconds) ? `${Math.max(1, Math.round(seconds * 1000))} ms` : MISSING);
+const milliseconds = (seconds, digits = 0) => (isNumber(seconds) ? `${Math.max(1, rounded(seconds * 1000, digits))} ms` : MISSING);
 const duration = (time) => (isNumber(time) ? `${Math.floor(time / 60_000)}:${String(Math.floor(time / 1000) % 60).padStart(2, '0')}` : MISSING);
 const table = (head, rows) => [head, head.map(() => '---'), ...rows].map((row) => `| ${row.join(' | ')} |`).join('\n');
 
@@ -78,11 +82,18 @@ function stepTable(release) {
 const QUESTIONS = {
   requests: ['Requests to the new version', count, 'at least'], errors: ['Share of answers with 5xx', percent, 'at most'], slowest: ['95 % faster than', milliseconds, 'at most'],
 };
-export const showValue = (name, value) => (QUESTIONS[name]?.[1] ?? count)(value);
+export const showValue = (name, value, digits) => (QUESTIONS[name]?.[1] ?? count)(value, digits);
+// Beside its limit, a number gets as many digits as it needs to look different from it.
+export function showBeside(name, value, limit) {
+  if (!isNumber(value) || !isNumber(limit) || value === limit) return showValue(name, value);
+  let shown = showValue(name, value);
+  for (let digits = 1; digits <= 9 && shown === showValue(name, limit); digits += 1) shown = showValue(name, value, digits);
+  return shown;
+}
 export const showLimit = (name, limit) => (isNumber(limit) ? `${QUESTIONS[name]?.[2] ?? ''} ${showValue(name, limit)}`.trim() : MISSING);
 
 const questionTable = ({ analyses }) => table(['After', 'Question to Prometheus', 'Answer', 'Limit', 'Good'], analyses.flatMap(({ step, results }) => results.map(({ name, value, limit, phase }) => [
-  isNumber(step) ? `${step} %` : MISSING, QUESTIONS[name]?.[0] ?? clean(name, 60), showValue(name, value), showLimit(name, limit), phase === 'Successful' ? 'yes' : `**no** (${clean(phase ?? MISSING, 40)})`,
+  isNumber(step) ? `${step} %` : MISSING, QUESTIONS[name]?.[0] ?? clean(name, 60), showBeside(name, value, limit), showLimit(name, limit), phase === 'Successful' ? 'yes' : `**no** (${clean(phase ?? MISSING, 40)})`,
 ])));
 
 // bars: the new version. line: what to compare it with. A point without both is left out, and the text says how many.
@@ -118,7 +129,7 @@ function section(release, index) {
     `## ${index + 1}. ${title}: ${outcome}`,
     `**${isRight ? 'As it should be' : 'Not as it should be'}.** ${clean(reason, 600)}.`,
     ...(samples.length > 0 ? [
-      `Requests that failed${answers?.what ? ` ${answers.what}` : ''}: ${count(answers?.failed)} of ${count(answers?.total)}, so ${percent(answers?.share)}. The limit is ${percent(answers?.limit)}.`,
+      `Requests that failed${answers?.what ? ` ${answers.what}` : ''}: ${count(answers?.failed)} of ${count(answers?.total)}, so ${showBeside('errors', answers?.share, answers?.limit)}. The limit is ${percent(answers?.limit)}.`,
       stepTable(release),
       analyses.length > 0 ? questionTable(release) : `Questions to Prometheus: ${MISSING}. None was asked, or the cluster did not say.`,
       charts(release),
@@ -126,15 +137,25 @@ function section(release, index) {
   ].join('\n\n');
 }
 
+const SEEN = {
+  old: 'the old version gets all requests',
+  part: 'the bad version still gets a part of the requests, and those about notes get a 503',
+  bad: 'the bad version gets all requests, so every request about notes gets a 503',
+  unknown: 'nobody knows which version answers',
+};
+const notRestored = ({ isOut = false, serving = 'unknown' } = {}) => `${isOut
+  ? '**no longer in the application in Argo CD, but the app was not healthy in time**' : '**perhaps still in the application in Argo CD**, because nothing confirmed the change back'}. When the script looked last: ${SEEN[serving]}. The workflow down ends it`;
+
 // releases: what scripts/releases.js has measured, in their order. problems: why the job is red. Empty means green.
-export function report({ version, before, releases, problems, took, restored }) {
+// left: only if the wrong setting could not be taken back. isOut: the change back has arrived in Argo CD. serving: who answers.
+export function report({ version, before, releases, problems, took, restored, left }) {
   return [
     `# Releases: ${problems.length === 0 ? 'green' : 'red'}`,
     problems.length === 0 ? 'The good release went through, and the bad one was stopped because of its numbers.' : problems.map((problem) => `- ${clean(problem, 600)}`).join('\n'),
     table(['', 'Version'], [['Before', clean(before ?? MISSING, 40)], ['Released', clean(version ?? MISSING, 40)]]),
     ...(version && version === before ? ['Both are the same, so the good release brought nothing new. It only shows that a release works.'] : []),
     ...releases.map(section),
-    `The wrong setting: ${{ yes: 'taken back, and everything is healthy', no: '**still in the cluster, or nobody could check**', unused: 'never used' }[restored]}. All of this took ${duration(took)} minutes.`,
+    `The wrong setting: ${{ yes: 'taken back, and everything is healthy', no: notRestored(left), unused: 'never used' }[restored]}. All of this took ${duration(took)} minutes.`,
     'Requests over the rate limit (429) count for no version. The failed requests come from the program in the cluster that sends them, everything else from Prometheus.',
     '',
   ].join('\n\n');

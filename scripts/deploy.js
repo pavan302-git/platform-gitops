@@ -44,10 +44,20 @@ function hide(text, env) {
   return hidden;
 }
 
+// Addresses: names in AWS, also if somebody has cut them after the region, names of nodes, and IPv6 and IPv4. A time such as 12:10:05 is none.
+const ADDRESSES = [
+  /(?<![\w.*/:@-])[\w.*/:@-]+\.(?:amazonaws\.com|[a-z]{2}-[a-z]+-\d\b)[\w.:/@-]*/g,
+  /\bip(?:-\d{1,3}){4}[\w.-]*/g,
+  /(?<![\w:])(?:[\da-f]{1,4}:){7}[\da-f]{1,4}(?!\w|:\w)/gi,
+  /(?<![\w:])(?=[\d:]*[\da-f])(?:[\da-f]{1,4}(?::[\da-f]{1,4}){0,6})?::(?:(?:[\da-f]{1,4}:){0,6}(?:(?:\d{1,3}\.){3}\d{1,3}|[\da-f]{1,4}))?(?!\w|:\w)/gi,
+  /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)(?::\d+)?/g,
+];
+const withoutAddresses = (text) => ADDRESSES.reduce((rest, each) => rest.replace(each, (found) => (/:$/.test(found) && !/::$/.test(found) ? '(an address):' : '(an address)')), text);
+
 // One line for the public log. Messages come from the cluster: a line in them must not become a command for GitHub, and
-// an address of a database could have a password in it.
+// an address of a database could have a password in it. Everything private goes before the text is cut.
 export function safe(text, length = 400, env = process.env) {
-  return hide(String(text ?? ''), env).replace(/\b(\w+:\/\/)[^\s/@]*@/g, '$1***@').replace(/[\p{Cc}\s]+/gu, ' ').replaceAll('::', ': :').replaceAll('##[', '## [').trim().slice(0, length);
+  return withoutAddresses(hide(String(text ?? ''), env).replace(/\b(\w+:\/\/)[^\s/@]*@/g, '$1***@')).replace(/[\p{Cc}\s]+/gu, ' ').replaceAll('::', ': :').replaceAll('##[', '## [').trim().slice(0, length);
 }
 
 // kubectl first repeats the same problem several times, and says it for people at the end.
