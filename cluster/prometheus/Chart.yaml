@@ -1,0 +1,5 @@
+# Measures the versions of notes-api, so that Argo Rollouts can compare them. Our own chart, because the one of the community has much more than
+# we need. The image is the long-term version 3.13. .github/tools/Dockerfile has the same one, for the tests.
+apiVersion: v2
+name: prometheus
+version: 0.0.0
