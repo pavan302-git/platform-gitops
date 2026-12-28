@@ -750,6 +750,29 @@ test('down waits while AWS still works on something, and then removes again', as
   }
 });
 
+// After the drill that ends a node: AWS has not replaced it yet, or its replacement is just starting.
+test('down and remove-expired work with two nodes, and with one that is just starting', async () => {
+  const [first, second, third] = related().nodes;
+  for (const nodes of [[first, second], [first, second, { ...third, State: { Name: 'pending' } }], [first, second, { ...third, State: { Name: 'shutting-down' } }]]) {
+    for (const [operation, time] of [['down', LATER], ['remove-expired', EARLIER]]) {
+      const before = { resources: inAws(time), state: inState(time), left: { ...related(), nodes } };
+      const { environment, world, ran } = pretend(before);
+      await (operation === 'down' ? environment.down() : environment.removeExpired());
+      assert.deepEqual(ran(), ['destroy'], operation);
+      assert.deepEqual(world.left.nodes, [], operation);
+      // The last machine is still in the list a moment longer, and with it the network.
+      let rounds = 0;
+      const late = pretend({
+        ...before,
+        destroy(_, all) { Object.assign(all, { resources: inAws(time, network.filter(({ type }) => type === 'vpc')), state: EMPTY_STATE, left: { ...nothingRelated(), nodes: nodes.slice(-1) } }); return 0; },
+        onSleep(all) { rounds += 1; if (rounds === 2) Object.assign(all, { resources: [], left: nothingRelated() }); },
+      });
+      await (operation === 'down' ? late.environment.down() : late.environment.removeExpired());
+      assert.equal(rounds, 2, operation);
+    }
+  }
+});
+
 test('down stops waiting before its sign-in ends, and is red', async () => {
   let time = 0;
   const { environment, ran } = pretend({
