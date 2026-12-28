@@ -105,8 +105,9 @@ The registry keeps only the 10 newest images, so an old `before` can be gone.
 
 **A change while an environment exists** is also a release in steps, but only once the job `releases` has started its good release. Until then, Argo CD
 keeps the version `before`, whatever `main` says. If `deploy` is red, or `releases` ends before its good release, it stays like that until the
-hour is over. Do not change it while `releases` runs: the job then sees another version and is red. Afterwards, Argo CD notices a change on `main` by itself after some minutes: first the migrations run, then the new version gets 10 percent of the requests, 50, and all. If the
-migrations fail or the numbers are bad, the old version goes on running. **Going back does not undo the migrations,** so they must work with both versions.
+hour is over. Do not change it while `releases` runs: the job then sees another version and is red.
+Afterwards, Argo CD notices a change on `main` by itself after some minutes: first the migrations run, then the new version gets 10 percent of
+the requests, 50, and all. If the migrations fail or the numbers are bad, the old version goes on running. **Going back does not undo the migrations,** so they must work with both versions.
 
 ## Use the environment
 
