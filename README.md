@@ -125,7 +125,8 @@ than 10 minutes longer than 1 hour.
 
 **How long it takes.** Measured in the first complete run. AWS can be slower or faster. The whole run took 1 hour and 14 minutes.
 
-- **Installing, 5 to 8 minutes:** an estimate, not measured yet. `deploy` stops after 18, and GitHub after 20.
+- **Installing, 3 and a half minutes:** measured before Prometheus and Argo Rollouts were part of it, so it can take longer now. `deploy` stops
+  after 18, and GitHub after 20.
 - **Creating, 12 minutes:** the cluster 8, then the nodes 2 and a half. The database takes 5, at the same time as the cluster.
 - **Removing, 12 minutes:** the nodes 8, then the cluster 2 and a half. The database takes 2, at the same time as the nodes.
 

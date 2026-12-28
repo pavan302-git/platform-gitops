@@ -862,6 +862,30 @@ test('down that never learns whether AWS is done ends in time, and still says wh
   assert.ok(time < UNTIL.questions);
 });
 
+test('a leftover secret that could not be checked says so, and one that was checked does not', async () => {
+  const left = { ...nothingRelated(), secrets: ['rds!db-ours'] };
+  await assert.rejects(pretend({ left, broken: 'describe-secret' }).environment.down(), /AWS still has: secret rds!db-ours \(could not be checked\)\. could not check.*AccessDenied/);
+  await assert.rejects(pretend({ left }).environment.down(), /AWS still has: secret rds!db-ours\. /);
+});
+
+test('deciding and removing together fit into the job, also when AWS is as slow as it can be', async () => {
+  const workflow = readFileSync(new URL('../.github/workflows/environment-job.yml', import.meta.url), 'utf8');
+  const [, job] = /^ {2}run:[^]*?timeout-minutes: (\d+)/m.exec(workflow);
+  let time = 0;
+  let started;
+  const { environment, world, ran } = pretend({
+    resources: inAws(EARLIER), state: inState(EARLIER), clock: () => time, onSleep(_, duration) { time += duration; },
+    destroy() { started ??= time; time = UNTIL.destroy; return 0; }, // it uses all its time, and everything is still there
+  });
+  world.onAsk = () => { time += 120_000; }; // the longest that one question can take
+  await assert.rejects(environment.removeExpired(), /AWS still has/);
+  assert.deepEqual(ran(), ['destroy']);
+  // Deciding 5 minutes and its last answer 2, remembering the disks 2 and its last answer 2.
+  assert.ok(started <= 11 * 60_000, `${started}`);
+  assert.ok(UNTIL.destroy - started >= 2 * 12 * 60_000, 'removing took 12 minutes, so it has twice that');
+  assert.ok(time <= UNTIL.questions + 120_000 && time <= (job - 2) * 60_000, `${time}`);
+});
+
 test('the last questions end in time, whatever AWS does, and the message says what is known', async () => {
   // seconds: how long each question takes. start: when Terraform ends.
   for (const [seconds, start, rounds] of [[1, UNTIL.destroy, 6], [2, UNTIL.destroy, 3], [5, UNTIL.destroy, 1], [120, UNTIL.destroy, 1], [1, 0, 6]]) {

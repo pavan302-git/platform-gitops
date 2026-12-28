@@ -300,15 +300,16 @@ export function createEnvironment({
     add('db-backup', (attempt(() => unlessNone('DBInstanceAutomatedBackupNotFound', () =>
       ask('rds', 'describe-db-instance-automated-backups', 'DBInstanceAutomatedBackups', ...ofDatabase))) ?? []).map((each) => each.DbiResourceId));
 
-    add('secret', attempt(() => ask('secretsmanager', 'list-secrets', 'SecretList')).filter(({ Name, Tags = [] }) => {
+    attempt(() => ask('secretsmanager', 'list-secrets', 'SecretList')).filter(({ Name, Tags = [] }) => {
       const owner = Tags.find(({ Key }) => Key === 'aws:rds:primaryDBInstanceArn')?.Value;
       return Name.startsWith('rds!db-') && (owner === undefined || owner.endsWith(`:db:${NAME}`));
-    }).filter(({ ARN }) => {
+    }).forEach(({ ARN, Name: id }) => {
       // The list can be 5 minutes old, so ask for the secret itself.
-      // Without an answer, it counts as left.
-      const secret = attempt(() => unlessNone('ResourceNotFoundException', () => aws('secretsmanager', 'describe-secret', '--secret-id', ARN)), {});
-      return secret && !secret.DeletedDate;
-    }).map(({ Name }) => Name));
+      // Without an answer, it counts as left, and the message says so.
+      const secret = attempt(() => unlessNone('ResourceNotFoundException', () => aws('secretsmanager', 'describe-secret', '--secret-id', ARN)), null);
+      if (secret === undefined || secret?.DeletedDate) return;
+      found.push({ type: 'secret', id, canHaveTags: false, ...(secret === null && { status: 'could not be checked' }) });
+    });
     return found;
   }
 
@@ -373,7 +374,8 @@ export function createEnvironment({
   // Terraform deletes several things at once and can run for minutes after AWS refused one of them. So it tries again also
   // if AWS is not working on anything any more. But a lock or a missing right does not go away: after 3 such tries in a row it stops.
   async function destroy() {
-    for (let tries = 1; ; tries += 1) {
+    let failures = 0; // in a row, while AWS was not working on anything
+    for (;;) {
       let problem;
       try {
         // The time plays no role here, but Terraform wants a value.
@@ -384,15 +386,15 @@ export function createEnvironment({
         log(problem);
       }
       let busy = readBusy();
-      if (busy.length > 0) tries = 0;
-      if (tries === TRIES) return `${problem}. It failed ${TRIES} times, although AWS was not working on anything`;
+      failures = busy.length > 0 ? 0 : failures + 1;
+      if (failures === TRIES) return `${problem}. It failed ${TRIES} times, although AWS was not working on anything`;
       do {
         if (clock() + 30_000 >= UNTIL.destroy) {
           return busy.length > 0 ? `${problem}. ${explainBusy(busy)}` : problem;
         }
         await sleep(30_000);
         busy = readBusy();
-        if (busy.length > 0) tries = 0;
+        if (busy.length > 0) failures = 0;
       } while (busy.length > 0);
     }
   }
