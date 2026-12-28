@@ -21,7 +21,7 @@ const NAME = 'notes-api';
 export const UNTIL = { good: 8 * MINUTE + 30_000, bad: 13 * MINUTE + 30_000, restore: 16 * MINUTE, end: 17 * MINUTE };
 export const NEEDS = { good: 6 * MINUTE, incident: 10_000, bad: 4 * MINUTE }; // with less time left, a part does not start
 // How long the check of the incident may take, and how much earlier than the latest start of the bad release it must be over: opening the tunnel
-// can take 10 seconds longer than its limit, and closing it 30.
+// can take about 11 seconds longer than its limit (a pause of 1 and a request of 10), and closing it 30.
 export const INCIDENT = { longest: 2 * MINUTE, before: 45_000 };
 const SKEW = 5 * MINUTE; // the clocks of the app and of this machine differ by less
 export const RESERVED = 5 * MINUTE; // the end of the hour belongs to the removal

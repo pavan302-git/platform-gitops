@@ -308,7 +308,8 @@ start it again.
     Correct it in `notes-api`, and choose the new version. If the numbers are only just over a limit, it can be chance: try once more.
   - **"The incident: ... failed":** the version went through, but one step of the check failed. The name of the step and the reason follow. No request is
     sent twice, so one lost answer is enough, and the incident may be stored all the same. It disappears with the environment.
-    - **"the answer was 404":** with `not_found`, `version` is too old and knows no incidents. Without any text, the gateway does not pass them on:
+    - **"the answer was 404":** with `not_found` at "creating it", `version` is too old and knows no incidents. With `not_found` at a later step, the app does
+      not find the incident that it has just created: correct that in `notes-api`. Without any text, the gateway does not pass them on:
       look at `cluster/notes-api/templates/gateway.yaml`.
     - **"the answer was 503":** the database did not answer, or the two tables are missing. Look at the pods in `notes-api`.
     - **"... is ..., not ...":** the app answered something else than what was sent. Correct it in `notes-api`.

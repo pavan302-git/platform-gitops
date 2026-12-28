@@ -531,6 +531,6 @@ test('the limits fit into the job, into the sign-in, and to the steps in the cha
   assert.deepEqual(pauses, [2 * MINUTE, 2 * MINUTE]);
   assert.ok(NEEDS.good >= pauses[0] + pauses[1] + 90_000 && NEEDS.bad >= pauses[0] + 90_000);
   assert.ok(UNTIL.bad - UNTIL.good >= NEEDS.bad && UNTIL.restore - UNTIL.bad >= 2 * MINUTE);
-  // After the latest end of the good release, the incident still has its time, and then the bad one. 10 seconds for a last request, 30 to close.
-  assert.ok(UNTIL.good + NEEDS.incident + INCIDENT.before + NEEDS.bad <= UNTIL.bad && INCIDENT.before >= 40_000);
+  // After the latest end of the good release, the incident still has its time, and then the bad one. 11 seconds for a last try to open the tunnel, 30 to close it.
+  assert.ok(UNTIL.good + NEEDS.incident + INCIDENT.before + NEEDS.bad <= UNTIL.bad && INCIDENT.before >= 41_000);
 });
