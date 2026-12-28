@@ -51,7 +51,8 @@ spec:
     numRetries: 2
     retryOn: { triggers: [connect-failure] }
   healthCheck:
-    # If fewer than 30 percent of the copies are healthy, Envoy uses all of them again. So without the database, the app itself answers.
+    # If fewer than 30 percent of the copies are healthy, Envoy uses all of them again. So without the database, the app itself answers with
+    # 503 for the first seconds. Then Kubernetes also calls all copies not ready, Envoy gets none any more, and answers with 503 itself.
     panicThreshold: 30
     active:
       type: HTTP
