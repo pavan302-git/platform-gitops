@@ -6,7 +6,8 @@ Where [notes-api](https://github.com/pavan302-git/notes-api) runs. It has two pa
   a place for the state of Terraform, and an email before costs surprise us. It costs cents per month, and
   nothing in it is paid by the hour.
 - **An environment that removes itself.** An EKS cluster with three nodes and a Postgres database, for 1 hour. In the
-  cluster, Argo CD installs notes-api and a gateway from this repository. Then two releases show that a bad version is taken back. It costs about 27 cents per hour.
+  cluster, Argo CD installs notes-api and a gateway from this repository. Then two releases show that a bad version is taken back. If you want, `drills` then breaks
+  three things on purpose and measures what a client notices. It costs about 27 cents per hour.
 
 `aws/foundation.yaml` describes the foundation. **You** create and update it, in the AWS console. GitHub
 has no right to change it, so no workflow can give itself more rights. The reasons are in
@@ -17,7 +18,7 @@ has no right to change it, so no workflow can give itself more rights. The reaso
 |---|---|---|
 | `notes-api-publish` | Only the workflow file `publish-job.yml` on `main` of `notes-api` | Upload images to the registry repository `notes-api` |
 | `notes-api-check` | Workflows on `main` of `platform-gitops` | Read what `check-foundation` and `verify-environment` check, and in the cluster the same as you: no secrets. It sees all networks, machines and databases in the account, because AWS cannot limit that |
-| `notes-api-environment` | Only the workflow file `environment-job.yml` on `main` of `platform-gitops` | Create the network, the cluster and the database with our tags, and change or delete only what has `layer=temporary`. Hand over the three roles below to EKS. It is administrator of the cluster. It cannot create or change a role, or change the foundation. AWS does not let it read the password of the database, but an administrator of the cluster can find it there |
+| `notes-api-environment` | Only the workflow file `environment-job.yml` on `main` of `platform-gitops` | Create the network, the cluster and the database with our tags, and change or delete only what has `layer=temporary`. For `drills`: restart that database, and end a node of our cluster. Hand over the three roles below to EKS. It is administrator of the cluster. It cannot create or change a role, or change the foundation. AWS does not let it read the password of the database, but an administrator of the cluster can find it there |
 | `notes-api-cluster` | Only the service EKS | What AWS defines for a cluster |
 | `notes-api-node` | Only machines in EC2: the nodes | Join the cluster, set up its network, download images |
 | `notes-api-secrets` | Only the program External Secrets in our cluster | Read the passwords that RDS makes, nothing else |
@@ -93,8 +94,8 @@ Argo CD and the gateway, but no secrets, and you cannot change anything. Without
 
 - **`version`:** the one that you want. `up` releases it in steps.
 - **`before`:** the one that `up` installs first. Normally the value that `version` had until now.
-- **Both can be the same.** The releases still happen, and the report says so. The first time they must be the same: `before` also needs
-  the setting `RATE_LIMIT_MAX` of ticket 016, and no older image has it. Without it, the test of `deploy` fails.
+- **Both can be the same.** The releases still happen, and the report says so. But `before` also needs
+  the setting `RATE_LIMIT_MAX` of ticket 016, so it cannot be older than `5f0d232`. Without it, the test of `deploy` fails.
 
 1. In `notes-api`, open Actions, the newest green run of `verify` on `main`, and its job `publish`: it uploaded the image. Or open ECR
    in the AWS console, in us-east-2, the repository `notes-api`: the tag of the image is the commit id. It must contain ticket 016,
@@ -126,6 +127,7 @@ Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 |---|---|
 | `up` | Creates the environment for **1 hour**, checks it, installs notes-api, releases it twice, waits, and removes it. The hour starts before creating, which takes about 12 minutes. If creating or checking fails, it removes what it created and stays red. If only installing or a release fails, the environment stays, so that you can look at it. It refuses if anything exists already, or if one of the two versions has no image, so running it again never extends the time |
 | `verify-environment` | Checks that the cluster, all three nodes and the database are ready and closed, compares AWS with what should exist, and checks that notes-api, the gateway, Prometheus and Argo Rollouts are ready. During a release it is red, and says so. It only reads, and cannot connect to the database |
+| `drills` | Only if you want it: breaks three things in a running environment, one after the other, and writes a report. See "Break it on purpose". It never creates or removes the environment, and never makes the hour longer |
 | `down` | Removes everything, then asks AWS whether anything is left. Green means that nothing is. It takes about 12 minutes. It stops trying after 43, or earlier if trying again does not help |
 | `remove-expired` | The backup, scheduled every 30 minutes. Removes the environment when its hour is over |
 
@@ -174,6 +176,39 @@ Open the run of `up` and its page Summary. The report is below the jobs. It also
 - **The charts:** bars are the new version. The line is what the gateway was told, or the old version.
 - **"missing"** means that nobody could measure it. It never means 0.
 
+### Break it on purpose
+
+The workflow `drills` causes three real failures. The program `load` in the cluster sends 4 to 5 requests in a second meanwhile.
+
+| Drill | What happens | Requests may fail for | Everything healthy within |
+|---|---|---|---|
+| A copy of the app is killed | It gets no time to finish anything | 10 seconds | 2 minutes |
+| The database restarts | Through AWS. No copy of the app may restart, and a note from before must still be there | 2 minutes | no goal, it waits up to 4 minutes |
+| A node is ended | AWS ends the machine, without an orderly shutdown. It holds one of the two copies of the gateway and of the app | 1 minute | 8 minutes |
+
+The limits are goals, not measurements. If a run misses one, that is a result: decide whether the app gets better or the goal changes.
+
+1. **Once, before the first time:** update the stack, see "To the template with the drills" below.
+2. Start `up`, and wait until its job `releases` is **green**.
+3. Within about 10 minutes, open Actions, `drills`, Run workflow, on `main`. All three should take 10 to 15 minutes, an estimate, and 20 at most.
+   It ends at least 5 minutes before the hour is over. If the time is too short for all three, the log says so before the first one.
+4. Read the report on the page Summary of that run. It also appears if the job is red.
+5. Run `verify-environment` afterwards, if you want. **While `drills` runs it can be red**, and says what is not ready.
+
+`down` works while `drills` runs: the removal wins, and `drills` ends red. Do not change `version.yaml` on `main` during the drills.
+
+**The report.** The first line is green only if all three failures really happened and stayed within their limits.
+
+- **"Requests failed for":** the sum of all steps of 5 seconds in which at least one request failed, from the failure until everything was healthy
+  again, and 10 seconds more, because the gateway needs a moment. One failed request counts as 5 seconds. A failed request got a 5xx or no answer.
+- **"Everything was healthy again after":** exact to about 10 seconds. It means what `verify-environment` checks, and also three ready nodes and two copies
+  of the gateway on different nodes.
+- **"How we know that it happened":** code 137 of the killed container, the time at which Postgres started, or the state of the machine in AWS.
+- **The chart:** the share of failed requests, only during the drills.
+- **"missing"** means that nobody could measure it. It never means 0.
+- **What it cannot see:** `load` is one client that keeps its connections open. After the loss of a node, a new client can still reach the lost copy of the
+  gateway until Kubernetes notices it, for almost a minute.
+
 ### Look into the cluster
 
 Nothing in it can be reached from the internet, and it has no page of its own. In the AWS console, in us-east-2, after step 6 of the setup:
@@ -199,6 +234,9 @@ start it again.
   "has been taken" below. During the update, confirm that the stack creates IAM resources with custom names.
 - **To the template with the app (ticket 008):** merge it, update the stack, run `check-foundation`, and only then `up`. It adds one role
   and one policy. During the update, confirm that the stack creates IAM resources with custom names. No environment may exist meanwhile.
+- **To the template with the drills (ticket 009):** merge it, update the stack, run `check-foundation`, and only then `up` and `drills`. It adds two
+  rights to the role `notes-api-environment`: end a node of our cluster, and restart our database. It adds no role. The console still asks you to
+  confirm IAM resources with custom names. Without the update, `up` works, but `drills` is red at the database, with "AccessDenied".
 - **A new version of Argo CD, External Secrets, Envoy Gateway or Argo Rollouts:** Dependabot does not see them. Replace the file in `cluster/<name>/charts/`, and
   in `Chart.yaml` its version, source and sha256. The images are in `values.yaml`, with their digests. The plugin of Argo Rollouts is
   in its `values.yaml`, with its sha256: check that it was made for that version. The image of Prometheus is in `cluster/prometheus/values.yaml` and in
@@ -215,7 +253,7 @@ start it again.
   - An id is wrong. The stack is created anyway, because AWS cannot check it. Compare the parameters
     of the stack with step 1, and correct them with Update.
   - `AWS_ACCOUNT_ID` is the number of another account, or the stack does not exist yet.
-  - **Only `up`, `down` and `remove-expired` are refused:** the stack still has the old template. Update it.
+  - **Only `up`, `down`, `remove-expired` and `drills` are refused:** the stack still has the old template. Update it.
     Until then `remove-expired` is red every 30 minutes. If the stack is up to date, compare the trust of the
     role `notes-api-environment` with the path of `environment-job.yml`.
   - **Only the job `publish` of `notes-api` is refused:** its log shows the two claims `sub` and
@@ -283,7 +321,61 @@ start it again.
     - **"nobody knows which version answers":** the cluster gave no answer. Run `down`.
   - **There is no report:** somebody cancelled the job, or GitHub stopped it. Then nobody took the wrong setting back either, if the bad release had
     already started: everything from the list above is possible. Run `down`.
-- **`verify-environment` is red with "the app or the gateway is not ready":** `deploy` or `releases` still runs, or one failed. "a release runs" is
+- **`drills` is red:** the last line and the report say why. The environment stays until its hour is over, unless the message says that it is being removed.
+  In the report, a drill that is not green has one of these results:
+  - **"not run":** the reason is behind it. No other drill starts after one that was refused, is not proven or had no clear answer, or while something is not healthy.
+  - **"broken off":** the drill ended early. "nothing was broken" means that it was still preparing. Otherwise the failure had begun, and the reason follows.
+  - **"missed its limits":** the failure happened, but requests failed for too long, the repair took too long, or something was not as it should be.
+    That is a result. Do not raise the limit only to get green.
+  - **"nobody measured":** the program `load` did not write all its numbers. Look at its pod in `notes-api`. How many requests failed is not known.
+  - **"refused":** a right is missing, or the request made no sense, so nothing was broken. "AccessDenied" or "UnauthorizedOperation" means that the stack still
+    has the old template: update it.
+  - **"no clear answer":** AWS or Kubernetes gave another error, or none. Then `drills` looked for the proof itself. "but it happened" means that the failure was
+    real, and its numbers are in the report. "nobody knows whether something was broken" means that there was no proof: look with
+    `verify-environment`. "Everything stayed healthy for a minute, and nothing showed the failure" means that probably nothing was broken.
+  - **"never happened":** AWS or Kubernetes said yes, but nothing broke. So the drill proves nothing. Start it again.
+  - **"not proven":** something may have happened, but the question about it got no answer.
+
+  The messages before the first drill. Nothing was broken:
+  - **"there is no environment":** start `up` first. **"not ACTIVE":** it is just being created or removed.
+  - **"the cluster does not say when its hour is over":** its tag `expires-at` is missing or was changed. Run `down`, and then `up`.
+  - **"up is not finished ...":** wait until the job `releases` is over. If its good release was red, there was no bad one: correct
+    that first, and start a new environment. `drills` looks for the traces of the bad release in the cluster. It cannot see whether `releases` was green.
+  - **"the hour of the environment is nearly over" or "no time":** start `drills` sooner after `releases`. The same if a drill says "preparing it took too long".
+  - **"marking the environment":** Kubernetes did not answer or refused, so the run could not make sure that it is the only one. Start it again.
+  - **"another run of drills is working, or was stopped in the middle":** two runs must never break something at the same time. Wait for the other one.
+    If you cancelled it, or GitHub stopped it, its mark stays: no more drills in this environment. Run `down`, and then `up`.
+  - **"not everything is healthy":** the message says what is not ready. Look at it, or wait and start again. After a drill, it means that this one did not recover.
+
+  The messages of a drill. "(read ... seconds before the end). The last question got no answer" can follow each of them: the state before it is the last one that
+  was really read. The time was over, or AWS or Kubernetes was silent.
+  - **"nobody measures":** the program `load` shows no numbers, so nothing was broken. Look at its pod in `notes-api`.
+  - **"not everything was healthy again after ...":** the message names what is missing. "2 of 2 nodes are ready" means that AWS has not brought the
+    new node: open EKS, the cluster, Compute, the group of nodes, Health issues. The removal works with two nodes too.
+  - **"the environment is being removed":** `down` or the end of the hour was faster. Look at that run, not at this one.
+  - **The copy: "Kubernetes does not say which container the copy is":** nothing was broken. The copy was just starting. Start `drills` again.
+  - **"nothing was killed: the program that should do it has failed":** it did not find the process of the copy, or was not allowed to end it. Look at the pod
+    `drill-kill` in `notes-api`, if it is still there. If it happens again, the program in `scripts/drills.js` does not fit to the nodes any more.
+  - **"the copy ended with code ..., not because of signal 9":** it ended for another reason. The drill proves nothing. Start it again.
+  - **The database: "asking the database when it started" or "writing a note":** nothing was broken. The app, the database or the gateway did not answer these
+    questions in time. The reason follows. Run `verify-environment`.
+  - **"a copy of the app restarted" or "the note from before the drill is gone":** a fault in the app or in the database. Look at the pods in `notes-api`.
+    **"reading the note":** the gateway gave no usable answer, so nobody knows whether the note is still there.
+  - **The node: "no node holds exactly one copy of the gateway and one of the app":** the copies are spread in another way in this environment. Losing a node
+    would show something else, so nothing was ended. Start `drills` again in the next environment.
+  - **"Kubernetes does not say which machine the node is":** its address has another form than expected. Nothing was ended. `scripts/drills.js` needs a change.
+  - **"moving load to another node" or "the pods have changed their places meanwhile":** the only node that fits also had `load`. It did not start elsewhere, something
+    else was not healthy, or another pod moved too. No node was ended. Start it again.
+  - **"the machine of the node was not ended: ...":** AWS says something else about the machine than Kubernetes. If the tags are missing, stop: the right in
+    `aws/foundation.yaml` depends on them.
+  - **"One node is still closed for new pods":** `drills` could not open it again. Run `down`, and then `up`.
+
+  And about the run itself:
+  - **"no report":** GitHub did not accept the text. The log has the result of each drill.
+  - **"The mark of this run is still in the cluster", in the log:** the drills are over, and their results are right. But no other run can start in this environment.
+  - **There is no report at all, because somebody cancelled the job or GitHub stopped it:** run `down`. Until then, this can be left: the mark, so that no other run
+    starts, the pod `drill-kill`, which has ended, and a node that is closed for new pods. What was just broken goes on repairing itself. `down` removes all of it.
+- **`verify-environment` is red with "the app or the gateway is not ready":** `deploy`, `releases` or `drills` still runs, or one failed. "a release runs" is
   normal in the meantime, and "notes-api is ... Degraded" after a version was stopped. The run of `up` says why.
 - **"terraform apply took too long":** AWS needed more than 25 minutes. `up` stopped to have time for the removal. Try again.
 - **The stack fails because the identity provider already exists:** an account can have only one for
@@ -325,7 +417,7 @@ start it again.
      delete it there.
   7. Run `down`. It must be green.
 - **"AWS still has: network-interface ..., security-group ...":** EKS can leave these behind. They do not have our tags, so
-  GitHub may not delete them, and they block the network. They cost nothing. Do steps 4, 6 and 7 above.
+  GitHub may not delete them, and they block the network. They cost nothing. After `drills` this is a little more likely, because one node had no time to clean up. Do steps 4, 6 and 7 above.
 - **"AWS still has: network-interface ... (ELB ...)":** something in the cluster made a load balancer, although the cluster should refuse that.
   **It costs money.** Open EC2, Load Balancers, and find the name that the message shows after "ELB". Check that it is in our VPC. Delete it,
   wait some minutes, and run `down`. If a firewall group is left after that, do steps 6 and 7 above.

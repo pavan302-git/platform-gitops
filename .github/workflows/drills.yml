@@ -1,0 +1,19 @@
+# Start this by hand, on main, while an environment exists and after the job "releases" of "up" is over. It breaks things on purpose: a copy of the
+# app, the database and a node. It never creates or removes the environment. README.md says how to read its report.
+# The work is in environment-job.yml. Why two files: see check-foundation.yml.
+name: drills
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  drills:
+    permissions:
+      actions: read # not used here, but GitHub starts nothing if a job in the other file asks for more than this
+      contents: read
+      id-token: write # to sign in to AWS
+    uses: ./.github/workflows/environment-job.yml
+    with:
+      operation: drills
+    secrets:
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}

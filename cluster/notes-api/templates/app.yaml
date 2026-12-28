@@ -46,6 +46,8 @@ spec:
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels: { app.kubernetes.io/name: notes-api }
+          # Counts only copies of the same version. Otherwise the old ones, which soon end, could bring both new ones to one node.
+          matchLabelKeys: [rollouts-pod-template-hash]
       {{- include "pod.security" . | nindent 6 }}
       {{- include "pod.certificate" . | nindent 6 }}
       containers:

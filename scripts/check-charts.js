@@ -132,7 +132,7 @@ const RULES = {
     const find = (kind, name) => objects.find((each) => each.kind === kind && each.metadata.name === name);
     const order = [[['SecretStore', 'aws'], ['ConfigMap', 'database-certificate']], [['ExternalSecret', 'database']], [['Job', 'migrations']],
       [['Service', 'notes-api'], ['Service', 'notes-api-canary'], ['AnalysisTemplate', 'new-version'], ['ConfigMap', 'load']],
-      [['Gateway', 'notes-api'], ['HTTPRoute', 'notes-api']], [['Rollout', 'notes-api'], ['Deployment', 'load']]];
+      [['Gateway', 'notes-api'], ['HTTPRoute', 'notes-api'], ['BackendTrafficPolicy', 'notes-api']], [['Rollout', 'notes-api'], ['Deployment', 'load']]];
     const problems = [];
     let before = -Infinity;
     for (const step of order) {
@@ -239,6 +239,37 @@ const RULES = {
     ].filter(([isRight]) => !isRight).map(([, what]) => `notes-api: ${what}`);
   },
 
+  'losing a node leaves one copy of the gateway, and the other one finds a place again'({ 'envoy-gateway': objects, 'notes-api': app }) {
+    const { replicas, pod } = objects.find(({ kind }) => kind === 'EnvoyProxy')?.spec.provider.kubernetes.envoyDeployment ?? {};
+    // Envoy Gateway gives its copies these labels. Required, because otherwise both could end up on one node after a loss and stay there.
+    const apart = { podAntiAffinity: { requiredDuringSchedulingIgnoredDuringExecution: [{
+      topologyKey: 'kubernetes.io/hostname',
+      labelSelector: { matchLabels: { 'app.kubernetes.io/component': 'proxy', 'gateway.envoyproxy.io/owning-gateway-name': 'notes-api' } },
+    }] } };
+    const [spread, ...others] = app.find(({ kind }) => kind === 'Rollout')?.spec.template.spec.topologySpreadConstraints ?? [];
+    return [
+      [replicas === 2 && replicas < NODE.number && same(pod, { affinity: apart }), 'envoy-gateway: the gateway does not have two copies on different nodes'],
+      // Not required: a release needs more copies than there are nodes.
+      [others.length === 0 && spread?.topologyKey === 'kubernetes.io/hostname' && spread.whenUnsatisfiable === 'ScheduleAnyway'
+        && same(spread.matchLabelKeys, ['rollouts-pod-template-hash']), 'notes-api: the copies of one version are not spread over the nodes'],
+    ].filter(([isRight]) => !isRight).map(([, what]) => what);
+  },
+
+  // The exact text, because more would be dangerous. With "passive", the 5xx of a bad new version would take it away from Prometheus.
+  // With another reason to repeat a request, a note could be stored twice.
+  'the gateway leaves out a copy that does not answer, and nothing else'({ 'notes-api': objects }) {
+    const policies = objects.filter(({ kind }) => kind === 'BackendTrafficPolicy');
+    return policies.length === 1 && same(policies[0].spec, {
+      targetRefs: [{ group: 'gateway.networking.k8s.io', kind: 'HTTPRoute', name: 'notes-api' }],
+      timeout: { tcp: { connectTimeout: '1s' } },
+      retry: { numRetries: 2, retryOn: { triggers: ['connect-failure'] } },
+      healthCheck: {
+        panicThreshold: 30,
+        active: { type: 'HTTP', http: { path: '/ready', hostname: 'notes-api' }, interval: '2s', timeout: '1s', unhealthyThreshold: 2, healthyThreshold: 1 },
+      },
+    }) ? [] : ['notes-api: the gateway treats the copies of the app in another way'];
+  },
+
   'the gateway only passes on /notes'(charts) {
     const routes = everything(charts).filter(({ object }) => /Route$|^ListenerSet$/.test(object.kind));
     const rules = [{
@@ -330,7 +361,8 @@ export function room(charts) {
   // Envoy itself is in no chart: Envoy Gateway starts it, with a second small container that gets 32 Mi and no limit.
   for (const { object: { spec } } of everything(charts).filter(({ object }) => object.kind === 'EnvoyProxy')) {
     const { replicas = 1, container } = spec.provider.kubernetes.envoyDeployment;
-    found.push({ copies: replicas, memory: mebibytes(container.resources.limits.memory) + 64 });
+    // Like above: with several copies, a new version runs one more for a short time.
+    found.push({ copies: replicas + (replicas > 1 ? 1 : 0), memory: mebibytes(container.resources.limits.memory) + 64 });
   }
   return {
     pods: found.reduce((sum, { copies }) => sum + copies, SYSTEM.pods),

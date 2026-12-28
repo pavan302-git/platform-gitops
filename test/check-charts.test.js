@@ -110,6 +110,19 @@ const broken = {
   'a password that is not encoded': [(find) => { const { data } = find('notes-api', 'ExternalSecret').spec.target.template; data.url = data.url.replace(' | urlquery', ''); }, /address of the database is wrong/],
   'no certificate': [(find) => { container(find('notes-api', 'Job')).volumeMounts = []; }, /cannot read the certificate/],
 
+  'only one copy of the gateway': [(find) => { find('envoy-gateway', 'EnvoyProxy').spec.provider.kubernetes.envoyDeployment.replicas = 1; }, /not have two copies on different nodes/],
+  'two copies of the gateway that may share a node': [(find) => { delete find('envoy-gateway', 'EnvoyProxy').spec.provider.kubernetes.envoyDeployment.pod; }, /not have two copies on different nodes/],
+  'copies of the gateway that are only preferred apart': [(find) => {
+    const { podAntiAffinity: rule } = find('envoy-gateway', 'EnvoyProxy').spec.provider.kubernetes.envoyDeployment.pod.affinity;
+    rule.preferredDuringSchedulingIgnoredDuringExecution = [{ weight: 100, podAffinityTerm: rule.requiredDuringSchedulingIgnoredDuringExecution[0] }];
+    delete rule.requiredDuringSchedulingIgnoredDuringExecution;
+  }, /not have two copies on different nodes/],
+  'as many copies of the gateway as nodes': [(find) => { find('envoy-gateway', 'EnvoyProxy').spec.provider.kubernetes.envoyDeployment.replicas = 3; }, /not have two copies on different nodes/],
+  'old copies of the app that count for the new version': [(find) => { delete find('notes-api', 'Rollout').spec.template.spec.topologySpreadConstraints[0].matchLabelKeys; }, /not spread over the nodes/],
+  'a gateway that hides the errors of a bad version': [(find) => { find('notes-api', 'BackendTrafficPolicy').spec.healthCheck.passive = { consecutive5XxErrors: 5 }; }, /treats the copies of the app in another way/],
+  'a gateway that could store a note twice': [(find) => { find('notes-api', 'BackendTrafficPolicy').spec.retry.retryOn.triggers.push('reset'); }, /treats the copies of the app in another way/],
+  'a gateway that asks nobody': [(find, charts) => { charts['notes-api'] = charts['notes-api'].filter(({ kind }) => kind !== 'BackendTrafficPolicy'); }, /treats the copies of the app in another way/],
+
   'a route for everything': [(find) => { find('notes-api', 'HTTPRoute').spec.rules[0].matches[0].path.value = '/'; }, /exactly one route/],
   'a second route': [(find, charts) => { charts['envoy-gateway'].push(structuredClone(find('notes-api', 'HTTPRoute'))); }, /exactly one route/],
 
@@ -140,8 +153,8 @@ for (const [name, [change, expected]] of Object.entries(broken)) {
 
 test('the sum counts the system, every limit, and one more copy during a release', () => {
   const { pods, memory } = room(copy());
-  assert.equal(pods, 27);
-  assert.ok(memory > 4000 && memory < 7000, `${memory}`);
+  assert.equal(pods, 29);
+  assert.ok(memory > 4000 && memory < 8000, `${memory}`);
   const { pods: more, memory: moreMemory } = room({ ...copy(), base: [{ kind: 'Deployment', metadata: {}, spec: { replicas: 2, template: { spec: {
     initContainers: [{ resources: { limits: { memory: '1Gi' } } }],
     containers: [{ resources: { limits: { memory: '100Mi' } } }, { resources: { limits: { memory: '200Mi' } } }],
