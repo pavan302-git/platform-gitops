@@ -29,16 +29,21 @@ export const PARTS = {
   database: { prepare: 30_000, repair: 4 * MINUTE },
   node: { prepare: 90_000, repair: LIMITS.node.repair },
 };
-export const SETTLE = 30_000; // until the last numbers have arrived, and for the last questions
+// After "healthy", Envoy still needs up to 3 seconds to use a copy again (cluster/notes-api/templates/gateway.yaml), and a request gets its
+// answer or gives up after 5. What fails until then still belongs to the drill.
+export const LATE = 10_000;
+// Until the numbers of all that have arrived: what is late, the rest of a step, and the way of the log.
+const COUNT = 30_000;
+const LAST = 10_000; // for the last questions about the app
+export const SETTLE = COUNT + LAST;
 export const NEEDS = Object.fromEntries(Object.entries(PARTS).map(([name, { prepare, repair }]) => [name, prepare + repair + SETTLE]));
-// Of that, for the last numbers and for the last questions about the app.
-const COUNT = 20_000;
 // No drill is faster than this. Only to say before the first one which others certainly have no time.
 const FASTEST = 30_000;
 // Counted from the start of this script. first: everything is healthy, or it refuses. end: the last drill is over, and only the report is left.
-// If every drill uses all its time: 1:30 + 3:00 + 5:00 + 10:00 = 19:30. GitHub stops the job after 25 minutes, and up to 3 pass before it starts.
+// If every drill uses all its time: 1:30 + 3:10 + 5:10 + 10:10 = 20:00. After that, at most 30 seconds for the last questions. GitHub stops the job after 25 minutes, and up to 3 pass before it starts.
 export const UNTIL = { first: 90_000, end: 20 * MINUTE };
 export const LONGEST_QUESTION = 30_000;
+const DOUBT = MINUTE; // if nobody said clearly whether something was broken, and everything stays healthy: how long to look for the proof
 const HEALTHY_AGAIN = MINUTE; // a drill that missed its limit gets so long before the next one is given up
 const EVERY = 5000;
 const GATEWAY = 'http://gateway.envoy-gateway-system';
@@ -86,6 +91,11 @@ export const killerOf = (pod, container) => ({
     }],
   },
 });
+
+// Only what proves that nothing was done: a missing right, or a request that makes no sense. Everything else is unclear. After InternalError
+// something can have happened anyway, and InvalidDBInstanceState can come because a first request had worked and only its answer got lost.
+const REFUSALS = ['AccessDenied', 'AccessDeniedException', 'UnauthorizedOperation', 'AuthFailure', 'OperationNotPermitted', 'InvalidParameterValue', 'InvalidParameterCombination', 'MissingParameter', 'ValidationError'];
+export const isRefused = ({ code, message }) => REFUSALS.includes(code) || /Error from server \((?:Forbidden|Invalid|BadRequest)\)|^could not check: kubectl create: The Pod "[\w-]+" is invalid/.test(message);
 
 const labelOf = ({ metadata }, name) => metadata.labels?.[name];
 const isIn = (namespace) => ({ metadata }) => metadata.namespace === namespace;
@@ -161,7 +171,10 @@ export function createDrills({
   const started = clock();
   const passed = () => clock() - started;
   const final = (message) => Object.assign(new Error(message), { isFinal: true });
-  const ask = (limit, args, options) => kubectl(args, { ...options, timeout: Math.max(1000, Math.min(LONGEST_QUESTION, limit - passed())) });
+  // Every part has an end, and no question may last beyond it: at most 1 second. The questions to AWS get the same limit, see below.
+  let deadline = Infinity;
+  const longest = (limit = Infinity) => Math.max(1000, Math.min(LONGEST_QUESTION, limit - passed(), deadline - passed()));
+  const ask = (limit, args, options) => kubectl(args, { ...options, timeout: longest(limit) });
   let vpc;
 
   // Asks until it is done. Without an answer it asks again, but at the limit that is an error.
@@ -192,9 +205,10 @@ export function createDrills({
 
   // Like verify-environment, and more: three ready nodes, two copies of the gateway on different nodes, "load", and the programs themselves.
   // The last one, because Argo CD could be on the lost node. Then its last words are still "Healthy".
-  function problemsIn({ nodes, pods, rollouts: [rollout], programs, applications, gateways, routes }) {
+  // closed: the name of a node that this script has closed for new pods. That alone is no problem.
+  function problemsIn({ nodes, pods, rollouts: [rollout], programs, applications, gateways, routes }, closed) {
     const { phase, abort, currentPodHash, stableRS, observedGeneration } = rollout?.status ?? {};
-    const ready = nodes.filter((node) => isReady(node) && !node.spec.unschedulable).length;
+    const ready = nodes.filter((node) => isReady(node) && (!node.spec.unschedulable || node.metadata.name === closed)).length;
     const copies = pods.filter((pod) => isGateway(pod) && isReady(pod));
     const places = new Set(copies.map(({ spec }) => spec.nodeName)).size;
     const load = pods.filter((pod) => isLoad(pod) && isReady(pod)).length;
@@ -212,20 +226,26 @@ export function createDrills({
     return status === 'available' ? [] : [`the database is ${plain(status) || 'unknown'}`];
   }
 
-  // "down" or the end of the hour. Nothing can get healthy again then, and nothing may be broken any more.
+  // "down" or the end of the hour. Nothing can get healthy again then, and nothing may be broken any more. Terraform removes the database and
+  // the nodes at the same time, but something else goes before the nodes. So the database can be first.
   function isRemoved() {
-    try {
-      return aws('eks', 'describe-nodegroup', '--cluster-name', NAME, '--nodegroup-name', NAME).nodegroup?.status === 'DELETING';
-    } catch (error) {
-      return error.code === 'ResourceNotFoundException';
-    }
+    const isGone = (look, none) => { try { return /^deleting$/i.test(look()); } catch (error) { return error.code === none; } };
+    return isGone(() => aws('eks', 'describe-nodegroup', '--cluster-name', NAME, '--nodegroup-name', NAME).nodegroup?.status, 'ResourceNotFoundException')
+      || isGone(databaseStatus, 'DBInstanceNotFound');
   }
   const stopIfRemoved = () => { if (isRemoved()) throw final('the environment is being removed'); };
 
   const healthy = (limit) => until(limit, 'not everything is healthy', () => {
-    const state = look(limit);
-    const problems = problemsIn(state);
-    return { done: problems.length === 0, state, text: problems.join('; ') };
+    try {
+      const state = look(limit);
+      const problems = problemsIn(state);
+      if (problems.length === 0) return { done: true, state };
+      stopIfRemoved();
+      return { text: problems.join('; ') };
+    } catch (error) {
+      if (!error.isFinal) stopIfRemoved();
+      throw error;
+    }
   });
 
   // Returns when the hour is over.
@@ -275,6 +295,16 @@ export function createDrills({
 
   const inApp = (limit, pod, script, ...values) => JSON.parse(ask(limit, ['exec', pod.metadata.name, '--namespace', NAME, '--container', NAME, '--', 'node', '--input-type=module', '--eval', script, ...values]));
   const readLoad = (limit, pod) => readLines(ask(limit, ['logs', pod.metadata.name, '--namespace', NAME, '--tail', '400']));
+
+  // Returns what to add to the reason, if the node stays closed. A node that is gone needs nothing.
+  function reopen(node) {
+    try {
+      ask(Infinity, ['uncordon', node]);
+      return '';
+    } catch (error) {
+      return /not ?found/i.test(error.message) ? '' : '. One node is still closed for new pods';
+    }
+  }
 
   const drills = [{
     name: 'copy', title: 'A copy of the app is killed',
@@ -337,30 +367,31 @@ export function createDrills({
       if (isMoved) {
         // Nobody else would measure. The mark on the node disappears together with it.
         const old = node;
-        const back = () => ask(Infinity, ['uncordon', old.name]);
         try {
           ask(limit, ['cordon', old.name]);
           ask(limit, ['delete', 'pod', state.pods.find((pod) => isLoad(pod)).metadata.name, '--namespace', NAME, '--wait=false']);
+          // Meanwhile something else can have broken. Then this node could have the last good copy.
           ({ state } = await until(limit, 'moving "load" to another node', () => {
             const found = look(limit);
-            const [pod, ...others] = found.pods.filter(isLoad);
-            const isThere = others.length === 0 && pod && isReady(pod) && pod.spec.nodeName !== old.name;
-            return { done: isThere && readLoad(limit, pod).length >= 2, state: found, text: 'it does not send there yet' };
+            const problems = problemsIn(found, old.name);
+            if (problems.length > 0) return { text: problems.join('; ') };
+            const [pod] = found.pods.filter(isLoad);
+            return { done: pod.spec.nodeName !== old.name && readLoad(limit, pod).length >= 2, state: found, text: 'it does not send there yet' };
           }));
           node = chooseNode(state);
           if (node?.uid !== old.uid || !node.isFree) throw new Error('the pods have changed their places meanwhile');
         } catch (error) {
-          try { back(); } catch { error.message += '. One node is still closed for new pods'; }
+          error.message += reopen(old.name);
           throw error;
         }
       }
-      const uncordon = () => { if (isMoved) ask(Infinity, ['uncordon', node.name]); };
+      const undo = () => (isMoved ? reopen(node.name) : '');
       const instance = () => aws('ec2', 'describe-instances', '--instance-ids', node.machine).Reservations?.flatMap(({ Instances }) => Instances)[0];
       try {
         const problem = problemOfMachine(instance(), node.machine, vpc);
         if (problem) throw new Error(`the machine of the node was not ended: ${problem}`);
       } catch (error) {
-        try { uncordon(); } catch { error.message += '. One node is still closed for new pods'; }
+        error.message += undo();
         throw error;
       }
       const also = [...new Set(state.pods.filter(({ metadata, spec }) => spec.nodeName === node.name && !['kube-system', NAME, 'envoy-gateway-system'].includes(metadata.namespace)).map(({ metadata }) => metadata.namespace))].sort();
@@ -369,7 +400,7 @@ export function createDrills({
         what: `One of the three machines was ended in AWS, without an orderly shutdown. It held a copy of the gateway and a copy of the app${also.length > 0 ? `, and programs of ${also.join(', ')}` : ''}.${isMoved ? ' Before that, "load" was moved to another node.' : ''}`,
         // Without the last option, the machine would first end its programs in good order for up to 2 and a half minutes. That is no loss.
         cause: () => aws('ec2', 'terminate-instances', '--instance-ids', node.machine, '--skip-os-shutdown'),
-        refused: uncordon,
+        undo,
         happened: () => (['shutting-down', 'terminated'].includes(instance()?.State?.Name) ? 'AWS says that this machine is ended' : undefined),
         // For almost a minute, Kubernetes still calls the lost node ready.
         problems: ({ nodes }) => (nodes.some(({ metadata }) => metadata.uid === node.uid) ? ['the lost node is still in the cluster'] : []),
@@ -378,17 +409,17 @@ export function createDrills({
     },
   }];
 
-  // From the line of "load" just before the failure until everything is healthy again and the last late answers are counted.
-  async function count(drill, load, base, until_) {
-    const needed = until_ - base.passed + STEP;
+  // From the line of "load" just before the failure until everything was healthy again, at the time "over", and LATE after that. The line was
+  // written at most one step before the script asked for it. Its own time cannot be used: that is another clock.
+  async function count(drill, load, base, over, limit) {
+    const needed = over + LATE - (base.asked - STEP);
     let steps = [];
-    const limit = passed() + COUNT;
     for (;;) {
       try { steps = stepsOf(readLoad(limit, load), base.at); } catch { /* asked again */ }
       if (measure(steps, needed).missing === 0 || passed() + EVERY >= limit) break;
       await sleep(EVERY);
     }
-    // What came after that does not belong to the drill.
+    // What came later does not belong to the drill.
     drill.steps = steps.filter(({ at }) => at < needed);
     Object.assign(drill, measure(drill.steps, needed));
   }
@@ -403,15 +434,19 @@ export function createDrills({
     drill.outcome = 'broken off';
     try {
       const ready = Math.min(end, passed() + toPrepare);
+      deadline = ready;
       prepared = await drill.prepare(first, ready);
       load = (prepared.state ?? first).pods.find((pod) => isLoad(pod) && isReady(pod));
       base = await until(Math.max(ready, passed() + EVERY), 'nobody measures: the program "load" shows no numbers', () => {
-        const line = readLoad(passed() + LONGEST_QUESTION, load).at(-1);
-        return { done: line, at: line?.at, passed: passed(), text: 'its log is empty' };
+        const asked = passed();
+        const line = readLoad(Infinity, load).at(-1);
+        return { done: line, at: line?.at, asked, text: 'its log is empty' };
       });
+      if (passed() + toWait + SETTLE > end) throw new Error('no time: preparing it took too long');
     } catch (error) {
-      try { prepared?.refused?.(); } catch { /* the reason below matters more */ }
-      drill.reason = `nothing was broken. ${plain(error.message, 600)}`;
+      deadline = passed() + LAST;
+      const more = prepared?.undo?.() ?? '';
+      drill.reason = `nothing was broken. ${plain(isRemoved() ? 'the environment is being removed' : error.message, 600)}${more}`;
       return;
     }
     drill.what = prepared.what;
@@ -420,17 +455,22 @@ export function createDrills({
     drill.startedAt = from;
     log(`${drill.title}: now.`);
     let reason;
+    const limit = from + toWait;
+    deadline = limit;
     try {
       try {
-        await prepared.cause(from + LONGEST_QUESTION);
+        await prepared.cause(limit);
       } catch (error) {
-        drill.outcome = 'refused';
-        try { prepared.refused?.(); } catch { /* the reason below matters more */ }
-        throw final(`${error.code || /An error occurred \(|Error from server|forbidden/i.test(error.message) ? 'it was refused, so nothing was broken' : 'there was no clear answer, so nobody knows whether something was broken'}: ${plain(error.message)}`);
+        if (isRefused(error)) {
+          drill.outcome = 'refused';
+          throw final(`it was refused, so nothing was broken: ${plain(error.message)}`);
+        }
+        // Red in any case. But what was perhaps broken must be measured, and must recover.
+        drill.doubt = plain(error.message);
       }
-      const limit = Math.min(end - SETTLE, from + toWait);
       let unknown;
       for (;;) {
+        const began = passed();
         try {
           last = look(limit);
           problems = [...problemsIn(last), ...(prepared.problems?.(last) ?? [])];
@@ -447,8 +487,15 @@ export function createDrills({
           problems = [plain(error.message)];
         }
         stopIfRemoved();
-        if (passed() + EVERY >= limit) break;
-        await sleep(EVERY);
+        // What the questions took is part of the pause, so that the time of the repair is as exact as possible.
+        const wait = Math.max(1000, EVERY - (passed() - began));
+        const isQuiet = drill.doubt && !drill.proof && problems.length === 0;
+        if (passed() + wait >= (isQuiet ? Math.min(limit, from + DOUBT) : limit)) break;
+        await sleep(wait);
+      }
+      if (drill.doubt) {
+        drill.outcome = 'no clear answer';
+        throw final(`${drill.proof ? 'there was no clear answer, but it happened' : 'there was no clear answer, so nobody knows whether something was broken'}${drill.repair === undefined && problems.length > 0 ? `. The last state: ${problems.join('; ')}` : ''}. The answer was: ${drill.doubt}`);
       }
       if (!drill.proof) {
         drill.outcome = unknown ? 'not proven' : 'never happened';
@@ -457,10 +504,13 @@ export function createDrills({
     } catch (error) {
       reason = plain(error.message, 600);
     }
-    await count(drill, load, base, passed());
+    const over = passed();
+    deadline = over + COUNT;
     try { prepared.clean?.(); } catch { /* it ends by itself after 30 seconds */ }
+    const more = drill.proof ? '' : prepared.undo?.() ?? '';
+    await count(drill, load, base, over, over + COUNT);
     if (reason) {
-      drill.reason = reason;
+      drill.reason = reason + more;
       return;
     }
     const { failing, repair } = LIMITS[drill.name];
@@ -471,8 +521,9 @@ export function createDrills({
         : drill.repair > (repair ?? Infinity) ? [`the repair took ${Math.round(drill.repair / 1000)} seconds, allowed are ${repair / 1000}`] : []),
     ];
     if (drill.repair !== undefined) {
+      deadline = passed() + LAST;
       try {
-        const problem = await prepared.after?.(last, passed() + SETTLE - COUNT);
+        const problem = await prepared.after?.(last, deadline);
         if (problem) reasons.push(problem);
       } catch (error) {
         reasons.push(plain(error.message));
@@ -510,6 +561,7 @@ export function createDrills({
     let isMarked = false;
     let isThere = false;
     const say = (error) => problems.push(plain(error.message, 800));
+    deadline = UNTIL.first;
     try {
       const over = readEnvironment();
       isThere = true;
@@ -525,9 +577,10 @@ export function createDrills({
       for (const [index, drill] of results.entries()) {
         const before = results[index - 1];
         try {
+          deadline = Math.min(end, passed() + HEALTHY_AGAIN);
           stopIfRemoved();
-          if (before && !before.proof) throw new Error('the failure before it was refused or is not proven, or nothing was broken');
-          if (before) ({ state } = await healthy(Math.min(end, passed() + HEALTHY_AGAIN)));
+          if (before && (!before.proof || before.doubt)) throw new Error('the failure before it was refused, is not proven or had no clear answer, or nothing was broken');
+          if (before) ({ state } = await healthy(deadline));
           if (passed() + NEEDS[drill.name] > end) throw new Error(`no time: it needs up to ${shown(NEEDS[drill.name])}, and the last ${RESERVED / MINUTE} minutes of the hour belong to the removal`);
         } catch (error) {
           for (const each of results.slice(index)) each.reason = plain(error.message, 600);
@@ -541,9 +594,10 @@ export function createDrills({
       for (const each of results) each.reason ??= 'nothing was broken, because the run stopped before';
     }
     if (problems.length === 0) for (const { title, outcome, isRight, reason } of results) if (!isRight) problems.push(`${title}: ${outcome}. ${plain(reason, 800)}`);
+    deadline = passed() + LONGEST_QUESTION;
     if (isMarked) {
       try {
-        ask(passed() + LONGEST_QUESTION, ['delete', 'configmap', MARK, '--namespace', NAME, '--ignore-not-found']);
+        ask(deadline, ['delete', 'configmap', MARK, '--namespace', NAME, '--ignore-not-found']);
       } catch (error) {
         log(`The mark of this run is still in the cluster, so no other run can start: ${plain(error.message)}`);
       }
@@ -554,21 +608,24 @@ export function createDrills({
       say(new Error(`no report: ${error.message}`));
     }
     if (problems.length === 0) return;
-    const stays = isThere && !problems.some((problem) => problem.includes('being removed'));
-    throw new Error(`${problems.join('. ')}${stays ? '. The environment stays until its hour is over. To end it sooner, run down' : ''}`);
+    const text = problems.join('. ');
+    if (!isThere || text.includes('is being removed')) throw new Error(text);
+    throw new Error(`${text}. ${isRemoved() ? 'The environment is being removed' : 'The environment stays until its hour is over. To end it sooner, run down'}`);
   }
 
-  return { run };
+  return { run, longest };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   // A question that hangs must not use up the time of the removal.
-  const aws = createAws((command, args, options) => spawnSync(command, args, { ...options, timeout: LONGEST_QUESTION }));
+  let drills;
+  const aws = createAws((command, args, options) => spawnSync(command, args, { ...options, timeout: Math.floor(drills.longest()) }));
   const kubectl = createKubectl(aws);
   try {
-    await createDrills({
+    drills = createDrills({
       aws, kubectl, run: `${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT}`, write: (text) => appendFileSync(process.env.GITHUB_STEP_SUMMARY, text),
-    }).run();
+    });
+    await drills.run();
     console.log('DRILLS PASSED');
   } catch (error) {
     console.log(`::error::${plain(error.message, 3000)}`);

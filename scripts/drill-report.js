@@ -57,7 +57,7 @@ export function drillReport({ drills, problems, notes = [], took }) {
     chart(drills),
     ...drills.map(section),
     `All of this took ${duration(took)} minutes.`,
-    'A request failed if it got a 5xx or no answer. "Requests failed for" is the sum of all steps of 5 seconds in which at least one request failed, from the failure until everything was healthy again. '
+    'A request failed if it got a 5xx or no answer. "Requests failed for" is the sum of all steps of 5 seconds in which at least one request failed, from the failure until 10 seconds after everything was healthy again. '
       + 'It comes from one program in the cluster that keeps its connections open. A new client could notice more, above all after the loss of a node. The repair time is only exact to about 10 seconds.',
     '',
   ].join('\n\n');
