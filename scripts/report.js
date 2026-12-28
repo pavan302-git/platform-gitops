@@ -2,11 +2,12 @@
 // Only calculates, so test/report.test.js needs no cluster. What nobody measured is "missing", never 0.
 import { safe } from './deploy.js';
 
-const MISSING = 'missing';
+export const MISSING = 'missing';
 const POINTS = 24; // more would not be readable in a chart
 
-// A text from the cluster, for the log and the report: everything private goes before it is cut. safe() has made ": :" of "::".
-export const plain = (text, length = 400) => safe(text, Infinity).replace(/\barn:aws[\w-]*:(?:\S| (?=:))+/g, '(an address in AWS)').slice(0, length);
+// A text from the cluster, for the log and the report: everything private goes before it is cut, also ids of machines. safe() has made ": :" of "::".
+export const plain = (text, length = 400) => safe(text, Infinity).replace(/\barn:aws[\w-]*:(?:\S| (?=:))+/g, '(an address in AWS)')
+  .replace(/(?<![\w-])i-[\da-f]+(?![\w-])/g, '(a machine)').slice(0, length);
 
 // For the report, every sign that Markdown or HTML could use is made harmless too.
 export function clean(text, length = 300) {
@@ -18,10 +19,10 @@ const sum = (values) => values.reduce((all, each) => all + each, 0);
 // digits: how many after the point.
 const rounded = (value, digits) => Number(value.toFixed(digits));
 export const percent = (share, digits = 1) => (isNumber(share) ? `${rounded(share * 100, digits)} %` : MISSING);
-const count = (value) => (isNumber(value) ? String(value) : MISSING);
+export const count = (value) => (isNumber(value) ? String(value) : MISSING);
 const milliseconds = (seconds, digits = 0) => (isNumber(seconds) ? `${Math.max(1, rounded(seconds * 1000, digits))} ms` : MISSING);
-const duration = (time) => (isNumber(time) ? `${Math.floor(time / 60_000)}:${String(Math.floor(time / 1000) % 60).padStart(2, '0')}` : MISSING);
-const table = (head, rows) => [head, head.map(() => '---'), ...rows].map((row) => `| ${row.join(' | ')} |`).join('\n');
+export const duration = (time) => (isNumber(time) ? `${Math.floor(time / 60_000)}:${String(Math.floor(time / 1000) % 60).padStart(2, '0')}` : MISSING);
+export const table = (head, rows) => [head, head.map(() => '---'), ...rows].map((row) => `| ${row.join(' | ')} |`).join('\n');
 
 // The time that 95 percent of the requests stay below, worked out like in Prometheus. buckets: how many took at most so many seconds.
 export function quantile(buckets, part = 0.95) {
