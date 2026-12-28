@@ -133,12 +133,12 @@ Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 the environment. The run is green only if the removal worked too. So the environment exists a little more
 than 10 minutes longer than 1 hour.
 
-**How long it takes.** Measured in the first complete run. AWS can be slower or faster. The whole run took 1 hour and 14 minutes.
+**How long it takes.** Measured: installing and the releases in the first run with releases, the rest in the first complete run, which took 1 hour
+and 14 minutes. AWS can be slower or faster.
 
-- **Installing, 3 and a half minutes:** measured before Prometheus and Argo Rollouts were part of it, so it can take longer now. `deploy` stops
-  after 18, and GitHub after 20.
-- **The two releases, about 11 minutes:** an estimate, not measured yet. The script stops after 17, and GitHub after 20. They also never run into
-  the last 5 minutes of the hour. About 30 minutes should be left for you.
+- **Installing, 4 minutes:** `deploy` stops after 18, and GitHub after 20.
+- **The two releases, 8 and a half minutes:** the good one 5, the bad one 2 and a half, and taking the wrong setting back less than 1. The script
+  stops after 17, and GitHub after 20. They also never run into the last 5 minutes of the hour. About 35 minutes are left for you.
 - **Creating, 12 minutes:** the cluster 8, then the nodes 2 and a half. The database takes 5, at the same time as the cluster.
 - **Removing, 12 minutes:** the nodes 8, then the cluster 2 and a half. The database takes 2, at the same time as the nodes.
 
