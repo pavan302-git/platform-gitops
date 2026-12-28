@@ -25,11 +25,13 @@ const failure = (code) => Object.assign(new Error(`could not check: An error occ
 //   database.forgets: the note is gone. database.silent: Postgres never says when it started. anyway: with an error, it happens all the same.
 //   late: so many seconds after the repair, one more second fails.
 // phase: how many seconds the last line of "load" is old at the start. slowLog: how many seconds a log needs to arrive.
+// takes: how many seconds each question needs. offset: so many seconds more for the one that causes a failure, and for the first of all.
+// slows: [drill, seconds]: so long after that failure, every question suddenly needs 12 seconds.
 // hangs: from which second on, no question gets an answer. slowMove: so many seconds until "load" runs again.
 // loadOn: the number of its node. loadStops: from which second on it writes no lines, and loadGap: [from, to].
 // removal: from which second on "down" removes the nodes. expires: when the hour is over. change: a last change of the first state.
 function pretend({
-  copy = {}, database = {}, node = {}, loadOn = 3, moves = true, loadStops = Infinity, loadGap = [], removal = Infinity, expires = 40 * MINUTE, change = () => {}, missing = [], marked, up = {}, tags = {}, clusterTags, onAsk = () => {}, phase = 0, slowLog = 0, hangs = Infinity, slowMove = 8, isRemovedFirst = 'nodes',
+  copy = {}, database = {}, node = {}, loadOn = 3, moves = true, loadStops = Infinity, loadGap = [], removal = Infinity, expires = 40 * MINUTE, change = () => {}, missing = [], marked, up = {}, tags = {}, clusterTags, onAsk = () => {}, phase = 0, slowLog = 0, hangs = Infinity, slowMove = 8, takes = 0, offset = 0, slows = [], isRemovedFirst = 'nodes',
 } = {}) {
   const drills = { copy: { fails: 0, repair: 8, code: 137, ...copy }, database: { fails: 40, repair: 60, ...database }, node: { fails: 20, repair: 200, ...node } };
   const world = { time: 0, commands: [], logs: [], text: undefined, broken: [], wait: (seconds) => wait(seconds), mark: marked, cordoned: [], killer: false };
@@ -78,7 +80,16 @@ function pretend({
   const fail = (seconds) => { if (seconds > 0) failing.push([world.time, world.time + seconds * SECOND]); };
   const wait = (seconds) => { for (let second = 0; second < seconds; second += 1) tick(); };
   // The answer never comes, and the script stops waiting for it.
-  const hang = (timeout) => { if ((world.time - zero) / SECOND >= hangs) { wait(Math.floor(timeout / SECOND)); throw new Error('could not check: spawnSync docker ETIMEDOUT'); } };
+  const hang = (timeout) => { if ((world.time - zero) / SECOND >= hangs) { wait(Math.ceil(timeout / SECOND)); throw new Error('could not check: spawnSync docker ETIMEDOUT'); } };
+  let asked = 0;
+  const work = (timeout, isCause) => {
+    asked += 1;
+    hang(timeout);
+    if (world.broken.at(-1) === slows[0]) world.since ??= world.time;
+    const needed = (world.time - world.since >= slows[1] * SECOND ? 12 : takes) + (isCause || asked === 1 ? offset : 0);
+    wait(Math.min(needed, Math.ceil(timeout / SECOND)));
+    if (needed * SECOND > timeout) throw new Error('could not check: spawnSync docker ETIMEDOUT');
+  };
   const failLater = ({ repair, late }) => { if (late) later(repair + late, () => fail(1)); };
   const healthyNow = (each, isIt) => { each.status.conditions = isIt ? READY : NOT_READY; };
 
@@ -125,7 +136,7 @@ function pretend({
   const aws = (...args) => {
     const command = args.join(' ');
     world.commands.push(`aws ${command}`);
-    hang(longest());
+    work(longest(), /^(reboot|terminate)/.test(args[1]));
     onAsk(command, world, state);
     if (args[1] === 'describe-cluster') {
       if (missing.includes('cluster')) throw failure('ResourceNotFoundException');
@@ -141,9 +152,9 @@ function pretend({
       const list = { 'eks:cluster-name': 'notes-api', 'eks:nodegroup-name': 'notes-api', ...tags };
       return { Reservations: [{ Instances: [{ InstanceId: machine, VpcId: VPC, State: { Name: state.machines[machine] }, Tags: Object.entries(list).map(([Key, Value]) => ({ Key, Value })) }] }] };
     }
-    const [name, work] = { 'reboot-db-instance': ['database', reboot], 'terminate-instances': ['node', () => terminate(args[3])] }[args[1]];
+    const [name, cause] = { 'reboot-db-instance': ['database', reboot], 'terminate-instances': ['node', () => terminate(args[3])] }[args[1]];
     assert.deepEqual(args, name === 'database' ? ['rds', 'reboot-db-instance', '--db-instance-identifier', 'notes-api'] : ['ec2', 'terminate-instances', '--instance-ids', args[3], '--skip-os-shutdown']);
-    if (!drills[name].error || drills[name].anyway) work();
+    if (!drills[name].error || drills[name].anyway) cause();
     if (drills[name].error) throw drills[name].error;
     return {};
   };
@@ -152,7 +163,8 @@ function pretend({
     const command = args.join(' ');
     world.commands.push(command.split('\n')[0]);
     assert.ok(timeout >= 1000 && timeout <= 30_000, `${timeout}`);
-    hang(timeout);
+    world.timeout = timeout;
+    work(timeout, args[1] === '--filename');
     onAsk(command, world, state);
     const [verb, kind] = args;
     if (verb === 'get' && kind.startsWith('applications.argoproj.io,')) {
@@ -381,6 +393,137 @@ test('questions without an answer: the script still ends in time, wherever it be
   assert.ok(world.time <= (20 + from) * SECOND + LIMITS.node.repair + SETTLE + 100 * SECOND, `${world.time}`);
 });
 
+// Each question takes 3 seconds, so a limit can fall at any moment of a round. A question that is cut off must not hide what is known.
+const OFFSETS = Array.from({ length: 16 }, (_, index) => index);
+const notReady = (from) => (command, world, state) => { if (world.broken.includes(from)) state.pods.filter(({ metadata }) => /^app-/.test(metadata.name)).forEach((pod, index) => { if (index === 1) pod.status.conditions = NOT_READY; }); };
+
+test('wherever the limit falls: what is not healthy stays the reason', async () => {
+  for (const offset of OFFSETS) {
+    const base = { takes: 3, offset };
+    for (const [options, expected] of [
+      [{ copy: { repair: 100_000 } }, /killed: missed its limits\. not everything was healthy again after 2 minutes: 1 copies of notes-api are ready, not 2/],
+      [{ onAsk: notReady('database') }, /The database restarts: missed its limits\. not everything was healthy again after 4 minutes: 1 copies of notes-api are ready, not 2/],
+      [{ node: { repair: 100_000 } }, /A node is ended: missed its limits\. not everything was healthy again after 8 minutes: 2 of 2 nodes are ready, not 3 of 3/],
+    ]) await red({ ...base, ...options }, expected);
+  }
+});
+
+test('wherever the limit falls: "never happened" stays "never happened", and an old answer is none', async () => {
+  for (const offset of OFFSETS) {
+    const base = { takes: 3, offset };
+    for (const [name, title] of [['copy', 'killed'], ['database', 'The database restarts'], ['node', 'A node is ended']]) {
+      const { world } = await red({ ...base, [name]: { happens: false } }, new RegExp(`${title}: never happened\\. the failure never happened`));
+      assert.doesNotMatch(world.text, /lost node/, 'nothing was lost');
+    }
+    // The first answers say "not yet". Then Postgres goes away and never answers again.
+    let since;
+    await red({ ...base, database: { happens: false }, onAsk: (command, world, state) => { if (world.broken.includes('database')) { since ??= world.time; if (world.time > since + 40 * SECOND) state.database = 'rebooting'; } } }, /The database restarts: not proven\. nobody knows.*the database does not answer: ECONNREFUSED/);
+  }
+});
+
+test('the last question suddenly takes too long: the last real state stays the reason, and says how old it is', async () => {
+  const age = '\\(read \\d+ seconds before the end\\)\\. The last question got no answer: .*ETIMEDOUT';
+  const limits = { copy: 120, database: 240, node: 480 };
+  const titles = { copy: 'killed', database: 'The database restarts', node: 'A node is ended' };
+  let cut = 0;
+  for (const [name, limit] of Object.entries(limits)) {
+    for (let before = 4; before <= 26; before += 1) {
+      const options = { takes: 1, slows: [name, limit - before] };
+      const never = await red({ ...options, [name]: { happens: false } }, new RegExp(`${titles[name]}: never happened\\. the failure never happened`));
+      assert.ok(never.world.time > 0);
+      const slow = { copy: { copy: { repair: 100_000 } }, database: { onAsk: notReady('database') }, node: { node: { repair: 100_000 } } }[name];
+      const { world } = await red({ ...options, ...slow }, new RegExp(`${titles[name]}: missed its limits\\. .*not everything was healthy again after \\d minutes: (1 copies of notes-api|2 of 2 nodes) are ready`));
+      if (new RegExp(`are ready, not (2|3 of 3).*${age}`).test(world.logs.join(' '))) cut += 1;
+    }
+  }
+  assert.ok(cut > 20, `only ${cut} were cut off, so this shows too little`);
+  // until() too: before the first drill.
+  const change = (state) => { state.pods[1].status.conditions = NOT_READY; };
+  await red({ takes: 1, change, onAsk: (command, world) => { if (world.time > 95 * SECOND) { world.wait(30); throw new Error('could not check: spawnSync docker ETIMEDOUT'); } } }, new RegExp(`^not everything is healthy: 1 copies of notes-api are ready, not 2 ${age}`), []);
+});
+
+test('nobody ever answers after the failure: that is the reason', async () => {
+  for (const offset of [0, 1, 2, 3, 4]) {
+    await red({ takes: 1, offset, onAsk: (command, world) => { if (world.broken.length > 0 && !/^logs|^aws/.test(command)) { world.wait(1); throw new Error('could not check: no route'); } } }, /killed: not proven\. nobody knows whether the failure happened.*no route/, ['copy']);
+  }
+});
+
+test('wherever the limit falls: a repair shortly before it still counts', async () => {
+  for (const offset of OFFSETS) {
+    // 20 seconds before the limit, which begins before the question that causes the failure. One round takes up to 16 here.
+    const before = 20 + 3 + offset;
+    for (const options of [{ copy: { repair: LIMITS.copy.repair / SECOND - before } }, { node: { repair: LIMITS.node.repair / SECOND - before } }]) {
+      const { run } = pretend({ takes: 3, offset, ...options });
+      await run();
+    }
+  }
+});
+
+test('wherever the limit falls: waiting for something keeps the last real reason', async () => {
+  const change = (state) => { state.pods[1].status.conditions = NOT_READY; };
+  for (const offset of OFFSETS) await red({ takes: 3, offset, change }, /^not everything is healthy: 1 copies of notes-api are ready, not 2/, []);
+  // Between two drills.
+  for (const offset of OFFSETS) await red({ takes: 3, offset, copy: { repair: 100_000 } }, /./, ['copy']).then(({ world }) => assert.match(world.text, /The database restarts: not run[^]*not everything is healthy: 1 copies of notes-api are ready, not 2/));
+  // Moving "load".
+  const only = (state) => { state.pods[3].spec.nodeName = 'node-3'; };
+  for (const takes of [1, 2, 3, 4]) await red({ takes, loadOn: 1, change: only, slowMove: 100_000 }, /moving "load" to another node: the program "load" does not run/, ['copy', 'database']);
+});
+
+test('no clear answer about the node: it stops after a minute if nothing shows an ending, and never calls it lost', async () => {
+  const error = failure('InternalError');
+  const only = (state) => { state.pods[3].spec.nodeName = 'node-3'; };
+  for (const options of [{}, { takes: 3 }, { loadOn: 1, change: only }]) {
+    let since;
+    const onAsk = (command, each) => { if (/terminate-instances/.test(command)) since = each.time; };
+    const { world } = await red({ ...options, onAsk, node: { error } }, /A node is ended: no clear answer\. there was no clear answer, so nobody knows whether something was broken\. Everything stayed healthy for a minute, and nothing showed the failure/, ['copy', 'database']);
+    assert.doesNotMatch(world.text, /lost node/);
+    assert.deepEqual(world.cordoned, []);
+    assert.ok(world.time - since < 2 * MINUTE, 'it does not go on for 8 minutes');
+  }
+  // It really ends, only later: any sign makes it wait.
+  for (const sign of [
+    (state) => { state.machines[machineOf(1)] = 'stopping'; }, (state) => { delete state.machines[machineOf(1)]; }, (state) => { state.nodes[0].status.conditions = NOT_READY; },
+    (state) => { state.nodes[0].spec.taints = [{ key: 'node.cloudprovider.kubernetes.io/shutdown', effect: 'NoSchedule' }]; },
+  ]) {
+    let since;
+    const { world } = await red({ node: { error }, onAsk: (command, each, state) => {
+      if (each.commands.some((one) => /terminate-instances/.test(one))) since ??= each.time;
+      if (since !== undefined && each.time > since + 30 * SECOND) sign(state);
+      if (since !== undefined && each.time > since + 200 * SECOND) state.machines[machineOf(1)] = 'terminated';
+    } }, /A node is ended: no clear answer\. there was no clear answer, but it happened/, ['copy', 'database']);
+    assert.ok(world.time > 200 * SECOND);
+  }
+});
+
+test('opening the node again gets its own time, and a failure of that is never cut off', async () => {
+  const change = (state) => { state.pods[3].spec.nodeName = 'node-3'; };
+  // The preparation used all its time, and the answer needs 6 seconds.
+  let time;
+  const { world } = await red({ loadOn: 1, change, moves: false, onAsk: (command, each) => { if (/^uncordon/.test(command)) time = each.timeout; } }, /nothing was broken\. moving "load"/, ['copy', 'database']);
+  assert.deepEqual(world.cordoned, []);
+  assert.ok(time >= 10 * SECOND, `${time}`);
+  // That time ends with it: the numbers of "load" still get theirs, also if the log is slow.
+  for (const takes of [2, 3, 4]) {
+    const { world: counted } = await red({ loadOn: 1, change, takes, node: { happens: false } }, /never happened/, ['copy', 'database', 'node']);
+    assert.match(sectionOf(counted.text, 3), /Requests that failed \| 0 of [1-9]/, `${takes}`);
+  }
+  // A very long reason, in the preparation and after it.
+  const long = 'x'.repeat(3000);
+  const closed = /One node is still closed for new pods/;
+  for (const options of [
+    { onAsk: (command, each) => { each.staysClosed = true; if (/^delete pod load/.test(command)) throw new Error(long); } },
+    { onAsk: (command, each) => { each.staysClosed = true; if (/describe-instances/.test(command)) throw new Error(long); } },
+    { node: { error: Object.assign(new Error(long), { code: 'UnauthorizedOperation' }) }, onAsk: (command, each) => { each.staysClosed = true; } },
+    { node: { error: new Error(long) }, onAsk: (command, each) => { each.staysClosed = true; } },
+    { node: { happens: false }, onAsk: (command, each, state) => { each.staysClosed = true; if (each.broken.includes('node')) state.applications.forEach(({ status }) => { status.health.status = long; }); } },
+  ]) {
+    const { world: each } = await red({ loadOn: 1, change, ...options }, closed);
+    assert.match(sectionOf(each.text, 3), closed);
+    assert.match(each.text.split(/^## /m)[0], closed, 'also at the top');
+    assert.match(each.logs.at(-1), closed);
+  }
+});
+
 test('if the preparation used up the time, nothing is broken', async () => {
   const change = (state) => { state.pods[3].spec.nodeName = 'node-3'; };
   // The log answers so slowly that the last question ends after the time of the preparation.
@@ -570,7 +713,7 @@ test('README explains every message and every result of a red run, with the same
   // What the script says: on the left. If it changes there, this test must change too. On the right the words in README, if they are shorter.
   for (const [said, explained = said] of [
     ['there is no environment'], ['not ACTIVE'], ['the cluster does not say when its hour is over'], ['"up" is not finished', 'up is not finished'],
-    ['the hour of the environment is nearly over'], ['no time'], ['preparing it took too long'], ['marking the environment'], ['another run of drills is working, or was stopped in the middle'], ['not everything is healthy'],
+    ['the hour of the environment is nearly over'], ['no time'], ['preparing it took too long'], ['marking the environment'], ['another run of drills is working, or was stopped in the middle'], ['The last question got no answer'], ['Everything stayed healthy for a minute, and nothing showed the failure'], ['not everything is healthy'],
     ['nobody measures'], ['not everything was healthy again after'], ['the environment is being removed'], ['Kubernetes does not say which container the copy is'], ['nothing was killed: the program that should do it has failed'],
     ['not because of signal 9'], ['asking the database when it started'], ['writing a note'], ['reading the note'], ['a copy of the app restarted'], ['the note from before the drill is gone'],
     ['no node holds exactly one copy of the gateway and one of the app'], ['Kubernetes does not say which machine the node is'], ['moving "load" to another node', 'moving load to another node'], ['the pods have changed their places meanwhile'],

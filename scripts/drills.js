@@ -177,20 +177,49 @@ export function createDrills({
   const ask = (limit, args, options) => kubectl(args, { ...options, timeout: longest(limit) });
   let vpc;
 
+  // The pause between two rounds of questions. What the questions took is part of it, so that the time of a repair is as exact as possible.
+  // The last round starts early enough for its answers, as far as the rounds before tell. pause: false if there is no time for another one.
+  function rounds() {
+    let began;
+    let fastest = 0;
+    return {
+      begin() { began = passed(); },
+      complete() { fastest = Math.min(fastest || Infinity, passed() - began); },
+      async pause(limit) {
+        const next = Math.min(Math.max(began + EVERY, passed() + 1000), limit - fastest - 1000);
+        if (next <= passed()) return false;
+        await sleep(next - passed());
+        return true;
+      },
+    };
+  }
+
+  // The last real answer stays the reason, also if a later question got none. at: when that answer came, undefined if there never was one.
+  const told = (reason, at, silent) => {
+    if (silent === undefined) return reason;
+    return at === undefined || !reason ? silent : `${reason} (read ${Math.round((passed() - at) / 1000)} seconds before the end). The last question got no answer: ${silent}`;
+  };
+
   // Asks until it is done. Without an answer it asks again, but at the limit that is an error.
   async function until(limit, what, look) {
+    const round = rounds();
+    let reason;
+    let at;
+    let silent;
     for (;;) {
-      let reason;
+      round.begin();
       try {
         const result = await look();
         if (result.done) return result;
         reason = result.text;
+        at = passed();
+        silent = undefined;
+        round.complete();
       } catch (error) {
         if (error.isFinal) throw error;
-        reason = plain(error.message);
+        silent = plain(error.message);
       }
-      if (passed() + EVERY >= limit) throw new Error(`${what}: ${reason}`);
-      await sleep(EVERY);
+      if (!await round.pause(limit)) throw new Error(`${what}: ${told(reason, at, silent)}`);
     }
   }
 
@@ -213,17 +242,17 @@ export function createDrills({
     const places = new Set(copies.map(({ spec }) => spec.nodeName)).size;
     const load = pods.filter((pod) => isLoad(pod) && isReady(pod)).length;
     const waiting = programs.filter((each) => each.spec.replicas !== 0 && !isRunning(each)).map(({ metadata }) => metadata.name);
-    const problems = [
+    // Asked in every round, so that a healthy one takes no longer than the others: the last one must be ready in time.
+    const status = databaseStatus();
+    return [
       ...problemsOfApp({ applications, pods: pods.filter(isApp), gateways, routes }),
       ...(nodes.length === NODES && ready === NODES ? [] : [`${ready} of ${nodes.length} nodes are ready, not ${NODES} of ${NODES}`]),
       ...(copies.length === 2 && places === 2 ? [] : [`${copies.length} copies of the gateway are ready, on ${places} nodes, not 2 on 2`]),
       ...(load === 1 ? [] : ['the program "load" does not run']),
       ...(phase === 'Healthy' && !abort && currentPodHash === stableRS && observedGeneration === String(rollout.metadata.generation) ? [] : [`the app is ${plain(phase) || 'unknown'}`]),
       ...(waiting.length === 0 ? [] : [`not ready: ${waiting.join(', ')}`]),
+      ...(status === 'available' ? [] : [`the database is ${plain(status) || 'unknown'}`]),
     ];
-    if (problems.length > 0) return problems;
-    const status = databaseStatus();
-    return status === 'available' ? [] : [`the database is ${plain(status) || 'unknown'}`];
   }
 
   // "down" or the end of the hour. Nothing can get healthy again then, and nothing may be broken any more. Terraform removes the database and
@@ -296,8 +325,10 @@ export function createDrills({
   const inApp = (limit, pod, script, ...values) => JSON.parse(ask(limit, ['exec', pod.metadata.name, '--namespace', NAME, '--container', NAME, '--', 'node', '--input-type=module', '--eval', script, ...values]));
   const readLoad = (limit, pod) => readLines(ask(limit, ['logs', pod.metadata.name, '--namespace', NAME, '--tail', '400']));
 
-  // Returns what to add to the reason, if the node stays closed. A node that is gone needs nothing.
+  // Returns what to add to the reason, if the node stays closed. Add it after the reason was cut. A node that is gone needs nothing. It has its
+  // own time, because it often follows something that has used up all of it.
   function reopen(node) {
+    deadline = passed() + LAST;
     try {
       ask(Infinity, ['uncordon', node]);
       return '';
@@ -381,18 +412,17 @@ export function createDrills({
           node = chooseNode(state);
           if (node?.uid !== old.uid || !node.isFree) throw new Error('the pods have changed their places meanwhile');
         } catch (error) {
-          error.message += reopen(old.name);
-          throw error;
+          throw Object.assign(error, { more: reopen(old.name) });
         }
       }
       const undo = () => (isMoved ? reopen(node.name) : '');
+      let seen; // what AWS says about the machine
       const instance = () => aws('ec2', 'describe-instances', '--instance-ids', node.machine).Reservations?.flatMap(({ Instances }) => Instances)[0];
       try {
         const problem = problemOfMachine(instance(), node.machine, vpc);
         if (problem) throw new Error(`the machine of the node was not ended: ${problem}`);
       } catch (error) {
-        error.message += undo();
-        throw error;
+        throw Object.assign(error, { more: undo() });
       }
       const also = [...new Set(state.pods.filter(({ metadata, spec }) => spec.nodeName === node.name && !['kube-system', NAME, 'envoy-gateway-system'].includes(metadata.namespace)).map(({ metadata }) => metadata.namespace))].sort();
       return {
@@ -401,9 +431,18 @@ export function createDrills({
         // Without the last option, the machine would first end its programs in good order for up to 2 and a half minutes. That is no loss.
         cause: () => aws('ec2', 'terminate-instances', '--instance-ids', node.machine, '--skip-os-shutdown'),
         undo,
-        happened: () => (['shutting-down', 'terminated'].includes(instance()?.State?.Name) ? 'AWS says that this machine is ended' : undefined),
-        // For almost a minute, Kubernetes still calls the lost node ready.
-        problems: ({ nodes }) => (nodes.some(({ metadata }) => metadata.uid === node.uid) ? ['the lost node is still in the cluster'] : []),
+        happened() {
+          seen = instance()?.State?.Name ?? 'unknown';
+          return ['shutting-down', 'terminated'].includes(seen) ? 'AWS says that this machine is ended' : undefined;
+        },
+        // For almost a minute, Kubernetes still calls the lost node ready. Before the proof, only a sign that it is ending is a problem.
+        problems({ nodes }, isProven) {
+          const same = nodes.find(({ metadata }) => metadata.uid === node.uid);
+          if (isProven) return same ? ['the lost node is still in the cluster'] : [];
+          const isMarked = same?.spec.taints?.some(({ key }) => key !== 'node.kubernetes.io/unschedulable');
+          return [...(seen === 'running' ? [] : [`AWS says that the machine is ${seen}`]), ...(isMarked ? ['Kubernetes has marked the node'] : [])];
+        },
+        closed: isMoved ? node.name : undefined,
         good: 'AWS replaced the node.',
       };
     },
@@ -430,6 +469,7 @@ export function createDrills({
     let load;
     let base;
     let problems = [];
+    let state = ''; // the last one, in words
     let last = first;
     drill.outcome = 'broken off';
     try {
@@ -444,8 +484,8 @@ export function createDrills({
       });
       if (passed() + toWait + SETTLE > end) throw new Error('no time: preparing it took too long');
     } catch (error) {
+      const more = error.more ?? prepared?.undo?.() ?? '';
       deadline = passed() + LAST;
-      const more = prepared?.undo?.() ?? '';
       drill.reason = `nothing was broken. ${plain(isRemoved() ? 'the environment is being removed' : error.message, 600)}${more}`;
       return;
     }
@@ -468,38 +508,44 @@ export function createDrills({
         // Red in any case. But what was perhaps broken must be measured, and must recover.
         drill.doubt = plain(error.message);
       }
-      let unknown;
+      const round = rounds();
+      let at;
+      let silent;
+      let isDenied = false; // the last answer about the failure was "not yet", and nothing since then was left without an answer
+      let isQuiet = false;
       for (;;) {
-        const began = passed();
+        round.begin();
         try {
-          last = look(limit);
-          problems = [...problemsIn(last), ...(prepared.problems?.(last) ?? [])];
-          unknown = 'nobody could check';
-          drill.proof ??= prepared.happened(last);
-          unknown = undefined;
+          const found = look(limit);
+          const read = problemsIn(found, prepared.closed);
+          [last, problems, at] = [found, read, passed()];
+          drill.proof ??= prepared.happened(found);
+          problems = [...read, ...(prepared.problems?.(found, Boolean(drill.proof)) ?? [])];
+          isDenied = !drill.proof;
+          silent = undefined;
           if (drill.proof && problems.length === 0) {
             drill.repair = passed() - from;
             break;
           }
+          round.complete();
         } catch (error) {
           if (error.isFinal) throw error;
-          unknown ??= 'nobody could check';
-          problems = [plain(error.message)];
+          silent = plain(error.message);
+          // The end of the time has cut this question off. That says nothing about the failure. Any other silence does: it can have come after the last "not yet".
+          if (passed() + 1 < limit) isDenied = false;
         }
         stopIfRemoved();
-        // What the questions took is part of the pause, so that the time of the repair is as exact as possible.
-        const wait = Math.max(1000, EVERY - (passed() - began));
-        const isQuiet = drill.doubt && !drill.proof && problems.length === 0;
-        if (passed() + wait >= (isQuiet ? Math.min(limit, from + DOUBT) : limit)) break;
-        await sleep(wait);
+        isQuiet = Boolean(drill.doubt) && isDenied && silent === undefined && problems.length === 0;
+        if (!await round.pause(isQuiet ? Math.min(limit, from + DOUBT) : limit)) break;
       }
+      state = told(problems.join('; '), at, silent) ?? '';
       if (drill.doubt) {
         drill.outcome = 'no clear answer';
-        throw final(`${drill.proof ? 'there was no clear answer, but it happened' : 'there was no clear answer, so nobody knows whether something was broken'}${drill.repair === undefined && problems.length > 0 ? `. The last state: ${problems.join('; ')}` : ''}. The answer was: ${drill.doubt}`);
+        throw final(`${drill.proof ? 'there was no clear answer, but it happened' : 'there was no clear answer, so nobody knows whether something was broken'}${isQuiet ? '. Everything stayed healthy for a minute, and nothing showed the failure' : ''}${drill.repair === undefined && state ? `. The last state: ${state}` : ''}. The answer was: ${drill.doubt}`);
       }
       if (!drill.proof) {
-        drill.outcome = unknown ? 'not proven' : 'never happened';
-        throw final(`${unknown ? 'nobody knows whether the failure happened' : 'the failure never happened'}, so this proves nothing${problems.length > 0 ? `. The last state: ${problems.join('; ')}` : ''}`);
+        drill.outcome = isDenied ? 'never happened' : 'not proven';
+        throw final(`${isDenied ? 'the failure never happened' : 'nobody knows whether the failure happened'}, so this proves nothing${state ? `. The last state: ${state}` : ''}`);
       }
     } catch (error) {
       reason = plain(error.message, 600);
@@ -508,6 +554,7 @@ export function createDrills({
     deadline = over + COUNT;
     try { prepared.clean?.(); } catch { /* it ends by itself after 30 seconds */ }
     const more = drill.proof ? '' : prepared.undo?.() ?? '';
+    deadline = over + COUNT; // undo() has set its own
     await count(drill, load, base, over, over + COUNT);
     if (reason) {
       drill.reason = reason + more;
@@ -517,7 +564,7 @@ export function createDrills({
     const reasons = [
       ...(drill.missing > 0 ? [`${drill.missing} steps of ${STEP / 1000} seconds have no numbers from the program "load"`] : []),
       ...(drill.failing > failing || drill.atLeast > failing ? [`requests failed for ${drill.missing > 0 ? 'at least ' : ''}${Math.round((drill.failing ?? drill.atLeast) / 1000)} seconds, allowed are ${failing / 1000}`] : []),
-      ...(drill.repair === undefined ? [`not everything was healthy again after ${shown(toWait)}: ${problems.join('; ')}`]
+      ...(drill.repair === undefined ? [`not everything was healthy again after ${shown(toWait)}: ${state}`]
         : drill.repair > (repair ?? Infinity) ? [`the repair took ${Math.round(drill.repair / 1000)} seconds, allowed are ${repair / 1000}`] : []),
     ];
     if (drill.repair !== undefined) {

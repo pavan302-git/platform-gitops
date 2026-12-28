@@ -331,7 +331,8 @@ start it again.
   - **"refused":** a right is missing, or the request made no sense, so nothing was broken. "AccessDenied" or "UnauthorizedOperation" means that the stack still
     has the old template: update it.
   - **"no clear answer":** AWS or Kubernetes gave another error, or none. Then `drills` looked for the proof itself. "but it happened" means that the failure was
-    real, and its numbers are in the report. "nobody knows whether something was broken" means that there was no proof: look with `verify-environment`.
+    real, and its numbers are in the report. "nobody knows whether something was broken" means that there was no proof: look with
+    `verify-environment`. "Everything stayed healthy for a minute, and nothing showed the failure" means that probably nothing was broken.
   - **"never happened":** AWS or Kubernetes said yes, but nothing broke. So the drill proves nothing. Start it again.
   - **"not proven":** something may have happened, but the question about it got no answer.
 
@@ -346,7 +347,8 @@ start it again.
     If you cancelled it, or GitHub stopped it, its mark stays: no more drills in this environment. Run `down`, and then `up`.
   - **"not everything is healthy":** the message says what is not ready. Look at it, or wait and start again. After a drill, it means that this one did not recover.
 
-  The messages of a drill:
+  The messages of a drill. "(read ... seconds before the end). The last question got no answer" can follow each of them: the state before it is the last one that
+  was really read. The time was over, or AWS or Kubernetes was silent.
   - **"nobody measures":** the program `load` shows no numbers, so nothing was broken. Look at its pod in `notes-api`.
   - **"not everything was healthy again after ...":** the message names what is missing. "2 of 2 nodes are ready" means that AWS has not brought the
     new node: open EKS, the cluster, Compute, the group of nodes, Health issues. The removal works with two nodes too.
