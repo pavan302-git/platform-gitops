@@ -1,9 +1,13 @@
 // The program that sends requests in the cluster, against a real server.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { EVERY, startLoad } from '../cluster/notes-api/files/load.mjs';
 
 async function run(answer, options, enough) {
@@ -38,6 +42,28 @@ test('no answer and a broken one count as failed, and it goes on', { timeout: 20
     else if (number % 3 === 1) outgoing.end('x');
   }, { timeout: 60 }, (answers) => answers.none >= 60 && answers[200] >= 20);
   assert.deepEqual(Object.keys(lines.at(-1).answers), ['200', 'none']);
+});
+
+test('it starts as a program from a ConfigMap, where every file is a link', { timeout: 60_000 }, async (t) => {
+  // Like Kubernetes: load.mjs -> ..data/load.mjs, and ..data -> a folder with a time as its name.
+  const folder = mkdtempSync(join(tmpdir(), 'platform-gitops-load-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const real = join(folder, '..2026_01_31');
+  mkdirSync(real);
+  copyFileSync(fileURLToPath(new URL('../cluster/notes-api/files/load.mjs', import.meta.url)), join(real, 'load.mjs'));
+  symlinkSync(real, join(folder, '..data'), 'junction'); // the only kind of link that Windows allows everybody
+  let program = join(folder, 'load.mjs');
+  if (process.platform === 'win32') program = join(folder, '..data', 'load.mjs'); // so here only the folder is a link
+  else symlinkSync(join('..data', 'load.mjs'), program);
+
+  let arrived;
+  const request = new Promise((resolve) => { arrived = resolve; });
+  const server = createServer((incoming, outgoing) => { outgoing.end('x'); arrived(`${incoming.method} ${incoming.url}`); });
+  await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+  const child = spawn(process.execPath, [program], { env: { ...process.env, TARGET: `http://127.0.0.1:${server.address().port}` }, stdio: 'ignore' });
+  t.after(() => { child.kill('SIGKILL'); server.closeAllConnections(); server.close(); });
+  const ended = new Promise((resolve) => { child.on('exit', (code) => resolve(`it ended with code ${code}`)); });
+  assert.equal(await Promise.race([request, ended]), 'POST /notes');
 });
 
 test('it stays below the rate limit of the app, with some room', () => {

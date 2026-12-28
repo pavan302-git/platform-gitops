@@ -1,5 +1,6 @@
 // Sends steady requests through the gateway, so that a new version can be measured. Runs in the cluster with the image of the app.
 // It is one client: 279 requests in 60 seconds, and the rate limit there is 300.
+import { realpathSync } from 'node:fs';
 import { Agent, request } from 'node:http';
 import { fileURLToPath } from 'node:url';
 
@@ -39,7 +40,8 @@ export function startLoad(url, { every = EVERY, report = 5000, timeout = 5000, l
   return () => { timers.forEach(clearInterval); agent.destroy(); };
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// In the cluster, this file is a link. import.meta.url is what it leads to, and process.argv[1] the link itself.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const stop = startLoad(process.env.TARGET);
   process.on('SIGTERM', () => { stop(); process.exit(0); });
 }
