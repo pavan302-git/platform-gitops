@@ -30,6 +30,7 @@ spec:
     - { group: batch, kind: Job }
     - { group: external-secrets.io, kind: ExternalSecret }
     - { group: external-secrets.io, kind: SecretStore }
+    - { group: gateway.envoyproxy.io, kind: BackendTrafficPolicy }
     - { group: gateway.envoyproxy.io, kind: EnvoyProxy }
     - { group: gateway.networking.k8s.io, kind: Gateway }
     - { group: gateway.networking.k8s.io, kind: HTTPRoute }

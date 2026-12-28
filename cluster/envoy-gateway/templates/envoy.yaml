@@ -14,7 +14,15 @@ spec:
         name: gateway # scripts/deploy.js opens its tunnel to this name
         type: ClusterIP
       envoyDeployment:
-        replicas: 1
+        replicas: 2
+        pod:
+          # Never both on one node, so that losing a node leaves one. With three nodes, the other one always finds a place again.
+          affinity:
+            podAntiAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels: { app.kubernetes.io/component: proxy, gateway.envoyproxy.io/owning-gateway-name: notes-api }
         container:
           resources:
             requests: { cpu: 50m, memory: 128Mi }
