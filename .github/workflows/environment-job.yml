@@ -1,11 +1,11 @@
-# The jobs of up.yml, down.yml and remove-expired.yml. They cannot be started on their own.
+# The jobs of up.yml, down.yml, remove-expired.yml and drills.yml. They cannot be started on their own.
 # The role in AWS trusts exactly this file on main. Another name or place needs a change in aws/foundation.yaml first.
 name: environment-job
 on:
   workflow_call:
     inputs:
       operation:
-        description: up, down or remove-expired
+        description: up, down, remove-expired or drills
         type: string
         required: true
     secrets:
@@ -56,8 +56,8 @@ jobs:
 
   run:
     needs: look
-    # Without !cancelled(), the job would be skipped together with "look".
-    if: ${{ !cancelled() && (inputs.operation != 'remove-expired' || needs.look.outputs.expired == 'true') }}
+    # Without !cancelled(), the job would be skipped together with "look". "drills" must never create or remove anything.
+    if: ${{ !cancelled() && inputs.operation != 'drills' && (inputs.operation != 'remove-expired' || needs.look.outputs.expired == 'true') }}
     concurrency: # one at a time, and a running one is never cancelled
       group: environment
       cancel-in-progress: false
@@ -168,3 +168,46 @@ jobs:
       - run: node scripts/releases.js
         env:
           EXPIRES_AT: ${{ needs.run.outputs.expires-at }}
+
+  # Only for drills: causes three real failures in the running environment, and writes a report on the page of this run. It waits for no other
+  # job and is outside the queue, so "down" works in the meantime. scripts/drills.js refuses if there is no environment or a release runs.
+  drills:
+    if: ${{ !cancelled() && inputs.operation == 'drills' }}
+    runs-on: ubuntu-latest
+    # scripts/drills.js stops before that, so that the report still appears.
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write # to sign in to AWS
+    env:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+    steps:
+      - name: Check the variable AWS_ACCOUNT_ID
+        run: |
+          if [[ ! "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
+            echo "::error::The GitHub variable AWS_ACCOUNT_ID is missing or is not 12 digits. See README.md."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 1
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts
+        timeout-minutes: 1
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        id: sign-in
+        timeout-minutes: 1
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/notes-api-environment
+          aws-region: us-east-2
+          role-duration-seconds: 1800 # longer than this job
+          retry-max-attempts: 3
+      - name: Explain a refused sign-in
+        if: failure() && steps.sign-in.outcome == 'failure'
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::AWS only accepts this workflow on main. This run is on $GITHUB_REF_NAME. Start it again and choose main."
+          else
+            echo "::error::The sign-in to AWS failed. README.md explains the message in the step above."
+          fi
+      - run: node scripts/drills.js

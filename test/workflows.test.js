@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { parse } from 'yaml';
+import { UNTIL } from '../scripts/drills.js';
 
 const folder = new URL('../.github/workflows/', import.meta.url);
 const workflows = Object.fromEntries(readdirSync(folder)
@@ -19,10 +20,12 @@ test('only the jobs that sign in may ask for an identity token', () => {
     { file: 'check-foundation-job.yml', name: 'check', permissions },
     { file: 'check-foundation.yml', name: 'check', permissions },
     { file: 'down.yml', name: 'down', permissions: alsoReadsWorkflows },
+    { file: 'drills.yml', name: 'drills', permissions: alsoReadsWorkflows },
     { file: 'environment-job.yml', name: 'look', permissions },
     { file: 'environment-job.yml', name: 'run', permissions: alsoReadsWorkflows },
     { file: 'environment-job.yml', name: 'deploy', permissions },
     { file: 'environment-job.yml', name: 'releases', permissions },
+    { file: 'environment-job.yml', name: 'drills', permissions },
     { file: 'remove-expired.yml', name: 'remove-expired', permissions: alsoReadsWorkflows },
     { file: 'up.yml', name: 'up', permissions: alsoReadsWorkflows },
     { file: 'up.yml', name: 'remove', permissions: alsoReadsWorkflows },
@@ -40,6 +43,7 @@ test('the jobs that sign in only start by hand or by the schedule, never for a p
     'check-foundation-job.yml': ['workflow_call'],
     'check-foundation.yml': ['workflow_dispatch'],
     'down.yml': ['workflow_dispatch'],
+    'drills.yml': ['workflow_dispatch'],
     'environment-job.yml': ['workflow_call'],
     'remove-expired.yml': ['schedule'],
     'show-ids.yml': ['workflow_dispatch'],
@@ -50,7 +54,7 @@ test('the jobs that sign in only start by hand or by the schedule, never for a p
   });
   const callersOf = (name) => jobs.filter(({ uses }) => uses?.includes(name)).map(({ file }) => file);
   assert.deepEqual(callersOf('/check-foundation-job.yml'), ['check-foundation.yml']);
-  assert.deepEqual(callersOf('/environment-job.yml'), ['down.yml', 'remove-expired.yml', 'up.yml', 'up.yml']);
+  assert.deepEqual(callersOf('/environment-job.yml'), ['down.yml', 'drills.yml', 'remove-expired.yml', 'up.yml', 'up.yml']);
   assert.deepEqual(callersOf('/verify-environment-job.yml'), ['verify-environment.yml']);
   // No choice of the time either: it is always 1 hour.
   for (const { on } of Object.values(workflows)) assert.ok(!on.workflow_dispatch, 'a workflow must not ask for input');
@@ -60,16 +64,17 @@ test('remove-expired runs every 30 minutes, not on the hour', () => {
   assert.deepEqual(workflows['remove-expired.yml'].on, { schedule: [{ cron: '13,43 * * * *' }] });
 });
 
-test('up, down and remove-expired each run their own operation', () => {
-  for (const name of ['up', 'down', 'remove-expired']) {
+test('up, down, remove-expired and drills each run their own operation', () => {
+  for (const name of ['up', 'down', 'remove-expired', 'drills']) {
     assert.deepEqual(workflows[`${name}.yml`].jobs[name].with, { operation: name });
   }
-  const { look, run, deploy, releases } = workflows['environment-job.yml'].jobs;
+  const { look, run, deploy, releases, drills } = workflows['environment-job.yml'].jobs;
   const commands = ({ steps }) => steps.map((step) => step.run ?? '').filter((command) => command.startsWith('node'));
   assert.deepEqual(commands(look), ['node scripts/environment.js look']);
   assert.deepEqual(commands(run), ['node scripts/environment.js "$OPERATION"']);
   assert.deepEqual(commands(deploy), ['node scripts/deploy.js deploy']);
   assert.deepEqual(commands(releases), ['node scripts/releases.js']);
+  assert.deepEqual(commands(drills), ['node scripts/drills.js']);
   assert.deepEqual(commands(workflows['verify-environment-job.yml'].jobs['verify-environment']), ['node scripts/environment.js verify', 'node scripts/deploy.js check']);
 });
 
@@ -163,6 +168,43 @@ test('releases only runs after a green deploy, has its own sign-in, and nothing 
   assert.deepEqual(releases.steps.at(-1), { run: 'node scripts/releases.js', env: { EXPIRES_AT: '${{ needs.run.outputs.expires-at }}' } });
 });
 
+// With the most dangerous answers for each operation: an environment is expired, and everything before a job was green.
+test('each operation runs exactly its jobs, and drills never one that creates or removes', () => {
+  const all = workflows['environment-job.yml'].jobs;
+  assert.deepEqual(Object.keys(all), ['look', 'run', 'deploy', 'releases', 'drills']);
+  const green = { result: 'success', outputs: { expired: 'true', 'expires-at': '2026-01-31T13:00:00Z' } };
+  const started = (operation, look = green, cancelled = false) => Object.keys(all).filter((name) => runs(all[name].if, { cancelled, inputs: { operation }, look, run: green, deploy: green }));
+  assert.deepEqual(started('up'), ['run', 'deploy', 'releases']);
+  assert.deepEqual(started('down'), ['run']);
+  assert.deepEqual(started('remove-expired'), ['look', 'run']);
+  assert.deepEqual(started('remove-expired', { result: 'success', outputs: { expired: 'false' } }), ['look']);
+  assert.deepEqual(started('drills'), ['drills']);
+  assert.deepEqual(started('drills', { result: 'skipped', outputs: {} }), ['drills']);
+  for (const operation of ['up', 'down', 'remove-expired', 'drills']) assert.deepEqual(started(operation, green, true), [], 'cancelled');
+});
+
+test('drills waits for nothing, nothing waits for it, and "down" works in the meantime', () => {
+  const { drills, releases, ...others } = workflows['environment-job.yml'].jobs;
+  assert.deepEqual(Object.keys(drills), Object.keys(releases).filter((key) => key !== 'needs'), 'no queue, and no need of another job');
+  for (const { needs } of [releases, ...Object.values(others)]) assert.ok(![needs].flat().includes('drills'));
+  assert.deepEqual(drills.env, { AWS_ACCOUNT_ID: '${{ secrets.AWS_ACCOUNT_ID }}' });
+  assert.deepEqual(drills.steps.at(-1), { run: 'node scripts/drills.js' });
+  // What the steps before may take, the script and 2 minutes more fit into the job, and the sign-in lasts longer than the job.
+  const before = drills.steps.reduce((sum, step) => sum + (step['timeout-minutes'] ?? 0), 0);
+  assert.equal(before, 3);
+  assert.ok(before * 60_000 + UNTIL.end + 120_000 <= drills['timeout-minutes'] * 60_000);
+  assert.ok(drills.steps.find(({ id }) => id === 'sign-in').with['role-duration-seconds'] >= drills['timeout-minutes'] * 60 + 300);
+});
+
+test('who starts another file gives it at least the rights that each of its jobs asks for', () => {
+  // GitHub checks this before the start, also for jobs that would be skipped.
+  for (const { file, name, uses, permissions } of jobs.filter((job) => job.uses)) {
+    for (const { permissions: asked = {} } of Object.values(workflows[uses.split('/').at(-1)].jobs)) {
+      for (const [right, value] of Object.entries(asked)) assert.equal(permissions[right], value, `${file} ${name}: ${right}`);
+    }
+  }
+});
+
 test('wait and remove also run when up breaks off, but not when up refused, removed everything itself, or was cancelled', () => {
   const { wait, remove } = workflows['up.yml'].jobs;
   const up = (result, time, cancelled) => runs(wait.if, { cancelled, up: { result, outputs: { 'expires-at': time } } });
@@ -211,7 +253,7 @@ test('up and removal share one queue, and nothing cancels a running one', () => 
   // GitHub keeps only one waiting run. So the schedule looks at the time first, outside the queue.
   assert.equal(look.if, "${{ !cancelled() && inputs.operation == 'remove-expired' }}");
   assert.equal(run.needs, 'look');
-  assert.equal(run.if, "${{ !cancelled() && (inputs.operation != 'remove-expired' || needs.look.outputs.expired == 'true') }}");
+  assert.equal(run.if, "${{ !cancelled() && inputs.operation != 'drills' && (inputs.operation != 'remove-expired' || needs.look.outputs.expired == 'true') }}");
   for (const { file, name, concurrency } of jobs) {
     if (name !== 'run') assert.equal(concurrency, undefined, `${file} ${name}`);
   }
@@ -236,12 +278,13 @@ test('each job signs in with its own role', () => {
     ['environment-job.yml run', 'notes-api-environment'],
     ['environment-job.yml deploy', 'notes-api-environment'],
     ['environment-job.yml releases', 'notes-api-environment'],
+    ['environment-job.yml drills', 'notes-api-environment'],
     ['verify-environment-job.yml verify-environment', 'notes-api-check'],
   ]);
 });
 
 test('the account number only travels as a secret, so GitHub masks it', () => {
-  const starters = ['check-foundation.yml', 'down.yml', 'remove-expired.yml', 'up.yml', 'verify-environment.yml'];
+  const starters = ['check-foundation.yml', 'down.yml', 'drills.yml', 'remove-expired.yml', 'up.yml', 'verify-environment.yml'];
   for (const file of readdirSync(folder)) {
     const uses = readFileSync(new URL(file, folder), 'utf8').match(/vars\.\w+/g) ?? [];
     const number = file === 'up.yml' ? 2 : 1; // "up" and "remove"
@@ -251,7 +294,7 @@ test('the account number only travels as a secret, so GitHub masks it', () => {
     for (const [name, { uses, secrets }] of Object.entries(workflows[file].jobs)) {
       const expected = `${file} ${name}` === 'up.yml wait' ? undefined : {
         AWS_ACCOUNT_ID: '${{ vars.AWS_ACCOUNT_ID }}',
-        ...(file !== 'check-foundation.yml' && { AWS_READER_ARN: '${{ secrets.AWS_READER_ARN }}' }),
+        ...(!['check-foundation.yml', 'drills.yml'].includes(file) && { AWS_READER_ARN: '${{ secrets.AWS_READER_ARN }}' }),
       };
       assert.deepEqual(secrets, expected, `${file} ${name}`);
       assert.equal(uses !== undefined, expected !== undefined, `${file} ${name}`);
