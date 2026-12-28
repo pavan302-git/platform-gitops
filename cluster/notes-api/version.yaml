@@ -1,6 +1,7 @@
 # Two versions of notes-api, each as the full commit id on main of notes-api, 40 characters. README.md says how to choose them.
 # "up" first installs "before", and then releases "version" in steps. They may be the same.
-# "before" must have the setting RATE_LIMIT_MAX, so it cannot be older than 5f0d232. These two differ only in tests and docs, but are two images.
+# "before" must have the setting RATE_LIMIT_MAX, so it cannot be older than 5f0d232. "version" must know incidents, so it cannot be older than cc75250.
+# These two differ in the incidents: "before" has none, and "version" brings a migration that only adds two tables.
 # Only zeros mean that nobody has chosen one yet: then "up" refuses.
-version: "68a36dd4d7bdccdcbc69f14d09b69460316e7c67"
-before: "5f0d232ffafddfea1e1257f0302d829225805969"
+version: "cc7525088918d178a9cd2048e2c7e48a56a4cda2"
+before: "c7a0dd2b0d4a27de22ad2b2206ed5d0ea31425bf"

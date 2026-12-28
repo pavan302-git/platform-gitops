@@ -163,6 +163,53 @@ export function ask(method, path, { headers = {}, body, port = PORT } = {}) {
   });
 }
 
+// Right after the start, Kubernetes can refuse a tunnel although the gateway is ready. So another one is opened until the limit,
+// and never two at once. Returns one that has let a request through.
+async function openTunnel({ kubectl, send, sleep, clock, limit: last }) {
+  const limit = Math.min(clock() + 2 * MINUTE, last);
+  for (;;) {
+    let reason;
+    let tunnel;
+    try {
+      tunnel = kubectl.tunnel();
+      const enough = Math.min(clock() + 15_000, limit);
+      do {
+        await sleep(1000);
+        if (tunnel.problem() !== undefined) break;
+        // "/" never reaches the app, so it does not count for the limit.
+        const answer = await send('GET', '/').catch((error) => error);
+        if (answer.status) return tunnel;
+        reason = safe(answer.message);
+      } while (clock() < enough);
+      reason = [tunnel.problem() ?? reason, tunnel.complaint()].filter(Boolean).join('. ');
+    } catch (error) {
+      reason = safe(error.message);
+    }
+    await tunnel?.close();
+    if (clock() + 5000 >= limit) throw new Error(`no tunnel to the gateway: ${reason}`);
+    await sleep(5000);
+  }
+}
+
+// Opens a tunnel, runs use(send), and always closes the tunnel. limit: when use must be over. Closing can take half a minute more.
+// what: the name of use, if it takes too long. timer: waits beside use, while sleep waits between two tries.
+export async function throughTunnel({ kubectl, send, sleep, clock, limit, what, timer = pause }, use) {
+  const tunnel = await openTunnel({ kubectl, send, sleep, clock, limit });
+  try {
+    const abort = new AbortController();
+    try {
+      await Promise.race([
+        use(send),
+        timer(Math.max(1, limit - clock()), undefined, { signal: abort.signal, ref: false }).then(() => { throw new Error(`${what} took too long`); }),
+      ]);
+    } finally {
+      abort.abort();
+    }
+  } finally {
+    await tunnel.close();
+  }
+}
+
 // What a client sees. The tunnel makes all requests come from one address, so together they are one client.
 // limit: how many requests it may make in 60 seconds. Without a setting, the app allows 10.
 export async function testGateway(send, { limit = 10, sleep = pause, now = () => performance.now() } = {}) {
@@ -204,11 +251,13 @@ export async function testGateway(send, { limit = 10, sleep = pause, now = () =>
   }
 
   // Envoy itself answers 404 with an empty body. The app always answers with text.
-  for (const path of ['/metrics', '/ready', '/health', '/']) {
+  for (const path of ['/metrics', '/ready', '/health', '/', '/notesx', '/incidentsx']) {
     const answer = await send('GET', path);
     expect(answer.status === 404 && answer.text === '', `${path} gives ${shown(answer)}, not the 404 of the gateway`);
   }
-  for (const path of ['/notes/../metrics', '/notes/%2e%2e/metrics', '/notes/..%2fmetrics', '/notes\\..\\metrics', '/notes/../ready', '/notes/../health']) {
+  // Also below /incidents: the version that runs here may not know them, but the gateway passes them on.
+  const detours = ['/../metrics', '/%2e%2e/metrics', '/..%2fmetrics', '\\..\\metrics', '/../ready', '/../health'];
+  for (const path of ['/notes', '/incidents'].flatMap((start) => detours.map((rest) => `${start}${rest}`))) {
     const answer = await send('GET', path);
     expect(answer.status >= 300 && answer.status < 500, `${path} gives ${shown(answer)}, so it leads around the limits of the gateway`);
   }
@@ -307,51 +356,6 @@ export function createDeploy({
 
   const listGateways = (timeout) => list(timeout, 'gateways.gateway.networking.k8s.io', '--namespace', NAME);
 
-  // Right after the start, Kubernetes can refuse a tunnel although the gateway is ready. So another one is opened until the limit,
-  // and never two at once. Returns one that has let a request through.
-  async function openTunnel() {
-    const limit = Math.min(clock() + 2 * MINUTE, UNTIL.test);
-    for (;;) {
-      let reason;
-      let tunnel;
-      try {
-        tunnel = kubectl.tunnel();
-        const enough = Math.min(clock() + 15_000, limit);
-        do {
-          await sleep(1000);
-          if (tunnel.problem() !== undefined) break;
-          // "/" never reaches the app, so it does not count for the limit.
-          const answer = await send('GET', '/').catch((error) => error);
-          if (answer.status) return tunnel;
-          reason = safe(answer.message);
-        } while (clock() < enough);
-        reason = [tunnel.problem() ?? reason, tunnel.complaint()].filter(Boolean).join('. ');
-      } catch (error) {
-        reason = safe(error.message);
-      }
-      await tunnel?.close();
-      if (clock() + 5000 >= limit) throw new Error(`no tunnel to the gateway: ${reason}`);
-      await sleep(5000);
-    }
-  }
-
-  async function testThroughTunnel() {
-    const tunnel = await openTunnel();
-    try {
-      const abort = new AbortController();
-      try {
-        await Promise.race([
-          test(send),
-          pause(Math.max(1, UNTIL.test - clock()), undefined, { signal: abort.signal, ref: false }).then(() => { throw new Error('the test through the gateway took too long'); }),
-        ]);
-      } finally {
-        abort.abort();
-      }
-    } finally {
-      await tunnel.close();
-    }
-  }
-
   // For the log, after a failure. Every part for itself, because a cluster with problems can refuse one of them.
   function diagnose() {
     const say = (title, look) => {
@@ -421,7 +425,7 @@ export function createDeploy({
     log(`notes-api runs, in the version ${tag}.`);
     await until(UNTIL.gateway, 'the gateway', (timeout) => gatewayState(listGateways(timeout)));
 
-    await testThroughTunnel();
+    await throughTunnel({ kubectl, send, sleep, clock, limit: UNTIL.test, what: 'the test through the gateway' }, test);
     log('The test through the gateway passed.');
   }
 

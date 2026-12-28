@@ -6,7 +6,8 @@ Where [notes-api](https://github.com/pavan302-git/notes-api) runs. It has two pa
   a place for the state of Terraform, and an email before costs surprise us. It costs cents per month, and
   nothing in it is paid by the hour.
 - **An environment that removes itself.** An EKS cluster with three nodes and a Postgres database, for 1 hour. In the
-  cluster, Argo CD installs notes-api and a gateway from this repository. Then two releases show that a bad version is taken back. If you want, `drills` then breaks
+  cluster, Argo CD installs notes-api and a gateway from this repository. The gateway passes on only `/notes` and `/incidents`. Then two releases
+  show that a bad version is taken back, and in between a test records an incident. If you want, `drills` then breaks
   three things on purpose and measures what a client notices. It costs about 27 cents per hour.
 
 `aws/foundation.yaml` describes the foundation. **You** create and update it, in the AWS console. GitHub
@@ -92,14 +93,16 @@ Argo CD and the gateway, but no secrets, and you cannot change anything. Without
 `cluster/notes-api/version.yaml` names two versions of notes-api. Each is the full commit id, 40 characters, of a commit on `main` of
 `notes-api`. As long as one has only zeros, `up` refuses, before it creates anything. It also refuses if the registry does not have both images.
 
-- **`version`:** the one that you want. `up` releases it in steps.
+- **`version`:** the one that you want. `up` releases it in steps. It must know incidents, so it cannot be older than `cc75250`. Otherwise `releases` is red.
 - **`before`:** the one that `up` installs first. Normally the value that `version` had until now.
 - **Both can be the same.** The releases still happen, and the report says so. But `before` also needs
   the setting `RATE_LIMIT_MAX` of ticket 016, so it cannot be older than `5f0d232`. Without it, the test of `deploy` fails.
+- **Now:** `before` knows no incidents, and `version` does. Its migration only adds two tables. During the release, the old version answers 404
+  to `/incidents`. That is expected.
 
 1. In `notes-api`, open Actions, the newest green run of `verify` on `main`, and its job `publish`: it uploaded the image. Or open ECR
-   in the AWS console, in us-east-2, the repository `notes-api`: the tag of the image is the commit id. It must contain ticket 016,
-   or the test of `deploy` fails.
+   in the AWS console, in us-east-2, the repository `notes-api`: the tag of the image is the commit id. It must contain ticket 020,
+   or `releases` fails.
 2. In `cluster/notes-api/version.yaml`, copy the old `version` to `before`, and write the new id into `version`. Do it in a pull request, and merge it. Then start `up`.
 
 The registry keeps only the 10 newest images, so an old `before` can be gone.
@@ -141,6 +144,8 @@ and 14 minutes. AWS can be slower or faster.
 - **Installing, 4 minutes:** `deploy` stops after 18, and GitHub after 20.
 - **The two releases, 8 and a half minutes:** the good one 5, the bad one 2 and a half, and taking the wrong setting back less than 1. The script
   stops after 17, and GitHub after 20. They also never run into the last 5 minutes of the hour. About 35 minutes are left for you.
+- **The incident between them:** some seconds, an estimate, because it has not run on AWS yet. The check gives up after 2 minutes, and closing its
+  tunnel can take half a minute more. It ends so early that the bad release keeps its time, and the 17 minutes stay the same.
 - **Creating, 12 minutes:** the cluster 8, then the nodes 2 and a half. The database takes 5, at the same time as the cluster.
 - **Removing, 12 minutes:** the nodes 8, then the cluster 2 and a half. The database takes 2, at the same time as the nodes.
 
@@ -164,8 +169,11 @@ waits for the hour, and `remove` tries again. The run stays red then, also if `r
 
 Open the run of `up` and its page Summary. The report is below the jobs. It also appears if `releases` is red, with what is known until then.
 
-- **The first line** is green only if both releases ended as they should. Otherwise the reasons follow.
+- **The first line** is green only if both releases ended as they should and the incident worked. Otherwise the reasons follow.
 - **1. Good release:** your version. It should go through 10 and 50 percent to 100.
+- **Incident:** after the good release, `releases` creates an incident through the gateway, adds an entry, resolves it and reads it back. Each
+  answer must be what was sent. The table shows each step, or which one failed. "not tried" means that an earlier one failed, and "not checked"
+  that the good release failed or that there was no time. A failed step makes `releases` red, but the bad release still runs, because it tests something else.
 - **2. Bad release:** the same version with a wrong setting for the database. It starts and says that it is ready, but every request about notes
   fails with 503. It should be stopped after 10 percent, because of its share of errors. That setting is never in git.
 - **"Requests that failed":** what the program in the cluster saw that sends steady requests, 4 to 5 in a second. In the bad release,
@@ -298,6 +306,13 @@ start it again.
   then `up`.
   - **"Good release: stopped ...":** your version had too many errors or was too slow. The old one goes on running.
     Correct it in `notes-api`, and choose the new version. If the numbers are only just over a limit, it can be chance: try once more.
+  - **"The incident: ... failed":** the version went through, but one step of the check failed. The name of the step and the reason follow. No request is
+    sent twice, so one lost answer is enough, and the incident may be stored all the same. It disappears with the environment.
+    - **"the answer was 404":** with `not_found`, `version` is too old and knows no incidents. Without any text, the gateway does not pass them on:
+      look at `cluster/notes-api/templates/gateway.yaml`.
+    - **"the answer was 503":** the database did not answer, or the two tables are missing. Look at the pods in `notes-api`.
+    - **"... is ..., not ...":** the app answered something else than what was sent. Correct it in `notes-api`.
+    - **"no answer", "no tunnel to the gateway" or "the check took too long":** probably the connection from GitHub to the cluster. Try once more.
   - **"it was not stopped by a question to Prometheus. Argo Rollouts says: ...":** the new version did not get ready within 3 minutes, so nothing
     was measured. Look at its pods in `notes-api`, or run `up` again and look at once. The old version goes on running.
   - **"it went through with ... good analyses, not 2":** the version runs, but Prometheus was not asked twice. The steps in
@@ -317,7 +332,7 @@ start it again.
   - **"it took too long":** the last state is in the message. "waiting" means that Argo CD has not installed the version, "running" that Argo Rollouts
     did not go on.
   - **"Argo CD could not install it":** often the migrations failed. The old version goes on running.
-  - **"nearly over":** creating and installing took so long that there was no time for a release. Nothing is wrong with the version.
+  - **"nearly over":** creating and installing took so long that there was no time for a release or for the incident. Nothing is wrong with the version.
   - **"another version was released":** `main` changed while `up` was running.
   - **"The wrong setting: ..." is not "taken back":** the report says what the script saw last. The workflow `down` ends each of these. The setting
     is not in git, so the next `up` starts without it.

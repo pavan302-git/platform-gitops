@@ -138,6 +138,22 @@ function section(release, index) {
   ].join('\n\n');
 }
 
+// What the check of the incident does, in this order. scripts/releases.js runs them.
+export const INCIDENT_STEPS = ['opening the tunnel', 'creating it', 'adding an entry', 'resolving it', 'reading it back'];
+
+function incidentSection(incident) {
+  if (!incident) return '## Incident: not checked\n\nNobody knows whether incidents work in this version. The first lines of the report say what went wrong before.';
+  const { steps, failed, reason } = incident;
+  return [
+    `## Incident: ${failed ? `${clean(failed, 60)} failed` : 'created, resolved and read back'}`,
+    failed ? `**Not as it should be.** ${clean(reason, 600)}.` : '**As it should be.** All of it through the gateway, after the good release.',
+    table(['Step', 'Result'], INCIDENT_STEPS.map((name) => {
+      const done = steps.find((each) => each.name === name);
+      return [name, done ? clean(done.text) : name === failed ? '**failed**' : 'not tried'];
+    })),
+  ].join('\n\n');
+}
+
 const SEEN = {
   old: 'the old version gets all requests',
   part: 'the bad version still gets a part of the requests, and those about notes get a 503',
@@ -148,14 +164,18 @@ const notRestored = ({ isOut = false, serving = 'unknown' } = {}) => `${isOut
   ? '**no longer in the application in Argo CD, but the app was not healthy in time**' : '**perhaps still in the application in Argo CD**, because nothing confirmed the change back'}. When the script looked last: ${SEEN[serving]}. The workflow down ends it`;
 
 // releases: what scripts/releases.js has measured, in their order. problems: why the job is red. Empty means green.
+// incident: undefined if it was not checked. steps: those that worked, with a text each. failed: the name of the one that did not, and reason: why.
 // left: only if the wrong setting could not be taken back. isOut: the change back has arrived in Argo CD. serving: who answers.
-export function report({ version, before, releases, problems, took, restored, left }) {
+export function report({ version, before, releases, incident, problems, took, restored, left }) {
+  const [good, ...others] = releases.map(section);
   return [
     `# Releases: ${problems.length === 0 ? 'green' : 'red'}`,
-    problems.length === 0 ? 'The good release went through, and the bad one was stopped because of its numbers.' : problems.map((problem) => `- ${clean(problem, 600)}`).join('\n'),
+    problems.length === 0 ? 'The good release went through, an incident could be recorded, and the bad release was stopped because of its numbers.' : problems.map((problem) => `- ${clean(problem, 600)}`).join('\n'),
     table(['', 'Version'], [['Before', clean(before ?? MISSING, 40)], ['Released', clean(version ?? MISSING, 40)]]),
     ...(version && version === before ? ['Both are the same, so the good release brought nothing new. It only shows that a release works.'] : []),
-    ...releases.map(section),
+    ...(good ? [good] : []),
+    incidentSection(incident),
+    ...others,
     `The wrong setting: ${{ yes: 'taken back, and everything is healthy', no: notRestored(left), unused: 'never used' }[restored]}. All of this took ${duration(took)} minutes.`,
     'Requests over the rate limit (429) count for no version. The failed requests come from the program in the cluster that sends them, everything else from Prometheus.',
     '',
