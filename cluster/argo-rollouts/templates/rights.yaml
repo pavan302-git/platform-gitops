@@ -1,0 +1,38 @@
+{{- /* The rights of the chart, with one difference: it would let the controller read the secrets of every namespace, for questions that need a
+       password. Ours need none, so it only reads those in its own namespace, where it looks for settings at its start. */ -}}
+{{- $everywhere := list }}
+{{- $here := list }}
+{{- range include "argo-rollouts.controller.roleRules" (index .Subcharts "argo-rollouts") | fromYamlArray }}
+{{- if has "secrets" .resources }}{{ $here = append $here . }}{{ else }}{{ $everywhere = append $everywhere . }}{{ end }}
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: argo-rollouts
+rules:
+  {{- toYaml $everywhere | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: argo-rollouts
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: argo-rollouts }
+subjects:
+  - { kind: ServiceAccount, name: argo-rollouts, namespace: {{ .Release.Namespace }} }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: argo-rollouts
+  namespace: {{ .Release.Namespace }}
+rules:
+  {{- toYaml $here | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argo-rollouts
+  namespace: {{ .Release.Namespace }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: argo-rollouts }
+subjects:
+  - { kind: ServiceAccount, name: argo-rollouts, namespace: {{ .Release.Namespace }} }

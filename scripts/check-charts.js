@@ -209,6 +209,11 @@ const RULES = {
     ].filter(([isRight]) => !isRight).map(([, what]) => `prometheus: ${what}`);
   },
 
+  'Argo Rollouts reads no secrets outside its own namespace'({ 'argo-rollouts': objects }) {
+    const canRead = objects.filter(({ rules }) => rules?.some(({ resources = [] }) => resources.some((each) => ['*', 'secrets'].includes(each))));
+    return canRead.every(({ kind, metadata }) => kind === 'Role' && metadata.namespace === 'argo-rollouts') ? [] : ['argo-rollouts: it can read secrets outside its own namespace'];
+  },
+
   'the controller downloads exactly one file, and compares it'({ 'argo-rollouts': objects }) {
     const text = objects.find(({ kind, metadata }) => kind === 'ConfigMap' && metadata.name === 'argo-rollouts-config')?.data.trafficRouterPlugins;
     const [plugin, ...others] = read(text ?? ''); // a list becomes its entries

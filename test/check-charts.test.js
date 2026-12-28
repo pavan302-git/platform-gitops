@@ -21,6 +21,11 @@ function after(change) {
   return problemsIn(charts);
 }
 const container = (object) => object.spec.template.spec.containers[0];
+function without(object, setting) {
+  const index = object.env.findIndex(({ name }) => name === setting);
+  assert.ok(index >= 0, setting);
+  object.env.splice(index, 1);
+}
 
 test('our charts keep every rule', () => {
   assert.deepEqual(problemsIn(copy()), []);
@@ -65,7 +70,8 @@ const broken = {
   'migrations that only run once': [(find) => { delete find('notes-api', 'Job').metadata.annotations['argocd.argoproj.io/hook-delete-policy']; }, /no step of the release/],
   'migrations of another version': [(find) => { container(find('notes-api', 'Job')).image = `REGISTRY/notes-api:${'1'.repeat(40)}`; }, /belong to another version/],
   'migrations without a time limit': [(find) => { delete find('notes-api', 'Job').spec.activeDeadlineSeconds; }, /could try for too long/],
-  'one limit for all clients': [(find) => { container(find('notes-api', 'Rollout')).env.pop(); }, /settings of the app are wrong/],
+  'one limit for all clients': [(find) => without(container(find('notes-api', 'Rollout')), 'TRUSTED_PROXY_HOPS'), /settings of the app are wrong/],
+  'a limit that is too low for the load program': [(find) => without(container(find('notes-api', 'Rollout')), 'RATE_LIMIT_MAX'), /settings of the app are wrong/],
 
   'a database that is not checked': [(find) => { const { data } = find('notes-api', 'ExternalSecret').spec.target.template; data.url = data.url.replace('verify-full', 'require'); }, /address of the database is wrong/],
   'an app before the services that a release needs': [(find) => { find('notes-api', 'Rollout').metadata.annotations['argocd.argoproj.io/sync-wave'] = '0'; }, /Rollout notes-api,Deployment load is missing or comes too early/],
@@ -91,6 +97,9 @@ const broken = {
   'a Prometheus with a disk': [(find) => { find('prometheus', 'Deployment').spec.template.spec.volumes.push({ name: 'x', persistentVolumeClaim: { claimName: 'x' } }); }, /prometheus: Deployment prometheus asks for a disk/],
   'a plugin that nobody compares': [(find) => { const { data } = find('argo-rollouts', 'ConfigMap', 'argo-rollouts-config'); data.trafficRouterPlugins = data.trafficRouterPlugins.replace(/sha256: .*/, ''); }, /plugin comes from somewhere else/],
   'a plugin from another place': [(find) => { const { data } = find('argo-rollouts', 'ConfigMap', 'argo-rollouts-config'); data.trafficRouterPlugins = data.trafficRouterPlugins.replace('github.com', 'example.org'); }, /plugin comes from somewhere else/],
+  'Argo Rollouts that reads every secret': [(find) => { find('argo-rollouts', 'ClusterRole').rules.push({ apiGroups: [''], resources: ['secrets'], verbs: ['get'] }); }, /argo-rollouts: it can read secrets outside its own namespace/],
+  'Argo Rollouts that reads everything': [(find) => { find('argo-rollouts', 'ClusterRole').rules.push({ apiGroups: ['*'], resources: ['*'], verbs: ['get'] }); }, /argo-rollouts: it can read secrets/],
+  'Argo Rollouts that reads the secrets of the app': [(find) => { find('argo-rollouts', 'Role').metadata.namespace = 'notes-api'; }, /argo-rollouts: it can read secrets/],
   'weights that Argo CD sets back': [(find) => { find('applications', 'Application', 'notes-api').spec.ignoreDifferences.shift(); }, /notes-api installs something else/],
   'weights that are only not shown': [(find) => { find('applications', 'Application', 'notes-api').spec.syncPolicy.syncOptions.pop(); }, /notes-api installs something else/],
   'differences that nobody would see': [(find) => { find('applications', 'Application', 'prometheus').spec.ignoreDifferences = []; }, /prometheus installs something else/],
@@ -139,6 +148,16 @@ test('the sum counts the system, every limit, and one more copy during a release
   const rollout = { kind: 'Rollout', metadata: {}, spec: { replicas: 2, template: { spec: { containers: [{ resources: { limits: { memory: '100Mi' } } }] } } } };
   assert.equal(room({ ...copy(), base: [rollout] }).pods - pods, 4);
   assert.ok(Number.isNaN(mebibytes(undefined)) && Number.isNaN(mebibytes('100M')));
+});
+
+test('Argo Rollouts has all rights of its chart, except for secrets, which it only reads in its own namespace', () => {
+  const rulesOf = (objects, kind) => objects.find((each) => each.kind === kind && each.metadata.name === 'argo-rollouts').rules;
+  const theirs = rulesOf(read(render('argo-rollouts', { 'argo-rollouts.controller.createClusterRole': 'true' }, ['--show-only', 'charts/argo-rollouts/templates/controller/clusterrole.yaml'])), 'ClusterRole');
+  const isSecret = ({ resources }) => resources.includes('secrets');
+  const ours = copy()['argo-rollouts'];
+  assert.deepEqual(rulesOf(ours, 'ClusterRole'), theirs.filter((rule) => !isSecret(rule)));
+  assert.deepEqual(rulesOf(ours, 'Role'), theirs.filter(isSecret));
+  assert.equal(theirs.filter(isSecret).length, 1);
 });
 
 test('the form of our own kinds refuses unknown fields, wrong values and missing fields', () => {

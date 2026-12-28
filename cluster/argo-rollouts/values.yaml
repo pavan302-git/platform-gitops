@@ -3,6 +3,7 @@ argo-rollouts:
   # Roles that would add rights to the general ones of Kubernetes. Nobody here has those.
   createClusterAggregateRoles: false
   controller:
+    createClusterRole: false # templates/rights.yaml has a smaller one
     replicas: 1
     image:
       tag: v1.11.0@sha256:33929dffd2f74bb328e16b0575c821a5afcee0c032465145b6ffd2ba491212fb
