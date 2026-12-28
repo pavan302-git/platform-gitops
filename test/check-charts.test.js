@@ -90,7 +90,7 @@ const broken = {
   'rights for everybody': [(find) => { find('argo-cd', 'RoleBinding').subjects.push({ kind: 'Group', name: 'system:authenticated' }); }, /gives rights to Group system:authenticated/],
 
   'too much memory': [(find) => { container(find('argo-cd', 'StatefulSet')).resources.limits.memory = '3Gi'; }, /all limits together/],
-  'too many pods': [(find) => { find('notes-api', 'Deployment').spec.replicas = 12; }, /pods, and there must be room/],
+  'too many pods': [(find) => { find('notes-api', 'Deployment').spec.replicas = 30; }, /pods, and there must be room/],
 };
 for (const [name, [change, expected]] of Object.entries(broken)) {
   test(`the check finds ${name}`, () => {
@@ -101,7 +101,7 @@ for (const [name, [change, expected]] of Object.entries(broken)) {
 
 test('the sum counts the system, every limit, and one more copy during a release', () => {
   const { pods, memory } = room(copy());
-  assert.equal(pods, 20);
+  assert.equal(pods, 23);
   assert.ok(memory > 4000 && memory < 6000, `${memory}`);
   const { pods: more, memory: moreMemory } = room({ ...copy(), base: [{ kind: 'Deployment', metadata: {}, spec: { replicas: 2, template: { spec: {
     initContainers: [{ resources: { limits: { memory: '1Gi' } } }],

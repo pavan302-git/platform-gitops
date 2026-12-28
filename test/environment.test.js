@@ -49,7 +49,7 @@ const refusal = (code) => Object.assign(new Error(`could not check: An error occ
 
 // What EKS and RDS create for us, without our tags.
 const related = () => ({
-  nodes: ['i-0', 'i-1'].map((InstanceId, index) => ({
+  nodes: ['i-0', 'i-1', 'i-2'].map((InstanceId, index) => ({
     InstanceId, State: { Name: 'running' }, BlockDeviceMappings: [{ Ebs: { VolumeId: `vol-${index}` } }],
   })),
   interfaces: ['eni-0'],
@@ -58,7 +58,7 @@ const related = () => ({
     { GroupId: 'sg-eks', GroupName: 'eks-cluster-sg-notes-api-1', IpPermissions: [{ UserIdGroupPairs: [{ GroupId: 'sg-eks' }], IpRanges: [] }] },
     { GroupId: 'security-group-0', GroupName: 'notes-api-database', IpPermissions: [] },
   ],
-  volumes: ['vol-0', 'vol-1'],
+  volumes: ['vol-0', 'vol-1', 'vol-2'],
   tagOnVolumes: true, // whether the disks have the tag of EKS
   snapshots: [],
   backups: [],
@@ -975,7 +975,7 @@ test('verify is red when the cluster, the nodes or the database are not ready, p
     ['cluster', { changes: { cluster: { status: 'UPDATING' } } }, /the cluster is UPDATING, not ACTIVE/],
     ['nodegroup', { changes: { nodegroup: { status: 'DEGRADED' } } }, /the nodegroup is DEGRADED/],
     ['health', { changes: { nodegroup: { health: { issues: [{ code: 'Unreachable' }] } } } }, /the nodes have a problem.*Unreachable/],
-    ['one node', { left: { ...related(), nodes: related().nodes.slice(1) } }, /1 nodes are running, not 2/],
+    ['one node', { left: { ...related(), nodes: related().nodes.slice(1) } }, /2 nodes are running, not 3/],
     ['a node that starts', { left: { ...related(), nodes: related().nodes.map((node) => ({ ...node, State: { Name: 'pending' } })) } }, /0 nodes are running/],
     ['open to all', { left: open({ IpRanges: [{ CidrIp: '0.0.0.0/0' }] }) }, /firewall groups let in addresses.*sg-open/],
     ['open to all with IPv6', { left: open({ Ipv6Ranges: [{ CidrIpv6: '::/0' }] }) }, /firewall groups.*sg-open/],

@@ -18,10 +18,10 @@ const REPOSITORY = 'https://github.com/pavan302-git/platform-gitops.git';
 const WAVE = 'argocd.argoproj.io/sync-wave';
 // What a node of the type t3.medium has for pods, in MiB: 4096, of which the machine shows about 3900, minus what EKS keeps for
 // Kubernetes (255 + 11 for each of 17 pods) and for a full memory (100). AWS documents at most 17 pods.
-export const NODE = { memory: 3900 - 442 - 100, pods: 17, number: 2 };
+export const NODE = { memory: 3900 - 442 - 100, pods: 17, number: 3 };
 // What runs there without us. On each node: the network, the proxy and the Pod Identity agent. Once: two copies of the DNS server.
 // Limits where AWS sets one, otherwise an estimate.
-export const SYSTEM = { pods: 3 * 2 + 2, memory: 3 * 2 * 100 + 2 * 170 };
+export const SYSTEM = { pods: 3 * NODE.number + 2, memory: 3 * NODE.number * 100 + 2 * 170 };
 
 export function read(text) {
   return parseAllDocuments(text).flatMap((document) => {
@@ -230,7 +230,7 @@ const RULES = {
     return problems;
   },
 
-  'everything fits on two small nodes'(charts) {
+  'everything fits on three small nodes'(charts) {
     const { pods, memory, largest } = room(charts);
     // One node must be able to hold the largest pod after everything else is spread, so that much is kept free.
     const space = NODE.number * NODE.memory - largest;
@@ -315,5 +315,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   for (const problem of problems) console.error(problem);
   if (problems.length > 0) process.exit(1);
   const { pods, memory } = room(charts);
-  console.log(`${Object.values(charts).flat().length} objects are valid. At most ${pods} pods and ${memory} MiB, on two nodes with ${NODE.pods} and ${NODE.memory} each.`);
+  console.log(`${Object.values(charts).flat().length} objects are valid. At most ${pods} pods and ${memory} MiB, on ${NODE.number} nodes with ${NODE.pods} and ${NODE.memory} each.`);
 }

@@ -5,8 +5,8 @@ Where [notes-api](https://github.com/pavan302-git/notes-api) runs. It has two pa
 - **The permanent foundation in AWS:** sign-in from GitHub without stored keys, a registry for the image,
   a place for the state of Terraform, and an email before costs surprise us. It costs cents per month, and
   nothing in it is paid by the hour.
-- **An environment that removes itself.** An EKS cluster with two nodes and a Postgres database, for 1 hour. In the
-  cluster, Argo CD installs notes-api and a gateway from this repository. It costs about 22 cents per hour.
+- **An environment that removes itself.** An EKS cluster with three nodes and a Postgres database, for 1 hour. In the
+  cluster, Argo CD installs notes-api and a gateway from this repository. It costs about 27 cents per hour.
 
 `aws/foundation.yaml` describes the foundation. **You** create and update it, in the AWS console. GitHub
 has no right to change it, so no workflow can give itself more rights. The reasons are in
@@ -66,7 +66,7 @@ the stack. The file contains no email address and no ids.
 Variables, New repository variable. Name: `AWS_ACCOUNT_ID`. Value: the 12 digits, without dashes.
 
 **4. Check the quota.** In the AWS console, in us-east-2, open Service Quotas, Amazon EC2, "Running On-Demand
-Standard (A, C, D, H, I, M, R, T, Z) instances". It must be at least 4, because the two nodes have 2 vCPUs each.
+Standard (A, C, D, H, I, M, R, T, Z) instances". It must be at least 6, because the three nodes have 2 vCPUs each.
 
 **5. Check it.** Open Actions, `check-foundation`, Run workflow, on `main`. It is green only if every
 check ran and passed.
@@ -101,21 +101,21 @@ minutes: first the migrations run, then the new version starts. If the migration
 
 ## Use the environment
 
-**It costs money while it exists:** about 22 cents per hour, so roughly 5 dollars per day if it is forgotten.
+**It costs money while it exists:** about 27 cents per hour, so roughly 6 and a half dollars per day if it is forgotten.
 
 | Part | Cents per hour |
 |---|---|
 | The cluster | 10 |
-| Two nodes, `t3.medium` | 8 |
+| Three nodes, `t3.medium` | 12 |
 | The database, `db.t4g.micro` | 2 |
-| Public addresses and disks | about 2, an estimate |
+| Public addresses and disks | about 3, an estimate |
 
 Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 
 | Workflow | What it does |
 |---|---|
 | `up` | Creates the environment for **1 hour**, checks it, installs notes-api, waits, and removes it. The hour starts before creating, which takes about 12 minutes. If creating or checking fails, it removes what it created and stays red. If only installing fails, the environment stays, so that you can look at it. It refuses if anything exists already, or if the chosen version has no image, so running it again never extends the time |
-| `verify-environment` | Checks that the cluster, both nodes and the database are ready and closed, compares AWS with what should exist, and checks that notes-api and the gateway are ready. It only reads, and cannot connect to the database |
+| `verify-environment` | Checks that the cluster, all three nodes and the database are ready and closed, compares AWS with what should exist, and checks that notes-api and the gateway are ready. It only reads, and cannot connect to the database |
 | `down` | Removes everything, then asks AWS whether anything is left. Green means that nothing is. It takes about 12 minutes. It stops trying after 43, or earlier if trying again does not help |
 | `remove-expired` | The backup, scheduled every 30 minutes. Removes the environment when its hour is over |
 
@@ -211,7 +211,7 @@ start it again.
   - **`ExternalSecret database` or `SecretStore aws` is not healthy:** the password did not arrive. "AccessDenied" means that the role
     `notes-api-secrets` is missing or different: update the stack.
   - **A pod does not start:** "ImagePullBackOff" is a wrong version or a registry that does not answer, "OOMKilled" too small a limit in
-    `cluster/`, "Insufficient memory" too little room on the two nodes.
+    `cluster/`, "Insufficient memory" too little room on the three nodes.
   - **"exceeded quota":** something in a chart asked for a load balancer or a disk. The cluster refused, as it should. Switch it off in `values.yaml`.
   - **"the test through the gateway failed" or "no tunnel to the gateway":** everything runs, but a request got the wrong answer. The message says which.
   - **"another version runs":** `main` changed while `up` was running. Run `down`, and then `up`.

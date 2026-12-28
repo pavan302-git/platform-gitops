@@ -19,7 +19,7 @@ const LOOKING = 5 * MINUTE; // the job "look" has 10 minutes, and the last quest
 const STATE_KEY = 'environment.tfstate';
 const TAGS = { project: 'notes-api', layer: 'temporary' };
 const NAME = 'notes-api'; // of the cluster, its nodes and the database. aws/foundation.yaml allows no other.
-const NODES = 2;
+const NODES = 3;
 // What environment/main.tf creates, as far as it can have tags.
 const COMPLETE = {
   vpc: 1, subnet: 4, 'internet-gateway': 1, 'route-table': 1, 'security-group': 1, 'security-group-rule': 1,

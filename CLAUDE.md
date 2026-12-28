@@ -1,6 +1,6 @@
 # platform-gitops
 
-Where `notes-api` runs. The permanent foundation in AWS is one CloudFormation template: a human creates and updates it in the AWS console. The temporary environment is Terraform: a network, an EKS cluster with two nodes and an RDS database, about 22 cents per hour. GitHub creates it for 1 hour, installs notes-api in it with Argo CD, and then removes it in the same run. Tests need Node 26 and Docker, never an AWS account.
+Where `notes-api` runs. The permanent foundation in AWS is one CloudFormation template: a human creates and updates it in the AWS console. The temporary environment is Terraform: a network, an EKS cluster with three nodes and an RDS database, about 27 cents per hour. GitHub creates it for 1 hour, installs notes-api in it with Argo CD, and then removes it in the same run. Tests need Node 26 and Docker, never an AWS account.
 
 ## Map
 - `aws/foundation.yaml`: everything that exists permanently in AWS
