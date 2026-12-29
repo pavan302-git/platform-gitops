@@ -28,6 +28,12 @@ test('all good: what was broken, when, the proof, the numbers, the limits, the r
   assert.match(text, /sum of all steps of 5 seconds in which at least one request failed/);
 });
 
+test('it says what "lost" means, and how many there were', () => {
+  assert.match(write(all()), /A 404 for the incident that this program had already read is "lost": a stored incident has disappeared, or the gateway itself answered 404\./);
+  assert.doesNotMatch(write(all()), /of them lost/);
+  assert.match(write(all({ failed: 5, lost: 3 })), /\| Requests that failed \| 5 of 60, 3 of them lost \|  \|/);
+});
+
 test('one limit missed: red, and only that drill', () => {
   const text = write(all({}, { outcome: 'missed its limits', isRight: false, reason: 'requests failed for 130 seconds, allowed are 120', failing: 130_000 }), { problems: ['The database restarts: missed its limits'] });
   assert.match(text, /^# Drills: red\n\n- The database restarts: missed its limits/);

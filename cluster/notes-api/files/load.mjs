@@ -10,9 +10,10 @@ const KINDS = 20; // of these, 1 creates an incident, 10 read the list and 9 rea
 
 export function startLoad(url, { every = EVERY, report = 5000, timeout = 5000, log = console.log } = {}) {
   const agent = new Agent({ keepAlive: true });
-  const answers = {}; // by status, since the start. "none": no answer
+  const answers = {}; // by status, since the start. "none": no answer. "lost": a 404 for incident 1, although it was read before
   let sent = 0;
   let open = 0;
+  let wasRead = false; // whether incident 1 was read successfully since the start
   const count = (status) => { answers[status] = (answers[status] ?? 0) + 1; };
 
   function send() {
@@ -20,15 +21,19 @@ export function startLoad(url, { every = EVERY, report = 5000, timeout = 5000, l
     sent += 1;
     if (open >= TOGETHER) return count('none');
     open += 1;
+    const isOne = kind > 10;
+    // As it was when the request left: one that is older than the first successful read may not find the incident yet, however late its answer comes.
+    const isStored = wasRead;
     let over = false;
     const end = (status) => {
       if (over) return;
       over = true;
       open -= 1;
-      count(status);
+      if (isOne && status === 200) wasRead = true;
+      count(isOne && isStored && status === 404 ? 'lost' : status);
     };
     const body = kind === 0 ? '{"title":"From the load program","severity":"low"}' : undefined;
-    const outgoing = request(`${url}/incidents${kind > 10 ? '/1' : ''}`, {
+    const outgoing = request(`${url}/incidents${isOne ? '/1' : ''}`, {
       agent, method: body ? 'POST' : 'GET', timeout, headers: body ? { 'content-type': 'application/json', 'content-length': body.length } : {},
     }, (answer) => {
       answer.on('error', () => end('none')).on('end', () => end(answer.statusCode)).resume();

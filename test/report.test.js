@@ -43,6 +43,15 @@ test('a good and a bad release: versions, steps, numbers of both sides, limits, 
   assert.match(text, /title "Share of errors"\n {2}x-axis .*\["2:30"\]\n.*\n {2}bar \[100\]\n {2}line \[0\]/);
 });
 
+test('it says what "lost" means, and how many there were', () => {
+  const explained = /A 404 for the incident that this program had already read is "lost": a stored incident has disappeared, or the gateway itself answered 404\./;
+  assert.match(write(), explained);
+  assert.doesNotMatch(write(), /of them lost/);
+  const one = good();
+  one.answers = { ...answers, failed: 30, lost: 20, share: 0.03 };
+  assert.match(write({ releases: [one], problems: ['x'] }), /Requests that failed: 30 of 1000, 20 of them lost, so 3 %\. The limit is 1 %\./);
+});
+
 test('a missing number is shown as missing, never as 0', () => {
   const one = good();
   delete one.samples[1].numbers;

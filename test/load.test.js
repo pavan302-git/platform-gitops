@@ -1,12 +1,13 @@
 // The program that sends requests in the cluster, against a real server.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { setTimeout as pause } from 'node:timers/promises';
+import { setImmediate as nextTurn, setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { EVERY, startLoad } from '../cluster/notes-api/files/load.mjs';
 
@@ -53,6 +54,77 @@ test('no answer and a broken one count as failed, and it goes on', { timeout: 20
     else if (number % 3 === 1) outgoing.end('x');
   }, { timeout: 60 }, (answers) => answers.none >= 60 && answers[200] >= 20);
   assert.deepEqual(Object.keys(lines.at(-1).answers), ['200', 'none']);
+});
+
+// The same program without its clock: the test says when it sends a request, and when the server answers it.
+async function byHand(t) {
+  const due = {};
+  const { mock } = t.mock.method(globalThis, 'setInterval', (work, every) => { due[every] = work; });
+  const server = createServer();
+  await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+  let line;
+  // timeout: longer than the test may take, so that it never decides a result.
+  const stop = startLoad(`http://127.0.0.1:${server.address().port}`, { every: 1, report: 2, timeout: 600_000, log: (text) => { line = JSON.parse(text); } });
+  mock.restore();
+  t.after(() => { stop(); server.closeAllConnections(); server.close(); });
+  const answers = () => { due[2](); return line.answers; };
+  const counted = () => Object.values(answers()).reduce((all, each) => all + each, 0);
+  // Resolves when the server has the request. answer: resolves when the program has counted the answer.
+  const send = async () => {
+    const arrived = once(server, 'request', { signal: t.signal });
+    due[1]();
+    const [incoming, outgoing] = await arrived;
+    incoming.resume();
+    const answer = async (status) => {
+      const before = counted();
+      if (status === 'cut') outgoing.writeHead(200, { 'content-length': 9 }).write('x', () => outgoing.destroy());
+      else outgoing.writeHead(status).end('x');
+      while (counted() === before) { t.signal.throwIfAborted(); await nextTurn(); }
+    };
+    return { what: `${incoming.method} ${incoming.url}`, answer };
+  };
+  // The next 20 requests, one after the other. one: the answers for GET /incidents/1, in their order, and the last of them for all others.
+  const round = async ({ create = 404, list = 404, one }) => {
+    const left = [...one];
+    for (let number = 0; number < 20; number += 1) {
+      const { what, answer } = await send();
+      await answer({ 'POST /incidents': create, 'GET /incidents': list }[what] ?? (left.length > 1 ? left.shift() : left[0]));
+    }
+  };
+  return { answers, send, round };
+}
+
+test('a 404 is "lost" only for incident 1, and only after that one was read', { timeout: 60_000 }, async (t) => {
+  const load = await byHand(t);
+  await load.round({ one: [404] });
+  assert.deepEqual(load.answers(), { 404: 20 });
+  // Neither the list, nor a new incident, nor an error, nor a part of an answer means that incident 1 was read.
+  await load.round({ create: 201, list: 200, one: [503, 'cut', 404] });
+  assert.deepEqual(load.answers(), { 200: 10, 201: 1, 404: 27, 503: 1, none: 1 });
+  // The first successful read, and then 8 requests that do not find it.
+  await load.round({ one: [200, 404] });
+  assert.deepEqual(load.answers(), { 200: 11, 201: 1, 404: 38, 503: 1, none: 1, lost: 8 });
+  // Everything else is still counted by its status, and one more successful read changes nothing.
+  await load.round({ one: [503, 'cut', 429, 404, 200, 404] });
+  assert.deepEqual(load.answers(), { 200: 12, 201: 1, 404: 49, 429: 1, 503: 2, none: 2, lost: 13 });
+
+  // A program that starts again knows nothing about the one before. README names this case.
+  const next = await byHand(t);
+  await next.round({ one: [404] });
+  assert.deepEqual(next.answers(), { 404: 20 });
+});
+
+test('a 404 is not "lost" if its request is older than the first successful read', { timeout: 60_000 }, async (t) => {
+  const load = await byHand(t);
+  for (let number = 0; number < 11; number += 1) await (await load.send()).answer(503);
+  const [older, first] = [await load.send(), await load.send()];
+  assert.deepEqual([older.what, first.what], ['GET /incidents/1', 'GET /incidents/1']);
+  await first.answer(200);
+  // It may have looked for the incident before that was stored, and only its answer took longer.
+  await older.answer(404);
+  assert.deepEqual(load.answers(), { 200: 1, 404: 1, 503: 11 });
+  await (await load.send()).answer(404);
+  assert.deepEqual(load.answers(), { 200: 1, 404: 1, 503: 11, lost: 1 });
 });
 
 test('it starts as a program from a ConfigMap, where every file is a link', { timeout: 60_000 }, async (t) => {
