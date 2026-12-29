@@ -512,8 +512,12 @@ test('only incident-ai in our cluster can ask the AI: exactly one model, in our 
           Effect: 'Allow',
           // Without InvokeModelWithResponseStream, so no streaming.
           Action: 'bedrock:InvokeModel',
-          // No account number: a foundation model belongs to AWS. An inference profile would have one.
-          Resource: 'arn:aws:bedrock:us-east-2::foundation-model/amazon.nova-lite-v1:0',
+          Resource: [
+            // No account number: a foundation model belongs to AWS. An inference profile would have one.
+            'arn:aws:bedrock:us-east-2::foundation-model/amazon.nova-lite-v1:0',
+            // AWS asks for the right on the project too. Only the default one of our account, and it alone allows no model.
+            'arn:aws:bedrock:us-east-2:ACCOUNT:project/default',
+          ],
         }],
       },
     }],

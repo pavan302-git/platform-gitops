@@ -590,8 +590,9 @@ Resources:
               - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:access-entry/notes-api/*"
               - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:addon/notes-api/*"
               - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:podidentityassociation/notes-api/*"
-          # Hand over the role that reads the password and the one that asks the AI, and only to pods of EKS. This role itself cannot use them. The value of the
-          # condition is from AWS: Service Authorization Reference, Amazon EKS, the row of CreatePodIdentityAssociation.
+          # Hand over the role that reads the password and the one that asks the AI, and only to pods of EKS. This role itself
+          # cannot use them. The value of the condition is from AWS: Service Authorization Reference, Amazon EKS, the row of
+          # CreatePodIdentityAssociation.
           - Effect: Allow
             Action: iam:PassRole
             Resource:
@@ -711,10 +712,14 @@ Resources:
             Statement:
               # The call "Converse" needs this right too. The model belongs to AWS, so its address has no account number.
               # Only Nova Lite, only in our region: no other model, no streaming, no profile that sends requests to other regions.
-              # Not proven yet: AWS also writes that the call needs this right for the default project of the account. That is not given here.
+              # AWS asks for this right on the model and on the project, and a request that names no project runs in the default project:
+              # Bedrock API Reference, Converse. The project alone allows no model. Not proven yet: the address of the project is put
+              # together from its documented format and the documented id "default", and no pod has called the model so far.
               - Effect: Allow
                 Action: bedrock:InvokeModel
-                Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/amazon.nova-lite-v1:0"
+                Resource:
+                  - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/amazon.nova-lite-v1:0"
+                  - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:project/default"
       Tags:
         - { Key: project, Value: notes-api }
         - { Key: layer, Value: permanent }
