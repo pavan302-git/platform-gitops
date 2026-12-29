@@ -11,6 +11,7 @@ import {
   createEnvironment, createTerraform, decide, isExpired, namesToHide, passOn, readSchedule, UNTIL, waitUntilOver,
 } from '../scripts/environment.js';
 import { readVersion } from '../scripts/version.js';
+import { readTemplate } from './cloudformation.js';
 
 const NOW = Date.parse('2026-01-31T12:00:00Z');
 const LATER = '2026-01-31T13:00:00Z'; // 1 hour ahead, what "up" writes
@@ -1052,6 +1053,9 @@ test('verify passes only for a complete environment that has not expired', async
   }
 });
 
+// Every role that the foundation creates, also one that is added later.
+const ourRoles = Object.values(readTemplate().Resources).filter(({ Type }) => Type === 'AWS::IAM::Role').map(({ Properties }) => Properties.RoleName);
+
 test('up refuses an identity that cannot get access, before it creates anything, and does not show it', async () => {
   const user = 'arn:aws:iam::ACCOUNT:user/somebody';
   for (const reader of [undefined, '', user, 'arn:aws:iam::ACCOUNT:role/a-role', 'arn:aws:iam::ACCOUNT:role/aws-reserved/sso.amazonaws.com/a_role']) {
@@ -1059,6 +1063,7 @@ test('up refuses an identity that cannot get access, before it creates anything,
     await environment.up();
     assert.deepEqual(ran(), ['apply', 'plan'], reader);
   }
+  assert.ok(ourRoles.length > 0 && ourRoles.every((name) => typeof name === 'string'), `${ourRoles}`);
   for (const [reader, expected] of [
     ['arn:aws:iam::ACCOUNT:root', /is the root user/],
     ['arn:aws:sts::ACCOUNT:assumed-role/a-role/somebody', /is the address of a session.*aws iam get-role --role-name <name> --query Role.Arn --output text/],
@@ -1068,6 +1073,7 @@ test('up refuses an identity that cannot get access, before it creates anything,
     ['somebody', /must look like/],
     ['arn:aws:iam::ACCOUNT:role/notes-api-environment', /is a role of this project/],
     ['arn:aws:iam::ACCOUNT:role/notes-api-check', /is a role of this project/],
+    ...ourRoles.map((name) => [`arn:aws:iam::ACCOUNT:role/${name}`, /is a role of this project/]),
   ]) {
     const { environment, ran, world } = pretend({ reader });
     await assert.rejects(environment.up(), (error) => {
@@ -1075,7 +1081,7 @@ test('up refuses an identity that cannot get access, before it creates anything,
       assert.match(error.message, expected);
       assert.doesNotMatch(error.message, /somebody|OTHER|\n/);
       return true;
-    });
+    }, reader);
     assert.deepEqual([ran(), world.passedOn], [[], []], reader);
   }
 });

@@ -271,6 +271,8 @@ start it again.
 - **To the template with `incident-ai` (ticket 019):** merge it, update the stack, and run `check-foundation`.
   - **What it adds:** a second registry, `incident-ai`, and the role `notes-api-incident-ai`. The roles for GitHub get rights for the new registry, and
     `notes-api-environment` may hand over the new role, only to pods of EKS.
+  - **Leave all parameters as they are.** The console does not fill in the email address, because it is hidden: choose "Use existing value" for
+    `AlertEmail`. If you type it instead, `Budget` can appear in the change set too: with another address, AWS replaces the budget.
   - **Before you confirm the update,** look at the change set. It should show `Add` for `IncidentAiRegistry` and `IncidentAiRole`, and `Modify` for
     `PublishRole`, `CheckRole` and `EnvironmentAccessPolicy`. `EnvironmentRole` may also be there, because it uses that policy. If it shows `Remove`, or
     `True` under Replacement, stop. Confirm that the stack creates IAM resources with custom names.

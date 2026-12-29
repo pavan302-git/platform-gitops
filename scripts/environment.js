@@ -47,7 +47,7 @@ const BY_NAME = {
 // While AWS works on something, it can refuse to delete it.
 const BUSY = ['PENDING', 'CREATING', 'UPDATING', 'MODIFYING', 'DELETING'];
 const directly = (read) => read();
-const OUR_ROLE = /:role\/notes-api-(check|cluster|environment|node|publish|secrets)$/;
+const OUR_ROLE = /:role\/notes-api-(check|cluster|environment|incident-ai|node|publish|secrets)$/;
 
 const bucketOf = (account) => `notes-api-terraform-state-${account}`;
 const asText = (time) => `${new Date(time).toISOString().slice(0, 19)}Z`;
