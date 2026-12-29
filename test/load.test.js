@@ -61,6 +61,7 @@ async function byHand(t) {
   const due = {};
   const { mock } = t.mock.method(globalThis, 'setInterval', (work, every) => { due[every] = work; });
   const server = createServer();
+  server.keepAliveTimeout = 0; // however long the test stands still, the connection stays open between two requests
   await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
   let line;
   // timeout: longer than the test may take, so that it never decides a result.
