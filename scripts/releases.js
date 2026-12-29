@@ -29,7 +29,7 @@ const EVERY = 10_000;
 const SETTLE = 15_000; // Prometheus and the load program are up to 5 seconds late
 const FAILED = 0.01; // the share of requests that may fail outside a bad version. A question to Prometheus allows 5 percent for a new one
 const ENOUGH = 100; // fewer requests than that say nothing about the old version
-// A place for the tables that does not exist. The app starts, and /ready says yes, but every question about notes fails.
+// A place for the tables that does not exist. The app starts, and /ready says yes, but every request of a client fails.
 export const WRONG = '-c search_path=does_not_exist';
 
 const QUERY = 'sum by (pod, pod_template_hash, status) (http_requests_total) or sum by (pod, pod_template_hash, le) (http_request_duration_seconds_bucket)';
@@ -376,7 +376,7 @@ export function createReleases({
   };
 
   const judgeBad = ({ place, analyses, message, answers }) => {
-    if (place !== 'stopped') return { reason: 'the bad version went through, so nothing protects against one like it. Until it is taken back, every request about notes gets a 503' };
+    if (place !== 'stopped') return { reason: 'the bad version went through, so nothing protects against one like it. Until it is taken back, every request gets a 503' };
     const { byNumbers, text } = reasonOf(analyses, message);
     if (!byNumbers) return { reason: `stopped, but not because of its numbers: ${text}` };
     const problem = problemOfAnswers(answers);

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 export const EVERY = 215; // milliseconds
 const TOGETHER = 40; // no more than these at the same time, if nothing answers any more
-const KINDS = 20; // of these, 1 writes, 10 read the list and 9 read one note
+const KINDS = 20; // of these, 1 creates an incident, 10 read the list and 9 read one incident
 
 export function startLoad(url, { every = EVERY, report = 5000, timeout = 5000, log = console.log } = {}) {
   const agent = new Agent({ keepAlive: true });
@@ -27,8 +27,8 @@ export function startLoad(url, { every = EVERY, report = 5000, timeout = 5000, l
       open -= 1;
       count(status);
     };
-    const body = kind === 0 ? '{"text":"from the load program"}' : undefined;
-    const outgoing = request(`${url}/notes${kind > 10 ? '/1' : ''}`, {
+    const body = kind === 0 ? '{"title":"From the load program","severity":"low"}' : undefined;
+    const outgoing = request(`${url}/incidents${kind > 10 ? '/1' : ''}`, {
       agent, method: body ? 'POST' : 'GET', timeout, headers: body ? { 'content-type': 'application/json', 'content-length': body.length } : {},
     }, (answer) => {
       answer.on('error', () => end('none')).on('end', () => end(answer.statusCode)).resume();

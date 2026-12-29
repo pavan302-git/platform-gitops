@@ -316,13 +316,13 @@ test('a tunnel that never works makes deploy red, with what kubectl said last, a
   assert.equal(failing.world.open, 0);
 });
 
-// A gateway like ours: only /notes and /incidents, it tidies up paths, and it adds the address of the client. Behind it, an app like ours, still
-// without incidents. tidy: false for no path, or a function that says for which.
+// A gateway like ours: only /incidents, it tidies up paths, and it adds the address of the client. Behind it, an app like ours.
+// tidy: false for no path, or a function that says for which. stored: what the app makes of a new incident.
 // trusts: which entry of X-Forwarded-For the app takes. Changes make it wrong on purpose.
 async function withGateway(changes, use) {
-  const { limit = 10, trusts = (list) => list.at(-1), isOpen = (path) => /^\/(notes|incidents)(\/|$)/.test(path), before = {}, tidy: tidies = true, created = 201 } = changes;
+  const { limit = 10, trusts = (list) => list.at(-1), isOpen = (path) => /^\/incidents(\/|$)/.test(path), before = {}, tidy: tidies = true, created = 201, stored = (incident) => incident } = changes;
   const counts = { ...before };
-  const notes = [];
+  const incidents = [];
   const server = createServer(async (incoming, answer) => {
     const say = (status, body = '', headers = {}) => answer.writeHead(status, headers).end(body);
     const tidy = typeof tidies === 'function' ? tidies(incoming.url) : tidies;
@@ -335,12 +335,15 @@ async function withGateway(changes, use) {
     if (incoming.method === 'POST') {
       let text = '';
       for await (const part of incoming) text += part;
-      notes.push({ id: notes.length + 1, ...JSON.parse(text) });
-      return say(created, JSON.stringify(notes.at(-1)));
+      const { title, severity } = JSON.parse(text);
+      if (!title || !['low', 'medium', 'high'].includes(severity)) return say(400, '{"error":"invalid"}');
+      const incident = { id: incidents.length + 1, title, severity, status: 'open', startedAt: '2026-01-31T12:00:00Z', resolvedAt: null };
+      incidents.push(stored(incident));
+      return say(created, JSON.stringify(incident));
     }
-    if (!path.startsWith('/notes')) return say(404, '{"error":"not_found"}');
-    const note = notes[Number(path.split('/')[2]) - 1];
-    return say(200, JSON.stringify(path === '/notes' ? notes : note));
+    if (path === '/incidents') return say(200, JSON.stringify(incidents));
+    const incident = incidents[Number(/^\/incidents\/(\d+)$/.exec(path)?.[1]) - 1];
+    return incident ? say(200, JSON.stringify({ ...incident, entries: [] })) : say(404, '{"error":"not_found"}');
   });
   await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
   const { port } = server.address();
@@ -359,17 +362,33 @@ test('the test through the gateway passes with a right gateway, and fails with e
     ['the limit is lower', { limit: 9 }, /request 10 of 10 gives 429/],
     ['the app believes the client', { trusts: (list) => list[0] }, /a forged address gives 200/],
     ['everything is open', { isOpen: () => true }, /\/metrics gives 404 inner page/],
-    ['a detour around the limits of the gateway', { tidy: false }, /\/notes\/\.\.\/metrics gives 200 inner page, so it leads around/],
-    ['a detour below /incidents', { tidy: (url) => !url.startsWith('/incidents') }, /\/incidents\/\.\.\/metrics gives 200 inner page, so it leads around/],
-    ...['/../metrics', '/%2e%2e/metrics', '/..%2fmetrics', '\\..\\metrics', '/../ready', '/../health'].map((rest) => [`only the detour ${rest}`, { tidy: (url) => url !== `/incidents${rest}`, isOpen: (path) => /^\/(notes|incidents)([/\\]|$)/.test(path) }, /\/incidents.* gives 200 inner page, so it leads around/]),
-    ['more than /incidents', { isOpen: (path) => /^\/(notes(\/|$)|incidents)/.test(path) }, /\/incidentsx gives 429 .*, not the 404 of the gateway/],
-    ['more than /notes', { isOpen: (path) => /^\/(notes|incidents(\/|$))/.test(path) }, /\/notesx gives 429 .*, not the 404 of the gateway/],
-    ['notes cannot be created', { created: 503 }, /creating a note gives 503/],
+    ['a detour around the limits of the gateway', { tidy: false }, /\/incidents\/\.\.\/metrics gives 200 inner page, so it leads around/],
+    ...['/../metrics', '/%2e%2e/metrics', '/..%2fmetrics', '\\..\\metrics', '/../ready', '/../health'].map((rest) => [`only the detour ${rest}`, { tidy: (url) => url !== `/incidents${rest}`, isOpen: (path) => /^\/incidents([/\\]|$)/.test(path) }, /\/incidents.* gives 200 inner page, so it leads around/]),
+    ['more than /incidents', { isOpen: (path) => /^\/incidents/.test(path) }, /\/incidentsx gives 429 .*, not the 404 of the gateway/],
+    ['also /notes', { isOpen: (path) => /^\/(notes|incidents)(\/|$)/.test(path) }, /\/notes gives 429 .*, not the 404 of the gateway/],
+    ['also what is below /notes', { isOpen: (path) => /^\/(notes\/|incidents(\/|$))/.test(path) }, /\/notes\/1 gives 429 .*, not the 404 of the gateway/],
+    ['incidents cannot be created', { created: 503 }, /creating an incident gives 503/],
+    ['the incident is gone', { stored: () => undefined }, /reading the incident gives 404/],
+    ['the incident has another title', { stored: (incident) => ({ ...incident, title: 'x' }) }, /reading the incident gives 200 .*, not what was created/],
+    ['the incident has another time', { stored: (incident) => ({ ...incident, startedAt: '2026-01-31T12:00:01Z' }) }, /reading the incident gives 200 .*, not what was created/],
   ]) await assert.rejects(withGateway(changes, (send) => testGateway(send)), expected, name);
   await assert.rejects(withGateway({}, (send) => {
     let time = 0;
     return testGateway(send, { now: () => { time += 30_000; return time; } });
   }), /took almost a minute/);
+});
+
+test('the test through the gateway makes exactly the requests that the limit allows, and three more', async () => {
+  for (const limit of [10, 300]) {
+    const seen = [];
+    await withGateway({ limit }, (send, counts) => testGateway(async (method, path, options) => {
+      const answer = await send(method, path, options);
+      seen.push(`${method} ${path.replace(/\d+$/, 'ID')} ${answer.status}`);
+      return answer;
+    }, { limit }).then(() => assert.deepEqual(counts, { '127.0.0.1': limit + 3 })));
+    const counted = seen.filter((each) => !each.endsWith(' 404'));
+    assert.deepEqual([counted[0], [...new Set(counted.slice(1, limit))], counted.slice(limit)], ['POST /incidents 201', ['GET /incidents/ID 200'], Array(3).fill('GET /incidents 429')]);
+  }
 });
 
 test('the test through the gateway also works with a high limit, and never makes more requests at once than it needs', async () => {
@@ -398,7 +417,7 @@ test('the gateway gets the path exactly as the test writes it', async () => {
   const seen = [];
   const server = createServer((incoming, answer) => { seen.push(incoming.url); answer.end(); });
   await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
-  const paths = ['/notes/../metrics', '/notes/%2e%2e/metrics', '/notes\\..\\metrics'];
+  const paths = ['/incidents/../metrics', '/incidents/%2e%2e/metrics', '/incidents\\..\\metrics'];
   for (const path of paths) await ask('GET', path, { port: server.address().port });
   server.close();
   assert.deepEqual(seen, paths);

@@ -156,8 +156,8 @@ function incidentSection(incident) {
 
 const SEEN = {
   old: 'the old version gets all requests',
-  part: 'the bad version still gets a part of the requests, and those about notes get a 503',
-  bad: 'the bad version gets all requests, so every request about notes gets a 503',
+  part: 'the bad version still gets a part of the requests, and those get a 503',
+  bad: 'the bad version gets all requests, so every request gets a 503',
   unknown: 'nobody knows which version answers',
 };
 const notRestored = ({ isOut = false, serving = 'unknown' } = {}) => `${isOut

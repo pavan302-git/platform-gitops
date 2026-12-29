@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { createAws } from './check-foundation.js';
 import { conditionOf, createKubectl, isRunning, problemsOfApp } from './deploy.js';
 import { drillReport } from './drill-report.js';
@@ -70,14 +71,16 @@ try {
 } catch (error) { console.log(JSON.stringify({ problem: String(error.code ?? 'no answer') })); }
 client.end().catch(() => {});
 setTimeout(() => process.exit(), 500).unref();`;
-export const ASK_GATEWAY = `const [method, url, text] = process.argv.slice(1);
+// "status" is the one of the answer, and "state" the one of the incident.
+export const ASK_GATEWAY = `const [method, url, title] = process.argv.slice(1);
 try {
-  const answer = await fetch(url, { method, signal: AbortSignal.timeout(5000), ...(text && { body: JSON.stringify({ text }), headers: { 'content-type': 'application/json' } }) });
+  const answer = await fetch(url, { method, signal: AbortSignal.timeout(5000), ...(title && { body: JSON.stringify({ title, severity: 'low' }), headers: { 'content-type': 'application/json' } }) });
   const { status } = answer;
   const body = await answer.text().catch(() => undefined); // the status can arrive without the rest
-  let note = {};
-  try { note = JSON.parse(body) ?? {}; } catch { /* an error of the gateway itself is no JSON */ }
-  console.log(JSON.stringify(body === undefined ? { status, problem: 'the answer ' + status + ' did not arrive completely' } : { status, id: note.id, text: note.text, error: note.error }));
+  let found = {};
+  try { found = JSON.parse(body) ?? {}; } catch { /* an error of the gateway itself is no JSON */ }
+  const { id, severity, startedAt, resolvedAt, error } = found;
+  console.log(JSON.stringify(body === undefined ? { status, problem: 'the answer ' + status + ' did not arrive completely' } : { status, id, title: found.title, severity, state: found.status, startedAt, resolvedAt, error }));
 } catch { console.log(JSON.stringify({ problem: 'no answer' })); }`;
 
 // For the moment, only its place matters. The app's own image is already on that node.
@@ -376,8 +379,8 @@ export function createDrills({
       const copies = pods.filter((each) => isApp(each) && isReady(each));
       const [pod] = copies;
       const before = await until(limit, 'asking the database when it started', () => { const { started: time, problem } = inApp(limit, pod, ASK_DATABASE); return { done: time, time, text: problem }; });
-      const text = `from the drill ${runId}`;
-      const { id } = await until(limit, 'writing a note', () => { const { status, id: number, problem } = inApp(limit, pod, ASK_GATEWAY, 'POST', `${GATEWAY}/notes`, text); return { done: status === 201 && Number.isInteger(number), id: number, text: problem ?? `the answer was ${status}` }; });
+      const title = `From the drill ${runId}`;
+      const { written } = await until(limit, 'writing an incident', () => { const { status, problem, ...answer } = inApp(limit, pod, ASK_GATEWAY, 'POST', `${GATEWAY}/incidents`, title); return { done: status === 201 && Number.isInteger(answer.id), written: { ...answer, title }, text: problem ?? `the answer was ${status}` }; });
       return {
         what: 'The database was restarted through AWS.',
         cause: () => aws('rds', 'reboot-db-instance', '--db-instance-identifier', NAME),
@@ -390,16 +393,17 @@ export function createDrills({
         async after(state, end) {
           const isSame = copies.every((copy) => state.pods.some((each) => each.metadata.uid === copy.metadata.uid && restartsOf(each) === restartsOf(copy)));
           if (!isSame) return 'a copy of the app restarted, so it did not recover by itself';
-          // Only the app knows whether the note is there. Everything else is asked again.
-          const { isThere } = await until(end, 'reading the note', () => {
-            const { status, problem, error, ...note } = inApp(end, pod, ASK_GATEWAY, 'GET', `${GATEWAY}/notes/${id}`);
+          // Only the app knows whether the incident is there. Everything else is asked again.
+          const { found } = await until(end, 'reading the incident', () => {
+            const { status, problem, error, ...incident } = inApp(end, pod, ASK_GATEWAY, 'GET', `${GATEWAY}/incidents/${written.id}`);
             const isGone = !problem && status === 404 && error === 'not_found';
-            const isRead = !problem && status === 200 && note.id === id && typeof note.text === 'string';
-            return { done: isGone || isRead, isThere: isRead && note.text === text, text: problem ?? `the answer was ${status}${[200, 404].includes(status) ? ', but not one of the app' : ''}` };
+            const isRead = !problem && status === 200 && incident.id === written.id && typeof incident.title === 'string';
+            return { done: isGone || isRead, found: isRead ? incident : undefined, text: problem ?? `the answer was ${status}${[200, 404].includes(status) ? ', but not one of the app' : ''}` };
           });
-          return isThere ? undefined : 'the note from before the drill is gone';
+          if (!found) return 'the incident from before the drill is gone';
+          return isDeepStrictEqual(found, written) ? undefined : 'the incident from before the drill is different now';
         },
-        good: 'No copy of the app restarted, and the note from before the drill is still there.',
+        good: 'No copy of the app restarted, and the incident from before the drill is still there, unchanged.',
       };
     },
   }, {

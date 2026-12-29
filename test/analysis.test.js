@@ -23,8 +23,8 @@ const copyOf = (hash, pod, answers, slow = 0) => {
   const all = Object.values(answers).reduce((sum, each) => sum + each, 0);
   const name = `pod="${pod}",pod_template_hash="${hash}"`;
   return [
-    ...Object.entries(answers).map(([status, number]) => [`http_requests_total{${name},method="GET",route="/notes",status="${status}"}`, number]),
-    ...[['0.005', all - slow], ['0.5', all - slow], ['1', all], ['+Inf', all]].map(([le, number]) => [`http_request_duration_seconds_bucket{${name},method="GET",route="/notes",le="${le}"}`, number]),
+    ...Object.entries(answers).map(([status, number]) => [`http_requests_total{${name},method="GET",route="/incidents",status="${status}"}`, number]),
+    ...[['0.005', all - slow], ['0.5', all - slow], ['1', all], ['+Inf', all]].map(([le, number]) => [`http_request_duration_seconds_bucket{${name},method="GET",route="/incidents",le="${le}"}`, number]),
   ];
 };
 const old = (answers = { 200: 500 }, slow = 0) => copyOf('old', 'old-1', answers, slow);

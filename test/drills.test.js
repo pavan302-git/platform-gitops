@@ -22,7 +22,7 @@ const failure = (code) => Object.assign(new Error(`could not check: An error occ
 // What a test can change:
 // copy, database, node: { fails: how many seconds requests fail, repair: seconds until everything is healthy, happens: false if nothing
 //   happens at all, error: what the command answers }. copy.code: how the container ended. database.restarts: a copy of the app restarts.
-//   database.forgets: the note is gone. database.silent: Postgres never says when it started. anyway: with an error, it happens all the same.
+//   database.forgets: the incident is gone. database.changes: what is different about it afterwards. database.silent: Postgres never says when it started. anyway: with an error, it happens all the same.
 //   late: so many seconds after the repair, one more second fails.
 // phase: how many seconds the last line of "load" is old at the start. slowLog: how many seconds a log needs to arrive.
 // takes: how many seconds each question needs, or a function that says it for the seconds since the failure that slows names. offset: so many seconds more for the one that causes a failure, and for the first of all.
@@ -58,7 +58,7 @@ function pretend({
     gateway: { kind: 'Gateway', metadata: { name: 'notes-api', namespace: 'notes-api' }, status: { conditions: [{ type: 'Programmed', status: 'True' }] } },
     route: { kind: 'HTTPRoute', metadata: { name: 'notes-api', namespace: 'notes-api' }, spec: { rules: [{ backendRefs: [{ name: 'notes-api', weight: 100 }, { name: 'notes-api-canary', weight: 0 }] }] } },
     versions: [[], [{ name: 'PGOPTIONS', value: WRONG }]].map((env) => ({ kind: 'ReplicaSet', spec: { template: { spec: { containers: [{ env }] } } } })),
-    database: 'available', postgres: START - 30 * MINUTE, notes: {}, machines: Object.fromEntries([1, 2, 3].map((number) => [machineOf(number), 'running'])),
+    database: 'available', postgres: START - 30 * MINUTE, incidents: {}, machines: Object.fromEntries([1, 2, 3].map((number) => [machineOf(number), 'running'])),
   };
   change(state);
   const [first] = state.pods.filter(({ metadata }) => metadata.labels['app.kubernetes.io/name'] === 'notes-api');
@@ -114,7 +114,8 @@ function pretend({
     later(drills.database.repair, () => {
       state.database = 'available';
       if (drills.database.restarts) first.status.containerStatuses[0].restartCount += 1;
-      if (drills.database.forgets) state.notes = {};
+      if (drills.database.forgets) state.incidents = {};
+      if (drills.database.changes) Object.assign(state.incidents[7], drills.database.changes);
     });
   }
   function terminate(machine) {
@@ -207,12 +208,16 @@ function pretend({
       if (state.database !== 'available' || drills.database.silent) return '{"problem":"ECONNREFUSED"}\n';
       return `${JSON.stringify({ started: new Date(state.postgres).toISOString() })}\n`;
     }
-    const [method, url, text] = args.slice(args.indexOf(ASK_GATEWAY) + 1);
-    if (method === 'POST') { state.notes[7] = text; return '{"status":201,"id":7}\n'; }
-    const said = typeof drills.database.readNote === 'function' ? drills.database.readNote() : drills.database.readNote;
+    const [method, url, title] = args.slice(args.indexOf(ASK_GATEWAY) + 1);
+    assert.match(url, method === 'POST' ? /^http:\/\/gateway\.envoy-gateway-system\/incidents$/ : /^http:\/\/gateway\.envoy-gateway-system\/incidents\/7$/);
+    if (method === 'POST') {
+      state.incidents[7] = { id: 7, title, severity: 'low', state: 'open', startedAt: '2026-01-31T12:00:00Z', resolvedAt: null };
+      return `${JSON.stringify({ status: 201, ...state.incidents[7] })}\n`;
+    }
+    const said = typeof drills.database.readIncident === 'function' ? drills.database.readIncident() : drills.database.readIncident;
     if (said) return `${JSON.stringify(said)}\n`;
-    const note = state.notes[url.split('/').at(-1)];
-    return `${JSON.stringify(note ? { status: 200, id: 7, text: note } : { status: 404, error: 'not_found' })}\n`;
+    const incident = state.incidents[url.split('/').at(-1)];
+    return `${JSON.stringify(incident ? { status: 200, ...incident } : { status: 404, error: 'not_found' })}\n`;
   };
 
   let zero = 0;
@@ -242,7 +247,7 @@ test('green: all three failures happen, in this order, and stay within their lim
   assert.match(world.text, /^# Drills: green/);
   for (const title of ['A copy of the app is killed', 'The database restarts', 'A node is ended']) assert.match(world.text, new RegExp(`${title}: within its limits`));
   assert.match(sectionOf(world.text, 2), /Requests failed for \| 40 seconds|Requests failed for \| 45 seconds/);
-  assert.match(sectionOf(world.text, 2), /No copy of the app restarted, and the note from before the drill is still there/);
+  assert.match(sectionOf(world.text, 2), /No copy of the app restarted, and the incident from before the drill is still there, unchanged/);
   assert.equal(world.mark, undefined, 'the next run can start');
   assert.equal(world.killer, false);
   // It changes nothing except these.
@@ -297,7 +302,9 @@ test('a missed limit is red, and the next drill still runs once everything is he
     [{ copy: { repair: 150 } }, /killed: missed its limits\. not everything was healthy again after 2 minutes: 1 copies of notes-api are ready/, 1],
     [{ database: { fails: 130, repair: 140 } }, /database restarts: missed its limits\. requests failed for 1[34][05] seconds, allowed are 120/, 2],
     [{ database: { restarts: true } }, /a copy of the app restarted, so it did not recover by itself/, 2],
-    [{ database: { forgets: true } }, /the note from before the drill is gone/, 2],
+    [{ database: { forgets: true } }, /the incident from before the drill is gone/, 2],
+    ...[{ title: 'from another run' }, { severity: 'high' }, { state: 'resolved' }, { startedAt: '2026-01-31T12:00:01Z' }, { resolvedAt: '2026-01-31T12:00:01Z' }]
+      .map((changes) => [{ database: { changes } }, /the incident from before the drill is different now/, 2]),
     [{ node: { fails: 70 } }, /A node is ended: missed its limits\. requests failed for (70|75|80) seconds, allowed are 60/, 3],
   ]) {
     const { world } = await red(options, expected, ['copy', 'database', 'node']);
@@ -547,28 +554,28 @@ test('"healthy for a minute" is only said after a whole minute without any probl
   assert.doesNotMatch(world.text, claim);
 });
 
-test('a wrong answer about the note is named', async () => {
-  await red({ database: { readNote: { status: 503 } } }, /The database restarts: missed its limits\. reading the note: the answer was 503/, ['copy', 'database', 'node']);
-  await red({ database: { readNote: { problem: 'no answer' } } }, /reading the note: no answer/);
+test('a wrong answer about the incident is named', async () => {
+  await red({ database: { readIncident: { status: 503 } } }, /The database restarts: missed its limits\. reading the incident: the answer was 503/, ['copy', 'database', 'node']);
+  await red({ database: { readIncident: { problem: 'no answer' } } }, /reading the incident: no answer/);
 });
 
-test('the note is only gone if the app itself says so', async () => {
+test('the incident is only gone if the app itself says so', async () => {
   const cut = { status: 200, problem: 'the answer 200 did not arrive completely' };
-  for (const [readNote, expected] of [
-    [cut, /reading the note: the answer 200 did not arrive completely/],
-    [{ ...cut, status: 404, problem: 'the answer 404 did not arrive completely' }, /reading the note: the answer 404 did not arrive completely/],
-    [{ status: 404 }, /reading the note: the answer was 404, but not one of the app/],
-    [{ status: 200 }, /reading the note: the answer was 200, but not one of the app/],
-    [{ status: 200, id: 8, text: 'another note' }, /reading the note: the answer was 200, but not one of the app/],
+  for (const [readIncident, expected] of [
+    [cut, /reading the incident: the answer 200 did not arrive completely/],
+    [{ ...cut, status: 404, problem: 'the answer 404 did not arrive completely' }, /reading the incident: the answer 404 did not arrive completely/],
+    [{ status: 404 }, /reading the incident: the answer was 404, but not one of the app/],
+    [{ status: 200 }, /reading the incident: the answer was 200, but not one of the app/],
+    [{ status: 200, id: 8, title: 'another incident' }, /reading the incident: the answer was 200, but not one of the app/],
   ]) {
-    const { world } = await red({ database: { readNote } }, expected, ['copy', 'database', 'node']);
-    assert.doesNotMatch(world.text, /is gone/);
+    const { world } = await red({ database: { readIncident } }, expected, ['copy', 'database', 'node']);
+    assert.doesNotMatch(world.text, /is gone|is different/);
   }
-  await red({ database: { readNote: { status: 404, error: 'not_found' } } }, /the note from before the drill is gone/, ['copy', 'database', 'node']);
+  await red({ database: { readIncident: { status: 404, error: 'not_found' } } }, /the incident from before the drill is gone/, ['copy', 'database', 'node']);
   // Asked again, and then it is there.
   for (const bad of [cut, { status: 404 }, { status: 503 }]) {
     let asked = 0;
-    const { run } = pretend({ database: { readNote: () => { asked += 1; return asked === 1 ? bad : undefined; } } });
+    const { run } = pretend({ database: { readIncident: () => { asked += 1; return asked === 1 ? bad : undefined; } } });
     await run();
     assert.equal(asked, 2);
   }
@@ -774,12 +781,12 @@ test('the question to the gateway prints one line, also if nobody answers', asyn
         response.writeHead(200, { 'content-type': 'application/json', 'content-length': 100 }).write('{"id":7,', () => { if (request.url === '/cut') setTimeout(() => response.destroy(), 200); });
         return;
       }
-      response.writeHead(request.method === 'POST' ? 201 : 200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 7, text: body ? JSON.parse(body).text : 'read', created: 'x' }));
+      response.writeHead(request.method === 'POST' ? 201 : 200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 7, title: 'read', severity: 'high', ...(body && JSON.parse(body)), status: 'open', startedAt: 'then', resolvedAt: null, entries: [] }));
     });
   }).listen(0, '127.0.0.1');
   context.after(() => { server.close(); server.closeAllConnections(); }); // otherwise a failed test would never end
   await once(server, 'listening');
-  const url = `http://127.0.0.1:${server.address().port}/notes`;
+  const url = `http://127.0.0.1:${server.address().port}/incidents`;
   const askIt = async (...values) => {
     const child = spawn(process.execPath, ['--input-type=module', '--eval', ASK_GATEWAY, ...values]);
     let text = '';
@@ -787,9 +794,10 @@ test('the question to the gateway prints one line, also if nobody answers', asyn
     await once(child, 'close');
     return JSON.parse(text);
   };
-  assert.deepEqual(await askIt('POST', url, 'hello'), { status: 201, id: 7, text: 'hello' });
-  assert.deepEqual(await askIt('GET', `${url}/7`), { status: 200, id: 7, text: 'read' });
-  const other = (path) => askIt('GET', url.replace('/notes', path));
+  // The app only takes an incident with a title and a severity. Its status has another name here, because "status" is the one of the answer.
+  assert.deepEqual(await askIt('POST', url, 'hello'), { status: 201, id: 7, title: 'hello', severity: 'low', state: 'open', startedAt: 'then', resolvedAt: null });
+  assert.deepEqual(await askIt('GET', `${url}/7`), { status: 200, id: 7, title: 'read', severity: 'high', state: 'open', startedAt: 'then', resolvedAt: null });
+  const other = (path) => askIt('GET', url.replace('/incidents', path));
   assert.deepEqual(await other('/broken'), { status: 503 });
   assert.deepEqual(await other('/foreign'), { status: 404 });
   assert.deepEqual(await other('/null'), { status: 200 });
@@ -812,7 +820,7 @@ test('README explains every message and every result of a red run, with the same
     ['there is no environment'], ['not ACTIVE'], ['the cluster does not say when its hour is over'], ['"up" is not finished', 'up is not finished'],
     ['the hour of the environment is nearly over'], ['no time'], ['preparing it took too long'], ['marking the environment'], ['another run of drills is working, or was stopped in the middle'], ['The last question got no answer'], ['Everything stayed healthy for a minute, and nothing showed the failure'], ['not everything is healthy'],
     ['nobody measures'], ['not everything was healthy again after'], ['the environment is being removed'], ['Kubernetes does not say which container the copy is'], ['nothing was killed: the program that should do it has failed'],
-    ['not because of signal 9'], ['asking the database when it started'], ['writing a note'], ['reading the note'], ['a copy of the app restarted'], ['the note from before the drill is gone'],
+    ['not because of signal 9'], ['asking the database when it started'], ['writing an incident'], ['reading the incident'], ['a copy of the app restarted'], ['the incident from before the drill is gone'], ['the incident from before the drill is different now'],
     ['no node holds exactly one copy of the gateway and one of the app'], ['Kubernetes does not say which machine the node is'], ['moving "load" to another node', 'moving load to another node'], ['the pods have changed their places meanwhile'],
     ['the machine of the node was not ended'], ['One node is still closed for new pods'], ['no report'], ['The mark of this run is still in the cluster'], ['nobody knows whether something was broken'], ['but it happened'], ['nothing was broken'],
   ]) {
