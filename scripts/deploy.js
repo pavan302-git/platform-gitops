@@ -301,7 +301,7 @@ export function readSettings(aws, account) {
 }
 
 // The registry of incident-ai is beside the one of notes-api.
-export const aiRegistry = ({ registry }) => registry.replace(/[^/]+$/, AI);
+export const aiRegistry = ({ registry }) => `${registry.slice(0, registry.lastIndexOf('/') + 1)}${AI}`;
 
 // How many percent of the requests the new version gets. Not 0 means that a release runs.
 // routes: of the namespace of notes-api, where that of incident-ai is too.

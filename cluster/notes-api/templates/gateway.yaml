@@ -47,6 +47,10 @@ spec:
     - { group: gateway.networking.k8s.io, kind: HTTPRoute, name: notes-api }
   timeout:
     tcp: { connectTimeout: 1s }
+    # The app closes a connection that is idle for 5 to 6 seconds: the default of Node. A request that Envoy sends at that moment gets no answer,
+    # and is not sent again. So Envoy closes it first. A connection with a running request is never idle, however long the answer takes.
+    # The questions to /ready have a connection of their own, and come every 2 seconds.
+    http: { connectionIdleTimeout: 3s }
   # Only if no connection was made. Otherwise the app could already have stored an incident, and a second try would store it twice.
   retry:
     numRetries: 2

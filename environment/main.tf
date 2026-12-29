@@ -211,6 +211,43 @@ resource "aws_eks_addon" "pod_identity" {
   depends_on = [aws_eks_node_group.this]
 }
 
+# The DNS server of the cluster, two copies. EKS installs it by itself, but lets both copies start on one node: on 2026-12-29 the drills ended
+# that node, and nobody found a name until Kubernetes had replaced both. As an add-on, we can say that they never share a node. With one copy
+# lost, there is always another node for a new one.
+# No version is named: AWS then takes its default for this version of Kubernetes. The add-on is only created and deleted, never
+# changed, so GitHub needs no right to update it.
+resource "aws_eks_addon" "coredns" {
+  cluster_name = aws_eks_cluster.this.name
+  addon_name   = "coredns"
+  tags         = local.tags
+
+  # It takes over what EKS has installed. Without this, a setting that differs could stop it.
+  resolve_conflicts_on_create = "OVERWRITE"
+  # Deleting only ends the management by AWS. The two copies run on until their nodes are gone, as without the add-on.
+  preserve = true
+
+  configuration_values = jsonencode({
+    affinity = {
+      podAntiAffinity = {
+        # Required, not preferred: a preferred rule is ignored as long as only one node is ready.
+        requiredDuringSchedulingIgnoredDuringExecution = [{
+          topologyKey   = "kubernetes.io/hostname"
+          labelSelector = { matchLabels = { "k8s-app" = "kube-dns" } }
+        }]
+      }
+    }
+  })
+
+  # AWS can return the same JSON with other spaces or in another order. The provider 6.75.0 compares only the text, so the check at the
+  # end of "up" would see a change, and remove the environment. https://github.com/hashicorp/terraform-provider-aws/issues/39391
+  lifecycle {
+    ignore_changes = [configuration_values]
+  }
+
+  # The two copies need two nodes before it is ready.
+  depends_on = [aws_eks_node_group.this]
+}
+
 # Only the pod of External Secrets gets the role that can read the password of the database.
 resource "aws_eks_pod_identity_association" "secrets" {
   cluster_name    = aws_eks_cluster.this.name

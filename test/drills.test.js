@@ -30,10 +30,10 @@ const failure = (code) => Object.assign(new Error(`could not check: An error occ
 // takes: how many seconds each question needs, or a function that says it for the seconds since the failure that slows names. offset: so many seconds more for the one that causes a failure, and for the first of all.
 // slows: [drill, seconds]: so long after that failure, every question suddenly needs 12 seconds.
 // hangs: from which second on, no question gets an answer. slowMove: so many seconds until "load" runs again.
-// loadOn: the number of its node. loadStops: from which second on it writes no lines, and loadGap: [from, to].
+// dnsOn: the numbers of the nodes with the two copies of the DNS server. loadOn: the number of its node. loadStops: from which second on it writes no lines, and loadGap: [from, to].
 // removal: from which second on "down" removes the nodes. expires: when the hour is over. change: a last change of the first state.
 function pretend({
-  copy = {}, database = {}, node = {}, loadOn = 3, moves = true, loadStops = Infinity, loadGap = [], removal = Infinity, expires = 40 * MINUTE, change = () => {}, missing = [], marked, up = {}, tags = {}, clusterTags, onAsk = () => {}, phase = 0, slowLog = 0, hangs = Infinity, slowMove = 8, takes = 0, offset = 0, slows = [], isRemovedFirst = 'nodes', failsAs = 503,
+  copy = {}, database = {}, node = {}, dnsOn = [1, 3], loadOn = 3, moves = true, loadStops = Infinity, loadGap = [], removal = Infinity, expires = 40 * MINUTE, change = () => {}, missing = [], marked, up = {}, tags = {}, clusterTags, onAsk = () => {}, phase = 0, slowLog = 0, hangs = Infinity, slowMove = 8, takes = 0, offset = 0, slows = [], isRemovedFirst = 'nodes', failsAs = 503,
 } = {}) {
   const drills = { copy: { fails: 0, repair: 8, code: 137, ...copy }, database: { fails: 40, repair: 60, ...database }, node: { fails: 20, repair: 200, ...node } };
   const world = { time: 0, commands: [], logs: [], text: undefined, broken: [], wait: (seconds) => wait(seconds), mark: marked, cordoned: [], killer: false };
@@ -48,11 +48,12 @@ function pretend({
   });
   const ai = (name, on) => pod('incident-ai', name, { 'app.kubernetes.io/name': 'incident-ai' }, on);
   const gateway = (name, on) => pod('envoy-gateway-system', name, { 'gateway.envoyproxy.io/owning-gateway-name': 'notes-api' }, on);
+  const dns = (name, on) => pod('kube-system', name, { 'k8s-app': 'kube-dns' }, on);
   const makeLoad = (name, on) => pod('notes-api', name, { 'app.kubernetes.io/name': 'load' }, on);
   const makeNode = (number) => ({ kind: 'Node', metadata: { name: `node-${number}`, uid: `uid-node-${number}` }, spec: { providerID: `aws:///us-east-2a/${machineOf(number)}` }, status: { conditions: READY } });
   const program = (kind, name) => ({ kind, metadata: { name, namespace: 'argocd', generation: 1 }, spec: { replicas: 1 }, status: { observedGeneration: 1, updatedReplicas: 1, readyReplicas: 1 } });
   const state = {
-    nodes: [1, 2, 3].map(makeNode), pods: [app('app-a', 'a', 1), app('app-b', 'b', 2), gateway('gateway-1', 1), gateway('gateway-2', 2), makeLoad('load-1', loadOn), pod('argocd', 'argocd-0', {}, 1), ai('ai-1', 2), ai('ai-2', 3)],
+    nodes: [1, 2, 3].map(makeNode), pods: [app('app-a', 'a', 1), app('app-b', 'b', 2), gateway('gateway-1', 1), gateway('gateway-2', 2), makeLoad('load-1', loadOn), pod('argocd', 'argocd-0', {}, 1), dns('coredns-1', dnsOn[0]), dns('coredns-2', dnsOn[1]), ai('ai-1', 2), ai('ai-2', 3)],
     programs: [program('Deployment', 'argo-rollouts'), program('StatefulSet', 'argocd-application-controller')],
     applications: ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api', 'incident-ai'].map((name) => ({
       kind: 'Application', metadata: { name, namespace: 'argocd' }, spec: { source: { helm: { valuesObject: { registry: 'x' } } } }, status: { sync: { status: 'Synced' }, health: { status: 'Healthy' }, operationState: { phase: 'Succeeded' } },
@@ -136,6 +137,7 @@ function pretend({
       state.pods = state.pods.filter(({ spec }) => spec.nodeName !== `node-${number}`);
       state.pods.push(app('app-c', 'c', 3));
       if (number === 2) state.pods.push(ai('ai-3', 3));
+      if (dnsOn.includes(number)) state.pods.push(dns('coredns-3', [1, 2, 3].find((each) => each !== number && !dnsOn.includes(each))));
     });
     later(drills.node.repair, () => { state.nodes.push(makeNode(4)); state.pods.push(gateway('gateway-3', 4)); });
   }
@@ -313,6 +315,8 @@ test('it refuses before it breaks anything, and says why', async () => {
     ['a closed node', { onAsk: (command, world) => { world.cordoned = ['node-2']; } }, /2 of 3 nodes are ready/],
     ['one copy of the gateway', { change: (state) => { state.pods.splice(3, 1); } }, /1 copies of the gateway are ready/],
     ['both on one node', { change: (state) => { state.pods[3].spec.nodeName = 'node-1'; } }, /on 1 nodes, not 2 on 2/],
+    ['both copies of the DNS server on one node', { dnsOn: [2, 2] }, /2 copies of the DNS server coredns are ready, on 1 nodes, not 2 on 2/],
+    ['one copy of the DNS server', { change: (state) => { state.pods.find(({ metadata }) => metadata.name === 'coredns-2').status.conditions = NOT_READY; } }, /1 copies of the DNS server coredns are ready, on 1 nodes, not 2 on 2/],
     ['no load', { change: (state) => { state.pods.splice(4, 1); } }, /the program "load" does not run/],
     ['one copy of the app', { change: (state) => { state.pods[1].status.conditions = NOT_READY; } }, /1 copies of notes-api are ready, not 2/],
     ['the database', { change: (state) => { state.database = 'modifying'; } }, /the database is modifying/],
@@ -745,6 +749,18 @@ test('only a node with "load" fits: it moves first, and the node is ended after 
   assert.deepEqual(stuck.world.cordoned, []);
 });
 
+test('the report says whether the ended node had a copy of the DNS server', async () => {
+  const write = async (options) => { const { run, world } = pretend(options); await run(); assert.equal(world.ended, machineOf(1)); return sectionOf(world.text, 3); };
+  assert.match(await write({ dnsOn: [1, 3] }), /It held a copy of the gateway, a copy of the DNS server coredns and a copy of the app, and programs of argocd\./);
+  assert.match(await write({ dnsOn: [2, 3] }), /It held a copy of the gateway and a copy of the app, and programs of argocd\./);
+});
+
+test('after a lost node, the DNS server also needs two copies on two nodes', async () => {
+  // The new copy starts on the node that already has the other one.
+  await red({ onAsk: (command, world, state) => { const pod = state.pods.find(({ metadata }) => metadata.name === 'coredns-3'); if (pod) pod.spec.nodeName = 'node-3'; } },
+    /A node is ended: missed its limits\. .*not everything was healthy again after 8 minutes: 2 copies of the DNS server coredns are ready, on 1 nodes, not 2 on 2/, ['copy', 'database', 'node']);
+});
+
 test('a machine that is not ours is never ended, whatever Kubernetes says', async () => {
   for (const tags of [{ 'eks:cluster-name': 'other' }, { 'eks:nodegroup-name': 'other' }]) {
     const { world } = await red({ tags }, /the machine of the node was not ended: it does not have the tags/, ['copy', 'database']);
@@ -874,6 +890,7 @@ test('README explains every message and every result of a red run, with the same
     ['the hour of the environment is nearly over'], ['no time'], ['preparing it took too long'], ['marking the environment'], ['another run of drills is working, or was stopped in the middle'], ['The last question got no answer'], ['Everything stayed healthy for a minute, and nothing showed the failure'], ['not everything is healthy'],
     ['nobody measures'], ['not everything was healthy again after'], ['the environment is being removed'], ['Kubernetes does not say which container the copy is'], ['nothing was killed: the program that should do it has failed'],
     ['not because of signal 9'], ['asking the database when it started'], ['writing an incident'], ['reading the incident'], ['a copy of the app restarted'], ['the incident from before the drill is gone'], ['the incident from before the drill is different now'],
+    ['copies of ${what} are ready, on ${places} nodes, not 2 on 2', 'copies of the DNS server coredns are ready, on 1 nodes, not 2 on 2'],
     ['no node holds exactly one copy of the gateway and one of the app'], ['Kubernetes does not say which machine the node is'], ['moving "load" to another node', 'moving load to another node'], ['the pods have changed their places meanwhile'],
     ['the machine of the node was not ended'], ['One node is still closed for new pods'], ['no report'], ['The mark of this run is still in the cluster'], ['nobody knows whether something was broken'], ['but it happened'], ['nothing was broken'],
   ]) {

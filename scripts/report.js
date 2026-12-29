@@ -1,5 +1,6 @@
 // Writes the report of the job "releases" for the page of the run in GitHub: Markdown, with charts in Mermaid. scripts/releases.js measures.
-// Only calculates, so test/report.test.js needs no cluster. What nobody measured is "missing", never 0.
+// Only calculates, except for publish(), so test/report.test.js needs no cluster. What nobody measured is "missing", never 0.
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { safe } from './deploy.js';
 
 export const MISSING = 'missing';
@@ -12,6 +13,17 @@ export const plain = (text, length = 400) => safe(text, Infinity).replace(/\barn
 // For the report, every sign that Markdown or HTML could use is made harmless too.
 export function clean(text, length = 300) {
   return plain(text, length).replace(/[^\p{L}\p{N}\s.,:;()'"=/+%-]/gu, (sign) => `\\${sign}`);
+}
+
+// Puts a report on the page of the run, and the same text into the file that the next step of the job uploads. All three reports use it. Without
+// the file, the page is still there, so that is only a line in the log.
+export function publish(text, { env = process.env, log = console.log } = {}) {
+  try {
+    writeFileSync(env.REPORT_FILE, text);
+  } catch (error) {
+    log(`The report is not saved as a file: ${plain(error.message)}`);
+  }
+  appendFileSync(env.GITHUB_STEP_SUMMARY, text);
 }
 
 const isNumber = (value) => typeof value === 'number' && Number.isFinite(value);

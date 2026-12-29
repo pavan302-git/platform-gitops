@@ -375,6 +375,11 @@ test('up creates the environment for exactly 1 hour, and checks it', async () =>
   assert.deepEqual(new Set(world.resources.map(({ expiresAt }) => expiresAt)), new Set([LATER]));
 });
 
+test('the check of up does not see a change when AWS returns the setting of the DNS server as the same JSON in another form', () => {
+  const [coredns] = /^resource "aws_eks_addon" "coredns" \{[^]*?^\}/m.exec(readFileSync(new URL('../environment/main.tf', import.meta.url), 'utf8'));
+  assert.match(coredns, /^ {2}lifecycle \{\n {4}ignore_changes = \[configuration_values\]\n {2}\}$/m); // only this one
+});
+
 test('up passes on exactly the time that it wrote into the tags', async () => {
   let time = NOW;
   const { world, environment } = pretend({ now: () => { time += 1500; return time; } });

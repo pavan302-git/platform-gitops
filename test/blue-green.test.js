@@ -22,12 +22,13 @@ const { strategy: { blueGreen: STRATEGY } } = read(render('incident-ai', setting
 // good, bad: how each release behaves. check: replaces what the program of the check wrote, phase: how the check ended. goes: what Argo Rollouts
 //   does, whatever the check says. ready: whether the new version starts. loses: how many requests are lost at the switch. leaks: how many
 //   requests of the load program reach the new version before the switch. image: another one.
+// loseAs: what the load program calls a lost request.
 // errors: the lines in the log of incident-ai after a failed summary, by version. gone: the pod of the check is removed, as at its time limit.
 // loadRestarts: when the load program starts again, and forgets everything. marked: the mark is there already. lostMark: it is made, but the first answer gets lost.
 // broken: which questions of the script get no answer, and from when to when, in milliseconds. loadStops: from when to when the load program does not run.
 function pretend({
   ai = () => true, summary = (right) => right, good = {}, bad = {}, broken = [], states = () => GREEN, expires = 40 * MINUTE, versions = () => ({ version: TAG, before: BEFORE }), restores = true, loadStops = [], text = 'The shop was slow, and a report was the reason.', prometheus = (all) => all, tunnel, start = {},
-  errors = { first: 'ai error: AccessDeniedException', good: 'ai error: ThrottlingException', bad: 'ai error: ValidationException' }, loadRestarts, marked = false, lostMark = false,
+  errors = { first: 'ai error: AccessDeniedException', good: 'ai error: ThrottlingException', bad: 'ai error: ValidationException' }, loadRestarts, marked = false, lostMark = false, loseAs = 'none',
 } = {}) {
   const behaviour = { first: {}, good, bad };
   const world = { time: 0, applied: [], asked: [], logs: [], text: undefined, open: 0, requests: [], load: false, deleted: false, marked };
@@ -58,7 +59,7 @@ function pretend({
     logs[`job-${hash}-${jobs}`] = written ?? `${JSON.stringify(works ? { isGood: true, status: 200 } : { isGood: false, status: 503, error: 'ai_unavailable' })}\n`;
     if (goes === 'hangs') return;
     if (goes === 'through' || ended === 'Successful') {
-      for (let number = 0; number < (behaviour[hash].loses ?? 0); number += 1) load.none = (load.none ?? 0) + 1;
+      for (let number = 0; number < (behaviour[hash].loses ?? 0); number += 1) { load[loseAs] = (load[loseAs] ?? 0) + 1; if (/_/.test(loseAs)) failed.add(app.stable); }
       ends[app.stable] = world.time + STRATEGY.scaleDownDelaySeconds * 1000 + 6000;
       ends[hash] = undefined;
       Object.assign(app, { active: hash, stable: hash, phase: 'Healthy' });
@@ -274,6 +275,18 @@ test('no other line of the log gets through', () => {
   assert.equal(causeIn(text), 'The log of incident-ai says: incidents error: STATUS_429, ai error: One, no summary: max_tokens');
 });
 
+test('a lost request says who answered, and the cause if it was incident-ai', async () => {
+  const gateway = '503 from the gateway, connection broken off';
+  const broken = await red({ good: { loses: 1 }, loseAs: gateway }, new RegExp(`Good release: 1 of \\d+ requests were lost: 1 times ${gateway}`));
+  assert.match(broken.text, new RegExp(`\\| Requests that were lost \\| 1 of \\d+, in \\d+ seconds: 1 times ${gateway} \\|`));
+  assert.doesNotMatch(broken.text, /The log of incident-ai/, 'it knows nothing about it');
+  // The old version wrote it, and is gone when the numbers are read. So its log was read just after the switch.
+  const errors = { first: 'incidents error: STATUS_503', good: 'ai error: Other' };
+  const own = await red({ good: { loses: 2 }, loseAs: '503 incidents_unavailable', errors }, /2 of \d+ requests were lost: 2 times 503 incidents_unavailable\. The log of incident-ai says: incidents error: STATUS_503/);
+  assert.doesNotMatch(own.text + own.logs.join(), /Something private|ai error/);
+  await red({ good: { loses: 1 }, loseAs: '503 incidents_unavailable', errors, broken: [['logs --selector']] }, /1 times 503 incidents_unavailable\. The log of incident-ai could not be read/);
+});
+
 test('a check that reaches its time limit gave no answer, and nobody waits for its log', async () => {
   const good = await red({ good: { gone: true, phase: 'Failed' } }, /nothing was switched, .*the check of the new version was Failed: the check gave no answer/);
   assert.doesNotMatch(good.text, /took too long/);
@@ -485,6 +498,10 @@ test('README explains the messages of a red run, with the same words', () => {
     assert.ok(script.includes(said), `the script no longer says: ${said}`);
     assert.ok(readme.includes(said), `README does not explain: ${said}`);
   }
+  const load = readFileSync(new URL('../cluster/incident-ai/files/load.mjs', import.meta.url), 'utf8');
+  const reasons = [...load.matchAll(/^ {2}\[.*, '([a-z ]+)'\],/gm)].map(([, reason]) => reason);
+  assert.equal(reasons.length, 5);
+  for (const reason of ['from the gateway', ...reasons]) assert.ok(readme.includes(`"${reason}"`), reason);
 });
 
 test('the text of the AI cannot become markup, a link, a command or an end of its block', () => {

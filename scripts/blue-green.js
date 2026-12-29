@@ -2,7 +2,6 @@
 // Green only if a real summary came first, the good version got all requests at once and none was lost, and the bad one never got any.
 // Only the workflow runs it: node scripts/blue-green.js
 // It changes the application in Argo CD, in the running cluster, and never git. A summary goes into the report, and never into the log.
-import { appendFileSync } from 'node:fs';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { blueGreenReport } from './blue-green-report.js';
@@ -13,12 +12,12 @@ import { createAws } from './check-foundation.js';
 import { aiRegistry, ask as askGateway, createKubectl, readSettings, safe, throughTunnel } from './deploy.js';
 import { readTime } from './environment.js';
 import { PROMETHEUS, RESERVED } from './releases.js';
-import { plain } from './report.js';
+import { plain, publish } from './report.js';
 import { readIncidentAi } from './version.js';
 
 const MINUTE = 60_000;
 const NAME = 'incident-ai'; // the application, its namespace and its Rollout
-// When each part must be over, counted from the start of this script. GitHub stops the job after 16 minutes, and up to 3 pass before it starts.
+// When each part must be over, counted from the start of this script. GitHub stops the job after 17 minutes, and up to 3 pass before it starts.
 // Normally about 5 minutes in all: the first summary half a minute, good 2 and a half, bad 1 and a half, restore half a minute. Estimates.
 export const UNTIL = { first: 2 * MINUTE, good: 6 * MINUTE + 30_000, bad: 10 * MINUTE, restore: 11 * MINUTE + 30_000, end: 12 * MINUTE };
 // With less time left, a part does not start. The first one only starts if there is time for all three.
@@ -221,6 +220,15 @@ export function createBlueGreen({
     }
   }
 
+  // If incident-ai itself wrote one of the wrong answers, such as "503 incidents_unavailable", its log names the cause.
+  // seen: its log just after the switch, because the copies of the old version are gone by now.
+  const causeOfLost = ({ answers: { what }, seen }) => {
+    const word = Object.keys(KINDS).find((each) => what?.includes(each)); // for the other errors, it logs nothing
+    if (!word) return '';
+    const logs = [seen, readLog(passed() + LOG, `app.kubernetes.io/name=${NAME}`)].filter((text) => text !== undefined);
+    return `. ${showCause(logs.length > 0 ? logs.join('\n') : undefined, word)}`;
+  };
+
   async function release(options, application, limit, judge) {
     const each = { outcome: 'broken off', isRight: false, ...options };
     releases.push(each);
@@ -231,6 +239,7 @@ export function createBlueGreen({
       each.outcome = each.place;
       // At once: the copies of a version that was stopped are gone after 30 seconds. All that they were asked is the check.
       if (each.place === 'stopped') each.log = readNewLog(each);
+      if (each.place === 'switched') each.seen = readLog(Math.min(limit, passed() + LOG), `app.kubernetes.io/name=${NAME}`);
       // The old version stays for 60 seconds. A request can also be lost when it goes.
       if (each.place === 'switched' && !each.isBad) {
         await insist(limit, 'the end of the old version', () => {
@@ -273,7 +282,7 @@ export function createBlueGreen({
     if (each.check.phase !== 'Successful' || !each.check.answer?.isGood) return { reason: `it was switched without a summary: ${whyStopped(each)}` };
     if (!(each.numbers?.answers[404] > 0)) return { reason: 'it was switched, but Prometheus saw no request of the load program there' };
     const problem = problemOfAnswers(each.answers);
-    return problem ? { reason: problem } : { isRight: true, reason: 'the new version wrote one summary, got all requests at once, and no request was lost' };
+    return problem ? { reason: problem + causeOfLost(each) } : { isRight: true, reason: 'the new version wrote one summary, got all requests at once, and no request was lost' };
   };
 
   // What its log says is only shown: nobody knows yet which name AWS gives to a wrong model.
@@ -286,7 +295,7 @@ export function createBlueGreen({
     if (!(got > 0)) return { reason: 'stopped, but Prometheus does not even know the request of the check, so nobody knows whether others arrived there' };
     if (got > jobs || got !== each.numbers.answers[503]) return { reason: `stopped, but the bad version got ${got} requests, and the check made only ${jobs}` };
     const problem = problemOfAnswers(each.answers);
-    return problem ? { reason: problem } : { isRight: true, reason: `the check got a 503 instead of a summary, and the bad version never got another request. ${showCause(each.log, answer.error)}` };
+    return problem ? { reason: problem + causeOfLost(each) } : { isRight: true, reason: `the check got a 503 instead of a summary, and the bad version never got another request. ${showCause(each.log, answer.error)}` };
   };
 
   // good: the version that has passed. It still runs, or did a moment ago, so Argo Rollouts goes back to it at once. If the bad one had all
@@ -376,7 +385,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     await createBlueGreen({
       account: process.env.AWS_ACCOUNT_ID, aws, kubectl, expiresAt: process.env.EXPIRES_AT,
-      write: (text) => appendFileSync(process.env.GITHUB_STEP_SUMMARY, text),
+      write: publish,
     }).run();
     console.log('BLUE/GREEN PASSED');
   } catch (error) {

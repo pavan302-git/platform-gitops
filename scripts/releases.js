@@ -2,7 +2,6 @@
 // Green only if the first goes through, an incident can be recorded then, and the second is stopped because of its numbers. Only the workflow runs it:
 // node scripts/releases.js
 // It changes the application in Argo CD, in the running cluster, and never git.
-import { appendFileSync } from 'node:fs';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -12,12 +11,12 @@ import { render } from './charts.js';
 import { createAws } from './check-foundation.js';
 import { ask as askGateway, createKubectl, readSettings, routeOf, safe, throughTunnel, weightOf } from './deploy.js';
 import { readTime } from './environment.js';
-import { between, INCIDENT_STEPS, isFailed, plain, report, showBeside, showLimit, sidesOf } from './report.js';
+import { between, INCIDENT_STEPS, isFailed, plain, publish, report, showBeside, showLimit, sidesOf } from './report.js';
 import { readBefore, readVersion } from './version.js';
 
 const MINUTE = 60_000;
 const NAME = 'notes-api';
-// When each part must be over, counted from the start of this script. GitHub stops the job after 20 minutes, and up to 3 pass before it starts.
+// When each part must be over, counted from the start of this script. GitHub stops the job after 21 minutes, and up to 3 pass before it starts.
 // Normally: good 6, bad 4, restore 1 and a half.
 export const UNTIL = { good: 8 * MINUTE + 30_000, bad: 13 * MINUTE + 30_000, restore: 16 * MINUTE, end: 17 * MINUTE };
 export const NEEDS = { good: 6 * MINUTE, incident: 10_000, bad: 4 * MINUTE }; // with less time left, a part does not start
@@ -442,7 +441,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     await createReleases({
       account: process.env.AWS_ACCOUNT_ID, aws, kubectl, expiresAt: process.env.EXPIRES_AT,
-      write: (text) => appendFileSync(process.env.GITHUB_STEP_SUMMARY, text),
+      write: publish,
     }).run();
     console.log('RELEASES PASSED');
   } catch (error) {

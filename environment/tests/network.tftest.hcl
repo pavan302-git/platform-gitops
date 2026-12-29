@@ -110,6 +110,21 @@ run "network" {
     error_message = "Without this program on the nodes, no pod gets a role."
   }
 
+  # The DNS server: the exact rule, because "preferred" would let both copies start on the first node that is ready.
+  assert {
+    condition = aws_eks_addon.coredns.addon_name == "coredns" && jsondecode(aws_eks_addon.coredns.configuration_values) == {
+      affinity = { podAntiAffinity = { requiredDuringSchedulingIgnoredDuringExecution = [{
+        topologyKey = "kubernetes.io/hostname", labelSelector = { matchLabels = { "k8s-app" = "kube-dns" } }
+      }] } }
+    }
+    error_message = "The two copies of the DNS server must never be on one node."
+  }
+
+  assert {
+    condition     = aws_eks_addon.coredns.resolve_conflicts_on_create == "OVERWRITE" && aws_eks_addon.coredns.preserve
+    error_message = "The add-on must take over the DNS server that EKS has installed, and leave it running when it is removed."
+  }
+
   # The database: private, encrypted, nothing stays behind.
   assert {
     condition     = aws_db_instance.this.engine == "postgres" && aws_db_instance.this.engine_version == "17" && aws_db_instance.this.instance_class == "db.t4g.micro" && aws_db_instance.this.allocated_storage == 20 && aws_db_instance.this.max_allocated_storage == null && !aws_db_instance.this.multi_az

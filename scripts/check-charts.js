@@ -261,11 +261,13 @@ const RULES = {
 
   // The exact text, because more would be dangerous. With "passive", the 5xx of a bad new version would take it away from Prometheus.
   // With another reason to repeat a request, an incident could be stored twice, or a summary paid twice.
+  // connectionIdleTimeout: less than the 5 seconds after which Node closes an idle connection, or a request could arrive just then. More than the
+  // 2 seconds between two questions to /ready, or each of them would need a new connection.
   'the gateway leaves out a copy that does not answer, and nothing else'(charts) {
     const policies = everything(charts).filter(({ object }) => object.kind === 'BackendTrafficPolicy');
     const isRight = (name) => same(policies.filter(({ chart }) => chart === name).map(({ object }) => object.spec), [{
       targetRefs: [{ group: 'gateway.networking.k8s.io', kind: 'HTTPRoute', name }],
-      timeout: { tcp: { connectTimeout: '1s' } },
+      timeout: { tcp: { connectTimeout: '1s' }, http: { connectionIdleTimeout: '3s' } },
       retry: { numRetries: 2, retryOn: { triggers: ['connect-failure'] } },
       healthCheck: {
         panicThreshold: 30,

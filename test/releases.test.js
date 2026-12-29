@@ -579,10 +579,10 @@ test('the limits fit into the job, into the sign-in, and to the steps in the cha
   const [, job] = /^ {2}releases:[^]*?timeout-minutes: (\d+)/m.exec(workflow);
   // Also if every step before the script uses all its time.
   const { steps } = parse(workflow).jobs.releases;
-  const [script, ...earlier] = steps.toReversed();
+  const [upload, script, ...earlier] = steps.toReversed();
   assert.equal(script.run, 'node scripts/releases.js');
   assert.ok(earlier.length === 3 && earlier.every((step) => step['timeout-minutes'] > 0), 'every step has a limit, so a late start does not delay "wait"');
-  assert.ok(earlier.reduce((all, step) => all + step['timeout-minutes'], 0) * MINUTE + UNTIL.end <= Number(job) * MINUTE);
+  assert.ok([upload, ...earlier].reduce((all, step) => all + step['timeout-minutes'], 0) * MINUTE + UNTIL.end <= Number(job) * MINUTE);
   assert.ok(earlier.reduce((all, step) => all + step['timeout-minutes'], 0) * MINUTE < RESERVED);
   assert.ok(UNTIL.good < UNTIL.bad && UNTIL.bad < UNTIL.restore && UNTIL.restore < UNTIL.end);
   const pauses = STEPS.filter(({ pause }) => pause).map(({ pause: { duration } }) => Number(/^(\d+)m$/.exec(duration)[1]) * MINUTE);
