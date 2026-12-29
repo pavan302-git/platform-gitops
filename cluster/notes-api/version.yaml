@@ -1,9 +1,9 @@
 # Two versions of notes-api, each as the full commit id on main of notes-api, 40 characters. README.md says how to choose them.
 # "up" first installs "before", and then releases "version" in steps. They may be the same.
-# Neither can be older than cc75250, the first one with incidents: "deploy" creates one in "before", and "releases" one in "version".
-# 0324590 and every later version delete the table of the notes. Never combine one of them with a version older than 52bdaf4, which still uses that
-# table: its requests about notes would get a 503. Nothing checks this, and "up" could even be green, because the gateway passes on only /incidents.
-# These two: 52bdaf4 has no code for notes, and 0324590 is the same with the migration that deletes their table.
+# Neither can be older than 52bdaf4. 0324590 and every later version delete the table of the notes, and an older one still uses it: its requests about
+# notes would get a 503. Nothing checks this, and "up" could even be green, because the gateway passes on only /incidents.
+# These two contain the same app as 0324590, also the migration that deletes the table: nothing that goes into their image has changed since.
+# So the good release shows that a release works, not that a change of the app does. Ticket 023 brings newer images in its part 3.
 # Only zeros mean that nobody has chosen one yet: then "up" refuses.
-version: "0324590a1090a64256333c2c68c11f1e75029ecf"
-before: "52bdaf40d66cc87ffeef153677330e7d75bf9912"
+version: "6a1ad15f059cb11c5483f33a3db9e841d56e3775"
+before: "4db14abd948f3f79a9fb820579abf2e4fb032c93"

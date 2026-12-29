@@ -541,7 +541,8 @@ Resources:
                 eks:accessScope: cluster
               ArnEquals:
                 eks:policyArn: arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy
-          # The program on each node that gives a pod its role in AWS, and which pod gets one. AWS has no limit by name here.
+          # Two add-ons: the program on each node that gives a pod its role in AWS, and the DNS server coredns. And which pod gets a role.
+          # AWS has no limit by name here.
           - Effect: Allow
             Action:
               - eks:CreateAddon
@@ -713,8 +714,9 @@ Resources:
               # The call "Converse" needs this right too. The model belongs to AWS, so its address has no account number.
               # Only Nova Lite, only in our region: no other model, no streaming, no profile that sends requests to other regions.
               # AWS asks for this right on the model and on the project, and a request that names no project runs in the default project:
-              # Bedrock API Reference, Converse. The project alone allows no model. Not proven yet: the address of the project is put
-              # together from its documented format and the documented id "default", and no pod has called the model so far.
+              # Bedrock API Reference, Converse. The project alone allows no model. The address of the project is put together from its
+              # documented format and the documented id "default". On 2026-12-29 pods called the model with these two addresses, and it worked.
+              # That does not prove that AWS really asks for the second one.
               - Effect: Allow
                 Action: bedrock:InvokeModel
                 Resource:

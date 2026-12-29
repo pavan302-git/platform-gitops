@@ -98,26 +98,26 @@ Argo CD and the gateway, but no secrets, and you cannot change anything. Without
 - **`version`:** the one that you want. `up` releases it in steps.
 - **`before`:** the one that `up` installs first. Normally the value that `version` had until now.
 - **Both can be the same.** The releases still happen, and the report says so.
-- **Neither can be older than `cc75250`,** the first one with incidents. `deploy` creates an incident in `before`: an older one answers 404, `deploy` is
-  red, and nothing is released. `releases` creates one in `version`: with an older one it is red.
-- **`0324590` and every later version can only follow `52bdaf4` or a later one.** They delete the table of the notes for good, while `before` still
-  runs. A version older than `52bdaf4` still uses that table: its requests about notes would get a 503, also after a release that was stopped. So never go
-  back behind `52bdaf4` either. **Nothing checks this, and `up` could even be green,** because the gateway passes on only `/incidents`.
-- **Now:** `before` is `52bdaf4`, without any code for notes. `version` is `0324590`, the same with the migration that deletes their table. It waits at
-  most 5 seconds for the table, otherwise it fails and changes nothing. This ran on AWS on 2026-12-28 and worked: in the good release,
-  0 of 1393 requests failed.
+- **Neither can be older than `52bdaf4`.** `0324590` and every later version delete the table of the notes for good, while `before` still
+  runs. A version older than `52bdaf4` still uses that table: its requests about notes would get a 503, also after a release that was stopped.
+  **Nothing checks this, and `up` could even be green,** because the gateway passes on only `/incidents`. Versions older than `cc75250` do not even
+  know incidents: with them, `deploy` or `releases` is red.
+- **Now:** `before` is `4db14ab` and `version` is `6a1ad15`. **Both contain the same app as `0324590`,** also the migration that deletes the table: since then,
+  nothing that goes into the image of notes-api has changed. So the good release shows that a release works, not that a change of the app does, and
+  `before` already deletes the table when it is installed. The report does not say this, because it compares only the ids. Newer images follow in part 3 of
+  ticket 023. The older ids were replaced because the registry deletes old images, see below.
 
 1. In `notes-api`, open Actions, the newest green run of `verify` on `main`, and its job `publish`: it uploaded the image. Or open ECR
-   in the AWS console, in us-east-2, the repository `notes-api`: the tag of the image is the commit id. Because newer
-   versions delete the table of the notes, it must be `52bdaf4` or later, and so must the `before` of step 2: see the rules above.
+   in the AWS console, in us-east-2, the repository `notes-api`: the tag of the image is the commit id. It must be
+   `52bdaf4` or later, and so must the `before` of step 2: see the rules above.
 2. In `cluster/notes-api/version.yaml`, copy the old `version` to `before`, and write the new id into `version`. Do it in a pull request, and merge it. Then start `up`.
 
 The registry keeps only the 10 newest images, so an old `before` can be gone.
 
 **incident-ai has a file of its own,** `cluster/incident-ai/version.yaml`, with the same two names. Its images are in the registry `incident-ai`, and
 their tags are commit ids of `notes-api` too. `deploy` installs `before`, and the job `blue-green` releases `version`. **Now both are the same,** because
-there is only one image so far. The good release then differs only in an annotation of its pods: it shows that a switch works, not that a new
-version does. With the next image, copy the old `version` to `before` as above. Do not change it while `blue-green` runs.
+no newer image has a change of incident-ai. The good release then differs only in an annotation of its pods: it shows that a switch works, not that a new
+version does. With the next change, copy the old `version` to `before` as above. Do not change it while `blue-green` runs.
 
 **A change while an environment exists** is also a release in steps, but only once the job `releases` has started its good release. Until then, Argo CD
 keeps the version `before`, whatever `main` says. If `deploy` is red, or `releases` ends before its good release, it stays like that until the
@@ -150,21 +150,21 @@ Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 the environment. The run is green only if the removal worked too. So the environment exists a little more
 than 10 minutes longer than 1 hour.
 
-**How long it takes.** Measured: the jobs `deploy`, `releases` and `blue-green` on 2026-12-29, the rest in the first complete run, which took 1 hour
-and 14 minutes. AWS can be slower or faster.
+**How long it takes.** Measured in the second run of 2026-12-29, if nothing else is said. The first complete run took 1 hour and 14 minutes. AWS can be
+slower or faster.
 
-- **Installing, 4 minutes and 15 seconds:** the whole job `deploy`, with incident-ai. The script stops after 18, and GitHub after 20.
-- **The two releases, 8 minutes and 41 seconds:** the whole job. The good one takes 5, the bad one 2 and a half, and taking the wrong setting back less than 1. The script
+- **Installing, 4 minutes and 12 seconds:** the whole job `deploy`, with incident-ai. The script stops after 18, and GitHub after 20.
+- **The two releases, 8 minutes and 35 seconds:** the whole job. The good one takes 5, the bad one 3, and taking the wrong setting back less than 1. The script
   stops after 17, and GitHub after 21. They also never run into the last 5 minutes of the hour.
 - **The incident between them, about 2 seconds with the tunnel:** measured on 2026-12-28. The check gives up after 2 minutes, and closing its
   tunnel can take half a minute more. It ends so early that the bad release keeps its time, and the 17 minutes stay the same.
-- **incident-ai, blue/green, about 5 minutes:** still an estimate, because the bad release has not run yet. On 2026-12-29 the job stopped after the good
-  one: 2 minutes and 36 seconds, with the first summary. The bad one 1 and a half, and taking the wrong model back half a minute, are
-  estimates. The script stops after 12, and GitHub after 17. It does not start if less than
-  8 and a half minutes are left before the last 5 of the hour. After it, about 30 minutes are left for you, an estimate.
-- **Creating, 12 minutes:** the cluster 8, then the nodes 2 and a half. The database takes 5, at the same time as the cluster. Since then, AWS also has
-  to take over the DNS server at the end: perhaps 1 minute more, an estimate.
-- **Removing, 12 minutes:** the nodes 8, then the cluster 2 and a half. The database takes 2, at the same time as the nodes.
+- **incident-ai, blue/green, 3 minutes and 15 seconds:** the whole job. The first summary takes a quarter of a minute, the good release 2 minutes, the bad one
+  three quarters of a minute, and taking the wrong model back a quarter. The script stops after 12, and GitHub after 17. It does not start if less than
+  8 and a half minutes are left before the last 5 of the hour. After it, about 30 minutes are left for you.
+- **Creating, 11 minutes and 38 seconds:** the whole job. The cluster takes 8, then the nodes about 2. The database takes 5, at the same time as the cluster. At
+  the end, AWS takes over the DNS server: 14 seconds, at the same time as the other add-on, which takes longer.
+- **Removing, 12 minutes and 10 seconds:** the whole job. In the first complete run, the nodes took 8, then the cluster 2 and a half, and the database 2, at the
+  same time as the nodes.
 
 **If only the job `deploy`, `releases` or `blue-green` is red,** the environment stays until its hour is over. Then `wait` and `remove` do the same as always, and the run
 stays red. `down` ends it sooner, also while one of them still runs.
@@ -239,9 +239,10 @@ It is on the same page, below the one of the releases, and comes from the job `b
   gateway wrote it. This costs no AI call. The program exists only during this job.
 - **"Requests that the bad version got":** what Prometheus counted there. It must be exactly the one of the check: more means that others arrived, and
   none that nobody measured. In rare cases, Argo Rollouts asks a second time because it could not find its own job.
-- **"The log of incident-ai says":** why a summary failed, in one word of AWS. In the bad release it is only shown, and decides nothing.
+- **"The log of incident-ai says":** why a summary failed, in one word of AWS. In the bad release it is only shown, and decides nothing. On
+  2026-12-29 it was "ValidationException".
 - **The AI in this environment:** normally 3 calls, 2 with a summary and 1 that failed. The cost is worked out from the tokens and the public price, not
-  taken from a bill. One summary costs about 0.01 cents, an estimate. A copy makes at most 50 calls.
+  taken from a bill. On 2026-12-29, all of it cost 0.0057 cents. A copy makes at most 50 calls.
 - **"missing"** means that nobody could measure it. It never means 0.
 
 ### Break it on purpose
@@ -254,26 +255,30 @@ The workflow `drills` causes three real failures. The program `load` in the clus
 | The database restarts | Through AWS. No copy of the app may restart, and an incident from before must still be there, unchanged | 2 minutes | no goal, it waits up to 4 minutes |
 | A node is ended | AWS ends the machine, without an orderly shutdown. It holds one of the two copies of the gateway and of the app | 1 minute | 8 minutes |
 
-The limits are goals. **Measured in three runs:** two on 2026-12-28, and the third, run 52543070687, on 2026-12-29. Only the third had incident-ai, which must be
-healthy again too. AWS can be slower.
+The limits are goals. **Measured in four runs:** A and B on 2026-12-28, C (run 52543070687) and D (run 52559051155) on 2026-12-29. Only C and D had
+incident-ai, which must be healthy again too. AWS can be slower. There was one more run between A and B, 52407137414: it was green, but its numbers are
+missing here.
 
-| Drill | Requests failed for, first / second / third run | Everything healthy after, first / second / third run |
+| Drill | Requests failed for, A / B / C / D | Everything healthy after, A / B / C / D |
 |---|---|---|
-| A copy of the app is killed | 0 / 0 / 0 seconds | 7 / 9 / 7 seconds |
-| The database restarts | 20 / 15 / 15 seconds | 47 / 51 / 52 seconds |
-| A node is ended | 30 / 5 / **100** seconds | 138 / 139 / 123 seconds |
+| A copy of the app is killed | 0 / 0 / 0 / 0 seconds | 7 / 9 / 7 / 8 seconds |
+| The database restarts | 20 / 15 / 15 / 15 seconds | 47 / 51 / 52 / 49 seconds |
+| A node is ended | 30 / 5 / **100** / 10 seconds | 138 / 139 / 123 / 148 seconds |
 
-**The third run was red:** after the loss of the node, 446 of 650 requests failed, for 100 seconds instead of at most 60. Both copies of the DNS server
-`coredns` were on that node. So no program in the cluster could look up a name until Kubernetes had replaced them. Probably both had started on the first
-node that was ready, but that is not proven. Since then, `environment/main.tf` says that they never share a node, and `drills` refuses if they do. Whether
-that is enough to stay within the minute, only the next run can show.
+**Run C was red:** after the loss of the node, 446 of 650 requests failed, for 100 seconds instead of at most 60. Both copies of the DNS server
+`coredns` were on that node. That is the likely cause: without them, no program in the cluster can look up a name until Kubernetes has replaced them. But no log
+shows a failed lookup, so it is not proven. Probably both had started on the first node that was ready, but that is not proven either. Since then,
+`environment/main.tf` says that they never share a node, and `drills` refuses if they do.
+
+**Run D was green, but does not prove that this is enough:** 2 of 767 requests failed after the loss of the node, but that node held no copy of `coredns`. What
+a client notices when one of the two is lost, nobody has measured yet.
 
 If a run misses one, that is a result: decide whether the app gets better or the goal changes.
 
 1. **Once, before the first time:** update the stack, see "To the template with the drills" below.
 2. Start `up`, and wait until its jobs `releases` and `blue-green` are over. `releases` should be **green**. A red `blue-green` does not matter here, unless
    incident-ai itself is not healthy: the drills only test notes-api.
-3. Within about 5 minutes, an estimate, open Actions, `drills`, Run workflow, on `main`. The whole job took between 4 and a half and 5 minutes in its three runs, and the script
+3. Within about 5 minutes, an estimate, open Actions, `drills`, Run workflow, on `main`. The whole job took between 4 and a half and about 5 minutes so far, and the script
    stops after 20 at most.
    It ends at least 5 minutes before the hour is over. If the time is too short for all three, the log says so before the first one.
 4. Read the report on the page Summary of that run. It also appears if the job is red. To save it, see "Download the reports".
@@ -313,7 +318,7 @@ start it again.
 
 - **Change:** merge the change first. Then open the stack, Update, replace the existing template, and
   upload the file from `main`. For another id or email address, keep the template and change the
-  parameter. Then run `check-foundation`.
+  parameter. Then run `check-foundation`. If only comments in the file have changed, the stack needs no update.
 - **To the template with the cluster (ticket 017):** first open IAM, Roles, and search for `AWSServiceRoleForAmazonEKS`,
   `AWSServiceRoleForAmazonEKSNodegroup` and `AWSServiceRoleForRDS`. If one exists, the stack cannot create it: see
   "has been taken" below. During the update, confirm that the stack creates IAM resources with custom names.
@@ -435,7 +440,8 @@ start it again.
     - **"ai_unavailable":** the AI is down, or refuses. "The log of incident-ai says" follows, with the name that AWS gives the error. You cannot read that
       log yourself, so the job does it. It shows up to three different lines, each only a fixed beginning and one word. "AccessDeniedException" means
       that the role may not ask this model: compare the role `notes-api-incident-ai` in `aws/foundation.yaml` with the stack, and the address of the
-      model in it. "CredentialsProviderError" means that the pods got no role at all, "ThrottlingException" that AWS had too many requests: try again later.
+      model in it. "ValidationException" is what AWS answered to a wrong name of the model. "CredentialsProviderError" means that the pods got no role
+      at all, "ThrottlingException" that AWS had too many requests: try again later.
     - **"names no cause" or "could not be read":** the log had none of the known lines, or the cluster did not give it. The reason before it still holds.
     - **"incidents_unavailable":** incident-ai did not reach notes-api. **"no_summary":** the AI refused, or its answer was cut off. Try again.
   - **"nothing was switched, and the old version still gets all requests":** the check of the new version got no summary, or it did not get ready

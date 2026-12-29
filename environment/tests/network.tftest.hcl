@@ -110,7 +110,8 @@ run "network" {
     error_message = "Without this program on the nodes, no pod gets a role."
   }
 
-  # The DNS server: the exact rule, because "preferred" would let both copies start on the first node that is ready.
+  # The DNS server: the exact rule, because "preferred" is ignored while only one node is ready. On 2026-12-29 both copies were on one node: the
+  # likely cause, not a proven one, of 100 seconds with failed requests after its loss.
   assert {
     condition = aws_eks_addon.coredns.addon_name == "coredns" && jsondecode(aws_eks_addon.coredns.configuration_values) == {
       affinity = { podAntiAffinity = { requiredDuringSchedulingIgnoredDuringExecution = [{

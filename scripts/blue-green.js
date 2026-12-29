@@ -18,7 +18,7 @@ import { readIncidentAi } from './version.js';
 const MINUTE = 60_000;
 const NAME = 'incident-ai'; // the application, its namespace and its Rollout
 // When each part must be over, counted from the start of this script. GitHub stops the job after 17 minutes, and up to 3 pass before it starts.
-// Normally about 5 minutes in all: the first summary half a minute, good 2 and a half, bad 1 and a half, restore half a minute. Estimates.
+// Measured on 2026-12-29: 3:07 in all. The first summary a quarter of a minute, good 2 minutes, bad three quarters, restore a quarter.
 export const UNTIL = { first: 2 * MINUTE, good: 6 * MINUTE + 30_000, bad: 10 * MINUTE, restore: 11 * MINUTE + 30_000, end: 12 * MINUTE };
 // With less time left, a part does not start. The first one only starts if there is time for all three.
 export const NEEDS = { first: MINUTE, good: 3 * MINUTE, bad: 2 * MINUTE + 30_000 };
@@ -285,7 +285,7 @@ export function createBlueGreen({
     return problem ? { reason: problem + causeOfLost(each) } : { isRight: true, reason: 'the new version wrote one summary, got all requests at once, and no request was lost' };
   };
 
-  // What its log says is only shown: nobody knows yet which name AWS gives to a wrong model.
+  // What its log says is only shown. On 2026-12-29 AWS called the wrong model ValidationException, but it can change that name.
   // That Argo Rollouts calls it stopped is not enough: Prometheus must have seen the one request of the check there, and no other.
   const judgeBad = (each) => {
     if (each.place !== 'stopped') return { reason: 'the bad version got the requests, so nothing protects against one like it. Until it is taken back, every real summary fails' };
