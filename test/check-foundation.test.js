@@ -7,11 +7,7 @@ const refusal = (code) => Object.assign(new Error(`could not check: ${code}`), {
 const alert = (NotificationType, Threshold) =>
   ({ NotificationType, Threshold, ThresholdType: 'PERCENTAGE', ComparisonOperator: 'GREATER_THAN' });
 
-// What AWS answers when everything is right. An error is thrown.
-const goodAnswers = () => ({
-  'describe-stacks': {
-    Stacks: [{ StackStatus: 'CREATE_COMPLETE', Outputs: [{ OutputKey: 'BudgetName', OutputValue: 'BUDGET' }] }],
-  },
+const goodRegistry = () => ({
   'describe-repositories': { repositories: [{ imageTagMutability: 'IMMUTABLE' }] },
   'get-lifecycle-policy': {
     lifecyclePolicyText: JSON.stringify({
@@ -22,6 +18,15 @@ const goodAnswers = () => ({
       }],
     }),
   },
+});
+
+// What AWS answers when everything is right. An error is thrown. The registry of incident-ai has answers of its own.
+const goodAnswers = () => ({
+  'describe-stacks': {
+    Stacks: [{ StackStatus: 'CREATE_COMPLETE', Outputs: [{ OutputKey: 'BudgetName', OutputValue: 'BUDGET' }] }],
+  },
+  ...goodRegistry(),
+  ...Object.fromEntries(Object.entries(goodRegistry()).map(([command, answer]) => [`${command} incident-ai`, answer])),
   'describe-budget': {
     Budget: { TimeUnit: 'MONTHLY', BudgetLimit: { Amount: '10.0', Unit: 'USD' }, CostTypes: { IncludeCredit: false } },
   },
@@ -31,18 +36,21 @@ const goodAnswers = () => ({
   'create-vpc': refusal('UnauthorizedOperation'),
 });
 
+const keyOf = (command, options) => (options.includes('incident-ai') ? `${command} incident-ai` : command);
+
 function failures(change = () => {}) {
   const answers = goodAnswers();
   change(answers);
-  const aws = (service, command) => {
-    if (answers[command] instanceof Error) throw answers[command];
-    return answers[command];
+  const aws = (service, command, ...options) => {
+    const answer = answers[keyOf(command, options)];
+    if (answer instanceof Error) throw answer;
+    return answer;
   };
   return checkFoundation('ACCOUNT', aws).filter(({ problem }) => problem).map(({ name, problem }) => `${name}: ${problem}`);
 }
 
 test('passes when everything is right', () => {
-  assert.equal(checkFoundation('ACCOUNT', () => ({})).length, 6);
+  assert.equal(checkFoundation('ACCOUNT', () => ({})).length, 8);
   assert.deepEqual(failures(), []);
   assert.deepEqual(failures((a) => { a['describe-stacks'].Stacks[0].StackStatus = 'UPDATE_COMPLETE'; }), []);
 });
@@ -58,15 +66,17 @@ test('AWS may leave out that a threshold is a percentage', () => {
 
 test('asks AWS only for this, and never for the email address of the alerts', () => {
   const asked = [];
-  checkFoundation('ACCOUNT', (service, command) => {
-    asked.push(`${service} ${command}`);
-    return goodAnswers()[command];
+  checkFoundation('ACCOUNT', (service, command, ...options) => {
+    asked.push([service, command, ...(service === 'ecr' ? options : [])].join(' '));
+    return goodAnswers()[keyOf(command, options)];
   });
   // The role can read the address, with describe-subscribers-for-notification. It must not get into a log.
   assert.deepEqual(asked, [
     'cloudformation describe-stacks',
-    'ecr describe-repositories',
-    'ecr get-lifecycle-policy',
+    'ecr describe-repositories --repository-names notes-api',
+    'ecr get-lifecycle-policy --repository-name notes-api',
+    'ecr describe-repositories --repository-names incident-ai',
+    'ecr get-lifecycle-policy --repository-name incident-ai',
     'budgets describe-budget',
     'budgets describe-notifications-for-budget',
     'ec2 create-vpc',
@@ -81,6 +91,12 @@ const wrong = {
     (a) => { a['describe-repositories'].repositories[0].imageTagMutability = 'IMMUTABLE_WITH_EXCLUSION'; }],
   'another image limit': [/10 images/,
     (a) => { a['get-lifecycle-policy'].lifecyclePolicyText = a['get-lifecycle-policy'].lifecyclePolicyText.replace('10}', '99}'); }],
+  'tags can be overwritten in the registry incident-ai': [/^Tags .* incident-ai: .*MUTABLE/,
+    (a) => { a['describe-repositories incident-ai'].repositories[0].imageTagMutability = 'MUTABLE'; }],
+  'another image limit in the registry incident-ai': [/10 images .* incident-ai: /, (a) => {
+    const answer = a['get-lifecycle-policy incident-ai'];
+    answer.lifecyclePolicyText = answer.lifecyclePolicyText.replace('10}', '99}');
+  }],
   'the budget counts credits': [/credits/, (a) => { a['describe-budget'].Budget.CostTypes.IncludeCredit = true; }],
   'the budget says nothing about credits': [/credits/, (a) => { delete a['describe-budget'].Budget.CostTypes; }],
   'another amount': [/10 dollars/, (a) => { a['describe-budget'].Budget.BudgetLimit.Amount = '100.0'; }],
@@ -104,6 +120,21 @@ test('"could not check" is never a pass, and the other checks still run', () => 
     assert.match(found[0], /could not check/);
     assert.notEqual(failures((a) => { a[command] = {}; }).length, 0, `${command}: an empty answer`);
   }
+});
+
+test('fails, and says what to do, if the stack was not updated: the old one has neither the registry incident-ai nor the right to look at it', () => {
+  for (const code of ['AccessDeniedException', 'RepositoryNotFoundException']) {
+    const found = failures((a) => {
+      for (const command of ['describe-repositories', 'get-lifecycle-policy']) a[`${command} incident-ai`] = refusal(code);
+    });
+    assert.equal(found.length, 2);
+    for (const each of found) {
+      assert.match(each, new RegExp(`incident-ai: could not check: ${code}`));
+      assert.match(each, /the stack still has an old template: update it/);
+    }
+  }
+  // Another error has another reason.
+  assert.doesNotMatch(failures((a) => { a['describe-repositories incident-ai'] = refusal('RequestTimeout'); })[0], /update it/);
 });
 
 test('the AWS command line: an answer, a refusal, a missing program', () => {

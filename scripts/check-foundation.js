@@ -4,7 +4,9 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const STACK = 'notes-api-foundation';
-const REGISTRY = 'notes-api';
+const REGISTRIES = ['notes-api', 'incident-ai'];
+// What AWS answers when the stack is older than a registry: the role may not look at it, or there is none.
+const NOT_UPDATED = ['AccessDeniedException', 'RepositoryNotFoundException'];
 
 function read(stdout, [, command]) {
   // For an empty bucket, some versions of the command line print nothing. For every other command that is an error.
@@ -32,6 +34,32 @@ function expect(condition, problem) {
   if (!condition) throw new Error(problem);
 }
 
+function askRegistry(aws, ...args) {
+  try {
+    return aws('ecr', ...args);
+  } catch (error) {
+    if (!NOT_UPDATED.includes(error.code)) throw error;
+    throw new Error(`${error.message}. Probably the stack still has an old template: update it, see "Change or remove it" in README.md`);
+  }
+}
+
+function checkRegistry(aws, name) {
+  return {
+    [`Tags cannot be overwritten in the registry ${name}`]() {
+      const [registry] = askRegistry(aws, 'describe-repositories', '--repository-names', name).repositories;
+      expect(registry.imageTagMutability === 'IMMUTABLE', `the setting is ${registry.imageTagMutability}`);
+    },
+
+    [`Only the newest 10 images are kept in the registry ${name}`]() {
+      const { lifecyclePolicyText } = askRegistry(aws, 'get-lifecycle-policy', '--repository-name', name);
+      const { rules } = JSON.parse(lifecyclePolicyText);
+      const { tagStatus, countType, countNumber } = rules[0].selection;
+      expect(rules.length === 1 && tagStatus === 'any' && countType === 'imageCountMoreThan' && countNumber === 10,
+        `the rules are ${lifecyclePolicyText}`);
+    },
+  };
+}
+
 // Every check runs, also after a failed one. Any error is a problem: "could not check" is never a pass.
 export function checkFoundation(account, aws) {
   let budgetName;
@@ -47,18 +75,7 @@ export function checkFoundation(account, aws) {
       expect(['CREATE_COMPLETE', 'UPDATE_COMPLETE'].includes(stack.StackStatus), `its status is ${stack.StackStatus}`);
     },
 
-    'Tags cannot be overwritten'() {
-      const [registry] = aws('ecr', 'describe-repositories', '--repository-names', REGISTRY).repositories;
-      expect(registry.imageTagMutability === 'IMMUTABLE', `the setting is ${registry.imageTagMutability}`);
-    },
-
-    'Only the newest 10 images are kept'() {
-      const { lifecyclePolicyText } = aws('ecr', 'get-lifecycle-policy', '--repository-name', REGISTRY);
-      const { rules } = JSON.parse(lifecyclePolicyText);
-      const { tagStatus, countType, countNumber } = rules[0].selection;
-      expect(rules.length === 1 && tagStatus === 'any' && countType === 'imageCountMoreThan' && countNumber === 10,
-        `the rules are ${lifecyclePolicyText}`);
-    },
+    ...Object.assign({}, ...REGISTRIES.map((name) => checkRegistry(aws, name))),
 
     'The budget is 10 dollars per month, before credits'() {
       const { TimeUnit, BudgetLimit, CostTypes } = aws('budgets', 'describe-budget', ...budget()).Budget;

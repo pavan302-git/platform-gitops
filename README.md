@@ -2,7 +2,7 @@
 
 Where [notes-api](https://github.com/pavan302-git/notes-api) runs. It has two parts:
 
-- **The permanent foundation in AWS:** sign-in from GitHub without stored keys, a registry for the image,
+- **The permanent foundation in AWS:** sign-in from GitHub without stored keys, two registries for the images,
   a place for the state of Terraform, and an email before costs surprise us. It costs cents per month, and
   nothing in it is paid by the hour.
 - **An environment that removes itself.** An EKS cluster with three nodes and a Postgres database, for 1 hour. In the
@@ -17,12 +17,13 @@ has no right to change it, so no workflow can give itself more rights. The reaso
 
 | Role in AWS | Who can use it | What it can do |
 |---|---|---|
-| `notes-api-publish` | Only the workflow file `publish-job.yml` on `main` of `notes-api` | Upload images to the registry repository `notes-api` |
+| `notes-api-publish` | Only the workflow file `publish-job.yml` on `main` of `notes-api` | Upload images to the registry repositories `notes-api` and `incident-ai` |
 | `notes-api-check` | Workflows on `main` of `platform-gitops` | Read what `check-foundation` and `verify-environment` check, and in the cluster the same as you: no secrets. It sees all networks, machines and databases in the account, because AWS cannot limit that |
-| `notes-api-environment` | Only the workflow file `environment-job.yml` on `main` of `platform-gitops` | Create the network, the cluster and the database with our tags, and change or delete only what has `layer=temporary`. For `drills`: restart that database, and end a node of our cluster. Hand over the three roles below to EKS. It is administrator of the cluster. It cannot create or change a role, or change the foundation. AWS does not let it read the password of the database, but an administrator of the cluster can find it there |
+| `notes-api-environment` | Only the workflow file `environment-job.yml` on `main` of `platform-gitops` | Create the network, the cluster and the database with our tags, and change or delete only what has `layer=temporary`. For `drills`: restart that database, and end a node of our cluster. Hand over the four roles below to EKS. It is administrator of the cluster. It cannot create or change a role, or change the foundation. AWS does not let it read the password of the database, but an administrator of the cluster can find it there |
 | `notes-api-cluster` | Only the service EKS | What AWS defines for a cluster |
 | `notes-api-node` | Only machines in EC2: the nodes | Join the cluster, set up its network, download images |
 | `notes-api-secrets` | Only the program External Secrets in our cluster | Read the passwords that RDS makes, nothing else |
+| `notes-api-incident-ai` | Only the pods of the service `incident-ai` in our cluster. That service does not exist yet | Ask one AI model, Amazon Nova Lite, in us-east-2. Nothing else |
 
 The stack also creates three **service roles** of AWS: for EKS, its nodes and RDS. AWS would create them at the
 first use, but then GitHub would need the right to create roles. A fourth one, `AWSServiceRoleForAutoScaling`,
@@ -58,7 +59,7 @@ saved, without showing it, and prints one line with the id:
 2. Open CloudFormation, Create stack, With new resources. Upload `aws/foundation.yaml` from `main`.
 3. Stack name: `notes-api-foundation`, exactly. Fill in the three ids and your email address.
 4. Leave the other settings as they are: when something fails, AWS rolls everything back.
-5. Confirm that the stack creates IAM resources with custom names. Those are the six roles.
+5. Confirm that the stack creates IAM resources with custom names. Those are the seven roles.
 6. Wait for `CREATE_COMPLETE`.
 
 The console keeps the uploaded file in a storage bucket named `cf-templates-...`. It is not part of
@@ -267,6 +268,17 @@ start it again.
 - **To the template with the drills (ticket 009):** merge it, update the stack, run `check-foundation`, and only then `up` and `drills`. It adds two
   rights to the role `notes-api-environment`: end a node of our cluster, and restart our database. It adds no role. The console still asks you to
   confirm IAM resources with custom names. Without the update, `up` works, but `drills` is red at the database, with "AccessDenied".
+- **To the template with `incident-ai` (ticket 019):** merge it, update the stack, and run `check-foundation`.
+  - **What it adds:** a second registry, `incident-ai`, and the role `notes-api-incident-ai`. The roles for GitHub get rights for the new registry, and
+    `notes-api-environment` may hand over the new role, only to pods of EKS.
+  - **Leave all parameters as they are.** The console does not fill in the email address, because it is hidden: choose "Use existing value" for
+    `AlertEmail`. If you type it instead, `Budget` can appear in the change set too: with another address, AWS replaces the budget.
+  - **Before you confirm the update,** look at the change set. It should show `Add` for `IncidentAiRegistry` and `IncidentAiRole`, and `Modify` for
+    `PublishRole`, `CheckRole` and `EnvironmentAccessPolicy`. `EnvironmentRole` may also be there, because it uses that policy. If it shows `Remove`, or
+    `True` under Replacement, stop. Confirm that the stack creates IAM resources with custom names.
+  - **Without the update,** `check-foundation` is red and names the registry `incident-ai`, and `notes-api` cannot upload the image of `incident-ai`. So
+    update before the service is merged there.
+  - **`up` is not needed now.** It does no harm, but shows nothing new: nothing in the environment uses the registry or the role yet.
 - **A new version of Argo CD, External Secrets, Envoy Gateway or Argo Rollouts:** Dependabot does not see them. Replace the file in `cluster/<name>/charts/`, and
   in `Chart.yaml` its version, source and sha256. The images are in `values.yaml`, with their digests. The plugin of Argo Rollouts is
   in its `values.yaml`, with its sha256: check that it was made for that version. The image of Prometheus is in `cluster/prometheus/values.yaml` and in
