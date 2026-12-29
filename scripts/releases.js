@@ -26,6 +26,7 @@ export const NEEDS = { good: 6 * MINUTE, incident: 10_000, bad: 4 * MINUTE }; //
 export const INCIDENT = { longest: 2 * MINUTE, before: 45_000 };
 const SKEW = 5 * MINUTE; // the clocks of the app and of this machine differ by less
 export const RESERVED = 5 * MINUTE; // the end of the hour belongs to the removal
+const MARKING = 30_000; // for the mark that says that no release follows
 const SETTLE = 15_000; // Prometheus and the load program are up to 5 seconds late
 const FAILED = 0.01; // the share of requests that may fail outside a bad version. A question to Prometheus allows 5 percent for a new one
 const ENOUGH = 100; // fewer requests than that say nothing about the old version
@@ -192,7 +193,7 @@ export function createReleases({
   account, aws, kubectl, expiresAt, renderChart = render, version = readVersion, before = readBefore, write,
   send = askGateway, sleep = pause, timer = pause, clock = () => performance.now(), now = Date.now, log = console.log,
 }) {
-  const { started, passed, ask, get, insist, install } = createChanges({ kubectl, name: NAME, clock, sleep });
+  const { started, passed, ask, get, insist, install, markOver } = createChanges({ kubectl, name: NAME, clock, sleep });
   const releases = [];
   let incident; // undefined: not checked
   let restored = 'unused';
@@ -423,6 +424,8 @@ export function createReleases({
     } catch (error) {
       problems.push(`no report: ${error.message}`);
     }
+    // Red means that the job "blue-green" never starts. If this one is green, that one says when everything is over.
+    if (problems.length > 0) try { await markOver(passed() + MARKING); } catch (error) { problems.push(error.message); }
     if (problems.length > 0) throw new Error(`${problems.map((problem) => plain(problem, 800)).join('. ')}. The environment stays until its hour is over. To end it sooner, run down`);
   }
 

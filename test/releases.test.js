@@ -110,6 +110,12 @@ function pretend({ tunnels = [], answers = {}, closing, timer = () => new Promis
       release(application);
       return '';
     }
+    if (args[0] === 'create') {
+      assert.equal(command, 'create configmap releases-over --namespace notes-api');
+      assert.ok(world.text, 'only at the very end');
+      world.marked = true;
+      return '';
+    }
     if (args[0] === 'patch') {
       world.promoted = (world.promoted ?? 0) + 1;
       assert.equal(command, 'patch rollouts.argoproj.io notes-api --namespace notes-api --subresource status --type merge --patch {"status":{"promoteFull":true}}');
@@ -198,6 +204,7 @@ const red = async (options, expected) => {
     return true;
   });
   assert.match(world.text, /^# Releases: red/, 'the report also appears');
+  if (!options.broken?.some(([part, from]) => part === 'create' || (part === '' && !from))) assert.equal(world.marked, true, 'blue-green never starts, so nothing else says that everything is over');
   assert.ok(world.time <= UNTIL.end, `${world.time}`);
   return world;
 };
@@ -207,6 +214,7 @@ test('green: the good release goes through, the bad one is stopped by its number
   await run();
   assert.deepEqual(world.applied, [{ ...SETTINGS }, { ...SETTINGS, databaseOptions: WRONG }, { ...SETTINGS }]);
   assert.match(world.text, /^# Releases: green/);
+  assert.equal(world.marked, undefined, 'blue-green follows');
   assert.match(world.text, /## 1\. Good release: went through/);
   assert.match(world.text, /## 2\. Bad release: was stopped/);
   assert.match(world.text, /stopped after 10 percent: the share of errors was 100 %, allowed is at most 5 %/);

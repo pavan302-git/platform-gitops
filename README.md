@@ -223,6 +223,7 @@ It is on the same page, below the one of the releases, and comes from the job `b
   the 404 of incident-ai. Anything else counts as lost, and a single one is red. This costs no AI call. The program exists only during this job.
 - **"Requests that the bad version got":** what Prometheus counted there. It must be exactly the one of the check: more means that others arrived, and
   none that nobody measured. In rare cases, Argo Rollouts asks a second time because it could not find its own job.
+- **"The log of incident-ai says":** why a summary failed, in one word of AWS. In the bad release it is only shown, and decides nothing.
 - **The AI in this environment:** normally 3 calls, 2 with a summary and 1 that failed. The cost is worked out from the tokens and the public price, not
   taken from a bill. One summary costs about 0.01 cents, an estimate. A copy makes at most 50 calls.
 - **"missing"** means that nobody could measure it. It never means 0.
@@ -249,7 +250,8 @@ incident-ai was in neither of them. It must be healthy again too, and nobody has
 If a run misses one, that is a result: decide whether the app gets better or the goal changes.
 
 1. **Once, before the first time:** update the stack, see "To the template with the drills" below.
-2. Start `up`, and wait until its jobs `releases` and `blue-green` are **green**.
+2. Start `up`, and wait until its jobs `releases` and `blue-green` are over. `releases` should be **green**. A red `blue-green` does not matter here, unless
+   incident-ai itself is not healthy: the drills only test notes-api.
 3. Within about 5 minutes, an estimate, open Actions, `drills`, Run workflow, on `main`. The whole job took 4 and a half and 5 minutes so far, and the script stops after 20 at most.
    It ends at least 5 minutes before the hour is over. If the time is too short for all three, the log says so before the first one.
 4. Read the report on the page Summary of that run. It also appears if the job is red.
@@ -408,8 +410,11 @@ start it again.
 - **`blue-green` is red:** the report on the page of the run says why. notes-api is not affected. The environment stays until its hour is over. To try
   again, run `down`, and then `up`.
   - **"The first version wrote no summary, so nothing is released":** the reason follows. No request for a summary is sent twice.
-    - **"ai_unavailable":** the AI is down, or refuses. Look at the log of the pods in `incident-ai`: "AccessDeniedException" means that the role or its
-      connection to the pods is wrong, "ThrottlingException" that AWS had too many requests. Then try again later.
+    - **"ai_unavailable":** the AI is down, or refuses. "The log of incident-ai says" follows, with the name that AWS gives the error. You cannot read that
+      log yourself, so the job does it, and shows only this one word. "AccessDeniedException" means that the role may not ask this model: compare
+      the role `notes-api-incident-ai` in `aws/foundation.yaml` with the stack, and the address of the model in it. "CredentialsProviderError" means
+      that the pods got no role at all, "ThrottlingException" that AWS had too many requests: try again later.
+    - **"names no cause" or "could not be read":** the log had none of the known lines, or the cluster did not give it. The reason before it still holds.
     - **"incidents_unavailable":** incident-ai did not reach notes-api. **"no_summary":** the AI refused, or its answer was cut off. Try again.
   - **"nothing was switched, and the old version still gets all requests":** the check of the new version got no summary, or it did not get ready
     within 2 minutes. The answer to the check is in the message. Clients notice nothing.
@@ -417,8 +422,11 @@ start it again.
   - **"requests were lost":** "none" means no answer, "lost" a 404 that incident-ai did not write, and a number is another status. Look at the
     pods in `incident-ai` and `envoy-gateway-system`.
   - **"nobody knows whether requests were lost" or "so nobody knows whether one was lost":** the program `load` in `incident-ai` did not run all the time.
+    "the load program started again" means the same: what it had counted is gone, and a lost request could be in it.
+  - **"marking the end of the releases took too long":** everything else may be fine, but `drills` cannot start in this environment. `releases` can say it too.
   - **"the bad version got the requests":** the most important alarm. The check does not protect against a bad version. The good setting comes back at once.
   - **"stopped, but the bad version got ... requests":** Argo Rollouts did not switch, but Prometheus saw more than the check there. Look for who sent them.
+  - **"the check gave no answer":** its job took longer than 60 seconds and was ended, or its pod is gone. The version was not switched.
   - **"stopped, but not because the AI refused" or "does not even know the request of the check":** it was stopped, but the test proves nothing.
   - **"it took too long":** the last state follows. "waiting" means that Argo CD has not installed the version, "running" that the check did not end.
   - **"took too long" after a measurement, "the end of the old version" or "the load program":** the cluster did not answer, or a pod did not start or end.
@@ -443,8 +451,12 @@ start it again.
   The messages before the first drill. Nothing was broken:
   - **"there is no environment":** start `up` first. **"not ACTIVE":** it is just being created or removed.
   - **"the cluster does not say when its hour is over":** its tag `expires-at` is missing or was changed. Run `down`, and then `up`.
-  - **"up is not finished ...":** wait until the jobs `releases` and `blue-green` are over. If a good release was red, there was no bad one: correct
-    that first, and start a new environment. `drills` looks for the traces of both bad releases in the cluster. It cannot see whether the jobs were green.
+  - **"up is not finished ...":** wait until the job `releases` is over. If its good release was red, there was no bad one: correct
+    that first, and start a new environment. `drills` looks for the traces of the bad release in the cluster. It cannot see whether `releases` was green.
+  - **"its job blue-green still runs or can still start":** wait until it is over. It leaves a mark in the cluster at its end, green or red. If `releases`
+    is red, `blue-green` never starts, and `releases` leaves the mark. If GitHub stopped one of them, or it was red before its script began, there is no
+    mark, and no drills are possible in this environment.
+  - **"incident-ai still has the wrong model":** `blue-green` could not take it back. Run `down`, and then `up`.
   - **"the hour of the environment is nearly over" or "no time":** start `drills` sooner after `blue-green`. The same if a drill says "preparing it took too long".
   - **"marking the environment":** Kubernetes did not answer or refused, so the run could not make sure that it is the only one. Start it again.
   - **"another run of drills is working, or was stopped in the middle":** two runs must never break something at the same time. Wait for the other one.

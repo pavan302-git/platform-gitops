@@ -4,6 +4,9 @@ import { stateOf } from './deploy.js';
 import { plain } from './report.js';
 
 export const EVERY = 10_000;
+// A ConfigMap in the namespace notes-api: no release runs in this environment, and none will start any more. The job "blue-green" leaves it at its
+// end, green or red. If "releases" is red, "blue-green" never starts, so "releases" leaves it then. scripts/drills.js waits for it.
+export const OVER = 'releases-over';
 
 // name: of the application in Argo CD.
 export function createChanges({ kubectl, name, clock, sleep }) {
@@ -49,5 +52,14 @@ export function createChanges({ kubectl, name, clock, sleep }) {
     };
   }
 
-  return { started, passed, ask, get, insist, install };
+  const markOver = (limit) => insist(limit, 'marking the end of the releases', () => {
+    try {
+      ask(limit, ['create', 'configmap', OVER, '--namespace', 'notes-api']);
+    } catch (error) {
+      if (!/already exists/.test(error.message)) throw error; // the answer to our own question got lost
+    }
+    return { done: true };
+  });
+
+  return { started, passed, ask, get, insist, install, markOver };
 }

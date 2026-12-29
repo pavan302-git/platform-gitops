@@ -10,6 +10,7 @@ const RIGHT = '{"error":"not_found"}';
 // timeout: the service answers within 5 seconds, also if notes-api is silent.
 export function startLoad(url, { every = 1000, report = 5000, timeout = 10_000, log = console.log } = {}) {
   const agent = new Agent({ keepAlive: true });
+  const started = new Date().toISOString(); // another one means that the program has started again, and has forgotten what it counted
   const answers = {}; // since the start. "right": the 404 of the service. "none": no answer. "lost": a 404 of something else. Others by status
 
   function send() {
@@ -29,7 +30,7 @@ export function startLoad(url, { every = 1000, report = 5000, timeout = 10_000, 
     outgoing.on('timeout', () => outgoing.destroy(new Error('no answer'))).on('error', () => end('none')).end(BODY);
   }
 
-  const timers = [setInterval(send, every), setInterval(() => log(JSON.stringify({ answers })), report)];
+  const timers = [setInterval(send, every), setInterval(() => log(JSON.stringify({ started, answers })), report)];
   return () => { timers.forEach(clearInterval); agent.destroy(); };
 }
 

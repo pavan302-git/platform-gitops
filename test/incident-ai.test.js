@@ -1,7 +1,10 @@
 // The two programs that ask incident-ai in the cluster, against a real server: ask.mjs before a switch, and load.mjs during the job "blue-green".
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -67,10 +70,34 @@ test('only the 404 of the service itself is a right answer', { timeout: 20_000 }
   while (!(lines.at(-1)?.answers.none >= 10)) await pause(5);
   stop();
   const { answers: counted } = lines.at(-1);
+  assert.match(lines[0].started, /^\d{4}-\d\d-\d\dT[\d:.]+Z$/);
+  assert.ok(lines.every(({ started }) => started === lines[0].started), 'the same until the program starts again');
   assert.deepEqual(Object.keys(counted).sort(), ['503', 'lost', 'none', 'right']);
   assert.ok(Object.values(counted).every((each) => each >= 3), JSON.stringify(counted));
   // An incident that does not exist never costs an AI call.
   assert.ok(seen.every((each) => each.join() === 'POST /summaries,application/json,{"incidentId":2147483647}'));
+});
+
+test('it starts as a program from a ConfigMap, where every file is a link', { timeout: 60_000 }, async (t) => {
+  // Like Kubernetes: load.mjs -> ..data/load.mjs, and ..data -> a folder with a time as its name.
+  const folder = mkdtempSync(join(tmpdir(), 'platform-gitops-incident-ai-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const real = join(folder, '..2026_01_31');
+  mkdirSync(real);
+  copyFileSync(fileURLToPath(new URL('../cluster/incident-ai/files/load.mjs', import.meta.url)), join(real, 'load.mjs'));
+  symlinkSync(real, join(folder, '..data'), 'junction'); // the only kind of link that Windows allows everybody
+  let program = join(folder, 'load.mjs');
+  if (process.platform === 'win32') program = join(folder, '..data', 'load.mjs'); // so here only the folder is a link
+  else symlinkSync(join('..data', 'load.mjs'), program);
+
+  let arrived;
+  const request = new Promise((resolve) => { arrived = resolve; });
+  const { seen, url } = await serve(t, (outgoing) => { outgoing.writeHead(404).end('{"error":"not_found"}'); arrived('a request'); });
+  const child = spawn(process.execPath, [program], { env: { ...process.env, TARGET: url }, stdio: 'ignore' });
+  t.after(() => child.kill('SIGKILL'));
+  const ended = new Promise((resolve) => { child.on('exit', (code) => resolve(`it ended with code ${code}`)); });
+  assert.equal(await Promise.race([request, ended]), 'a request');
+  assert.deepEqual(seen[0], ['POST /summaries', 'application/json', '{"incidentId":2147483647}']);
 });
 
 test('it asks once per second, and says every 5 seconds what came back', (t) => {

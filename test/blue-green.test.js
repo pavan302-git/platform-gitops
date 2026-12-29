@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { answersOf, createBlueGreen, NEEDS, placeOf, QUERY, readNumbers, UNTIL, WRONG_MODEL } from '../scripts/blue-green.js';
+import { answersOf, causeIn, createBlueGreen, NEEDS, placeOf, QUERY, readNumbers, UNTIL, WRONG_MODEL } from '../scripts/blue-green.js';
 import { costOf, quote } from '../scripts/blue-green-report.js';
 import { render } from '../scripts/charts.js';
 import { MODEL, read, settingsFor } from '../scripts/check-charts.js';
@@ -22,15 +22,20 @@ const { strategy: { blueGreen: STRATEGY } } = read(render('incident-ai', setting
 // good, bad: how each release behaves. check: replaces what the program of the check wrote, phase: how the check ended. goes: what Argo Rollouts
 //   does, whatever the check says. ready: whether the new version starts. loses: how many requests are lost at the switch. leaks: how many
 //   requests of the load program reach the new version before the switch. image: another one.
+// errors: the lines in the log of incident-ai after a failed summary, by version. gone: the pod of the check is removed, as at its time limit.
+// loadRestarts: when the load program starts again, and forgets everything. marked: the mark is there already.
 // broken: which questions of the script get no answer, and from when to when, in milliseconds. loadStops: from when to when the load program does not run.
 function pretend({
   ai = () => true, summary = (right) => right, good = {}, bad = {}, broken = [], states = () => GREEN, expires = 40 * MINUTE, versions = () => ({ version: TAG, before: BEFORE }), restores = true, loadStops = [], text = 'The shop was slow, and a report was the reason.', prometheus = (all) => all, tunnel, start = {},
+  errors = { first: 'ai error: AccessDeniedException', good: 'ai error: ThrottlingException', bad: 'ai error: ValidationException' }, loadRestarts, marked = false,
 } = {}) {
   const behaviour = { first: {}, good, bad };
-  const world = { time: 0, applied: [], asked: [], logs: [], text: undefined, open: 0, requests: [], load: false, deleted: false };
+  const world = { time: 0, applied: [], asked: [], logs: [], text: undefined, open: 0, requests: [], load: false, deleted: false, marked };
   const numbers = { first: { answers: { 200: 0, 404: 0, 503: 0 }, calls: { ok: 0, no_summary: 0, unavailable: 0 }, tokens: { input: 0, output: 0 } } };
   const count = (hash, status) => { numbers[hash].answers[status] = (numbers[hash].answers[status] ?? 0) + 1; };
-  const load = {};
+  let load = {};
+  let loadStarted = 'first';
+  const failed = new Set(); // the versions that gave an error
   const runs = {};
   const logs = {};
   const ends = {}; // when the pods of a version are gone
@@ -40,6 +45,7 @@ function pretend({
     const works = hash !== 'bad' && ai(world.time);
     count(hash, works ? 200 : 503);
     numbers[hash].calls[works ? 'ok' : 'unavailable'] += 1;
+    if (!works) failed.add(hash);
     if (works) { numbers[hash].tokens.input += 400; numbers[hash].tokens.output += 100; }
     return works;
   };
@@ -54,11 +60,16 @@ function pretend({
     if (goes === 'through' || ended === 'Successful') {
       for (let number = 0; number < (behaviour[hash].loses ?? 0); number += 1) load.none = (load.none ?? 0) + 1;
       ends[app.stable] = world.time + STRATEGY.scaleDownDelaySeconds * 1000 + 6000;
+      ends[hash] = undefined;
       Object.assign(app, { active: hash, stable: hash, phase: 'Healthy' });
-    } else Object.assign(app, { phase: 'Degraded', abort: true, message: 'RolloutAborted: the analysis failed' });
+    } else {
+      ends[hash] = world.time + STRATEGY.abortScaleDownDelaySeconds * 1000 + 6000;
+      Object.assign(app, { phase: 'Degraded', abort: true, message: 'RolloutAborted: the analysis failed' });
+    }
   };
   function tick() {
     world.time += 1000;
+    if (world.time === loadRestarts) { load = {}; loadStarted = 'second'; }
     if (world.load && !(world.time >= loadStops[0] && world.time < loadStops[1])) {
       const leaks = app.hash !== app.active && numbers[app.hash] && (behaviour[app.hash].leaks ?? 0) > (numbers[app.hash].answers[404] ?? 0);
       count(leaks ? app.hash : app.active, 404);
@@ -108,7 +119,21 @@ function pretend({
       Object.assign(world, { load: false, deleted: true });
       return '';
     }
-    if (command.startsWith('logs deployment/load --namespace incident-ai ')) return `${JSON.stringify({ answers: load })}\n`;
+    if (args[0] === 'create') {
+      assert.equal(command, 'create configmap releases-over --namespace notes-api');
+      if (world.marked) throw new Error('could not check: kubectl create: configmaps "releases-over" already exists');
+      assert.equal(world.load, false, 'first everything must be over');
+      world.marked = true;
+      return '';
+    }
+    if (command.startsWith('logs deployment/load --namespace incident-ai ')) return `${JSON.stringify({ started: loadStarted, answers: load })}\n`;
+    if (args[1] === '--selector') {
+      const version = /^logs --selector (?:app\.kubernetes\.io\/name=incident-ai|rollouts-pod-template-hash=(\w+)) --namespace incident-ai --container incident-ai --tail 50$/.exec(command);
+      const [, hash = 'first'] = version;
+      if (ends[hash] !== undefined && world.time >= ends[hash]) return '';
+      return `incident-ai listens. Something private\n${failed.has(hash) ? `${errors[hash]}\n` : ''}`;
+    }
+    if (args[0] === 'logs' && behaviour[/^job\/job-(\w+)-/.exec(args[1])?.[1]]?.gone) throw new Error('could not check: kubectl logs: timed out waiting for the condition');
     if (args[0] === 'logs') return logs[args[1].replace('job/', '')] ?? assert.fail(command);
     if (args[1] === '--raw') {
       assert.equal(decodeURIComponent(args[2].split('?query=')[1]), QUERY);
@@ -126,6 +151,8 @@ function pretend({
     }
     const hash = /rollouts-pod-template-hash=(\w+)/.exec(command)?.[1];
     if (kind === 'analysisruns.argoproj.io') return JSON.stringify({ items: runs[hash] ? [runs[hash]] : [] });
+    const job = /batch\.kubernetes\.io\/job-name=job-(\w+)-/.exec(command)?.[1];
+    if (job) return JSON.stringify({ items: behaviour[job].gone ? [] : [{}] });
     if (kind === 'pods') return JSON.stringify({ items: ends[hash] !== undefined && world.time >= ends[hash] ? [] : [{}, {}] });
     assert.equal(command, 'get applications.argoproj.io incident-ai --namespace argocd --output json');
     const status = states(world, app.hash);
@@ -175,6 +202,7 @@ const red = async (options, expected) => {
   assert.match(world.text.replaceAll('\\', ''), expected, 'with the reason');
   assert.ok(world.time <= UNTIL.end, `${world.time}`);
   assert.deepEqual([world.open, world.load], [0, false], 'nothing of it runs any more');
+  assert.equal(world.marked, true, 'the drills do not wait for a green end');
   return { ...world, app: app() };
 };
 const RIGHT = { registry: 'REGISTRY/incident-ai' };
@@ -200,8 +228,71 @@ test('green: a real summary, the good version is switched without a lost request
   assert.match(world.text, /The wrong model: taken back, and incident-ai is healthy/);
   assert.doesNotMatch(world.text, /Both are the same image/);
   assert.ok(world.time > 3 * MINUTE && world.time < 7 * MINUTE, `${world.time}`);
-  assert.deepEqual([world.deleted, world.load, world.open], [true, false, 0]);
-  assert.ok(world.asked.every((command) => /^(get|logs|apply|delete) /.test(command) && !/secret/i.test(command)));
+  assert.deepEqual([world.deleted, world.load, world.open, world.marked], [true, false, 0, true]);
+  assert.ok(world.asked.every((command) => /^(get|logs|apply|delete|create) /.test(command) && !/secret/i.test(command)));
+});
+
+test('the reason of a failed summary comes from the log, and only as one of its three fixed forms', async () => {
+  const first = await red({ ai: () => false }, /the answer was 503 ai_unavailable, not 200\. The log of incident-ai says: ai error: AccessDeniedException/);
+  const later = await red({ ai: (time) => time < 10_000 }, /its answer was 503 ai_unavailable\. The log of incident-ai says: ai error: ThrottlingException/);
+  // It read the log of the new version while its copies still existed.
+  assert.ok(later.asked.some((command) => command.startsWith('logs --selector rollouts-pod-template-hash=good ')));
+  assert.doesNotMatch(first.text + first.logs.join() + later.text + later.logs.join(), /Something private/);
+  // The planned bad release: shown, whatever the name is, and green all the same.
+  for (const [line, shown] of [['ai error: ValidationException', 'says: ai error: ValidationException'], ['ai error: SomethingNew', 'says: ai error: SomethingNew'], ['x', 'names no cause']]) {
+    const { run, world } = pretend({ errors: { bad: line } });
+    await run();
+    assert.match(world.text, new RegExp(`never got another request\\. The log of incident-ai ${shown}`));
+  }
+  const { run, world } = pretend({ broken: [['logs --selector']] });
+  await run();
+  assert.match(world.text, /The log of incident-ai could not be read/);
+  await red({ ai: () => false, broken: [['logs --selector']] }, /the answer was 503 ai_unavailable, not 200\. The log of incident-ai could not be read/);
+  // Nobody asked incident-ai, so its log says nothing about it.
+  const tunnel = await red({ tunnel: new Error('no route') }, /no tunnel to the gateway/);
+  assert.ok(!tunnel.asked.some((command) => command.startsWith('logs --selector')));
+});
+
+test('no other line of the log gets through', () => {
+  const nothing = 'The log of incident-ai names no cause';
+  for (const line of [
+    'ai error: two words', 'ai error: ', 'ai error: a-b', `ai error: ${'x'.repeat(61)}`, 'x ai error: Name', ' ai error: Name', 'ai error: Name ', 'connection error: ECONNRESET', 'AI error: Name', 'ai error: ::error::x', 'ai error: Näme', '',
+  ]) assert.equal(causeIn(line), nothing, line);
+  assert.equal(causeIn(`ai error: ${'x'.repeat(60)}`), `The log of incident-ai says: ai error: ${'x'.repeat(60)}`);
+  // Twice the same is one, and what does not belong to the answer of the client does not count.
+  const text = 'incidents error: STATUS_429\r\nai error: One\nai error: One\nno summary: max_tokens\n';
+  assert.equal(causeIn(text, 'ai_unavailable'), 'The log of incident-ai says: ai error: One');
+  assert.equal(causeIn(text, 'no_summary'), 'The log of incident-ai says: no summary: max_tokens');
+  assert.equal(causeIn(text, 'incidents_unavailable'), 'The log of incident-ai says: incidents error: STATUS_429');
+  assert.equal(causeIn(text), 'The log of incident-ai says: incidents error: STATUS_429, ai error: One, no summary: max_tokens');
+});
+
+test('a check that reaches its time limit gave no answer, and nobody waits for its log', async () => {
+  const good = await red({ good: { gone: true, phase: 'Failed' } }, /nothing was switched, .*the check of the new version was Failed: the check gave no answer/);
+  assert.doesNotMatch(good.text, /took too long/);
+  assert.ok(good.time < 3 * MINUTE, `${good.time}`);
+  const bad = await red({ bad: { gone: true } }, /stopped, but not because the AI refused: .*the check gave no answer/);
+  assert.deepEqual(bad.applied, [RIGHT, WRONG, RIGHT]);
+  // An answer that only got lost on the way is asked for again.
+  await pretend({ broken: [['logs job/job-good', 0, 150_000]] }).run();
+});
+
+test('a load program that starts again could have forgotten a lost request, so it is red', async () => {
+  // Shortly after the first measurement, so that enough requests are counted all the same.
+  const world = await red({ loadRestarts: 25_000 }, /Good release: the load program started again during the release, so nobody knows whether one was lost/);
+  assert.match(world.text, /Requests that were lost \| missing, because the program that counts them started again/);
+  const line = (at, started, load) => ({ at, started, load });
+  assert.deepEqual(answersOf({ from: line(0, 'a', { right: 5 }), to: line(100_000, 'b', { right: 105 }) }), { isRestarted: true });
+  for (const load of [{ right: 4, none: 1 }, { right: 105 }]) assert.deepEqual(answersOf({ from: line(0, 'a', { right: 5, none: 1 }), to: line(100_000, 'a', load) }), { isRestarted: true });
+});
+
+test('the mark for the drills is there at the end, and one that is already there is no problem', async () => {
+  const { run, world } = pretend({ marked: true });
+  await run();
+  assert.match(world.text, /^# Blue\/green: green/);
+  const lost = pretend({ broken: [['create']] });
+  await assert.rejects(lost.run(), /marking the end of the releases took too long/);
+  assert.match(lost.world.text, /^# Blue\/green: red/);
 });
 
 test('the first summary is about a made-up incident with a timeline, and its text never appears in the log', async () => {
@@ -256,7 +347,7 @@ test('every wrong answer to the first question is red, and never shows what was 
 test('a good version that is not switched as it should be is red, and the bad one does not start', async () => {
   for (const [name, options, expected] of [
     ['it never starts', { good: { ready: false } }, /nothing was switched, .*no summary was asked for/],
-    ['the check has no answer', { good: { check: 'x\n', phase: 'Failed' } }, /nothing was switched.*its answer was missing/],
+    ['the check has no answer', { good: { check: 'x\n', phase: 'Failed' } }, /nothing was switched.*the check gave no answer/],
     ['it waits for ever', { good: { goes: 'hangs', phase: 'Inconclusive' } }, /Good release: it took too long: the last state: running/],
     ['it is switched without a good answer', { good: { goes: 'through', check: '{"isGood":false,"status":502,"error":"no_summary"}\n', phase: 'Failed' } }, /it was switched without a summary.*502 no_summary/],
     ['another version', { good: { image: `${IMAGE}:${BEFORE}` } }, /another version was released: main has changed/],
@@ -310,7 +401,7 @@ test('with too little time left, nothing starts, and the removal keeps its time'
   const needed = RESERVED + NEEDS.first + NEEDS.good + NEEDS.bad + UNTIL.end - UNTIL.bad;
   for (const expires of [needed - 1000, RESERVED, -MINUTE]) {
     const world = await red({ expires }, /nearly over: no time for the blue\/green releases/);
-    assert.deepEqual([world.asked, world.requests, world.time], [[], [], 0], `${expires}`);
+    assert.deepEqual([world.asked, world.requests, world.time], [['create configmap releases-over --namespace notes-api'], [], 0], `${expires}`);
   }
   await red({ expires: null }, /the time when the hour is over is missing/);
   // With just enough, it is over before the time of the removal, whatever happens.
@@ -350,7 +441,7 @@ test('where a release is, from the words of Argo Rollouts', () => {
 
 test('missing numbers are never 0', () => {
   assert.deepEqual(answersOf({ from: { at: 0, load: { right: 1 } } }), {});
-  assert.deepEqual(answersOf({ from: { at: 0, load: { right: 1 } }, to: { at: 10_000, load: { right: 9, none: 2 } } }), { total: 10, lost: 2, seconds: 10, what: '2 times none' });
+  assert.deepEqual(answersOf({ from: { at: 0, started: 'a', load: { right: 1 } }, to: { at: 10_000, started: 'a', load: { right: 9, none: 2 } } }), { total: 10, lost: 2, seconds: 10, what: '2 times none' });
   assert.throws(() => readNumbers('{"status":"success","data":{"result":[]}}'), /no numbers/);
   assert.throws(() => readNumbers('{"status":"success","data":{"result":[{"metric":{"status":"200"},"value":[0,"NaN"]}]}}'), /a number that is none/);
   assert.equal(costOf({ input: 1 }), undefined);
@@ -360,11 +451,11 @@ test('missing numbers are never 0', () => {
 test('README explains the messages of a red run, with the same words', () => {
   const [, part] = /^- \*\*`blue-green` is red:\*\*([^]*?)\n- \*\*/m.exec(readFileSync(new URL('../README.md', import.meta.url), 'utf8'));
   const readme = part.replace(/\s+/g, ' ');
-  const script = readFileSync(new URL('../scripts/blue-green.js', import.meta.url), 'utf8');
+  const script = ['blue-green', 'changes'].map((name) => readFileSync(new URL(`../scripts/${name}.js`, import.meta.url), 'utf8')).join('\n');
   for (const said of [
     'The first version wrote no summary, so nothing is released', 'nothing was switched, and the old version still gets all requests', 'it was switched without a summary', 'Prometheus saw no request of the load program there',
     'requests were lost', 'nobody knows whether requests were lost', 'so nobody knows whether one was lost', 'the bad version got the requests', 'stopped, but the bad version got', 'stopped, but not because the AI refused',
-    'does not even know the request of the check', 'it took too long', 'the end of the old version', 'the load program', 'Argo CD could not install it', 'another version was released', 'nearly over', 'taking the wrong model back',
+    'the check gave no answer', 'The log of incident-ai says', 'could not be read', 'names no cause', 'the load program started again', 'marking the end of the releases', 'does not even know the request of the check', 'it took too long', 'the end of the old version', 'the load program', 'Argo CD could not install it', 'another version was released', 'nearly over', 'taking the wrong model back',
   ]) {
     assert.ok(script.includes(said), `the script no longer says: ${said}`);
     assert.ok(readme.includes(said), `README does not explain: ${said}`);

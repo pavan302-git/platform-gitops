@@ -314,12 +314,13 @@ const gatewayState = ([gateway]) => {
 };
 
 // What is not healthy, or [] if everything is. pods: the copies of the two services. verify-environment and the drills mean the same by it.
-export function problemsOfApp({ applications, pods, gateways, routes }) {
+// without: applications that do not count. Only the drills use it, for incident-ai after a release that was stopped.
+export function problemsOfApp({ applications, pods, gateways, routes, without = [] }) {
   const gateway = gatewayState(gateways);
   const weight = weightOf(routeOf(routes));
   const ready = (namespace) => pods.filter((pod) => pod.metadata.namespace === namespace && conditionOf(pod, 'Ready')?.status === 'True').length;
   return [
-    ...APPLICATIONS.map((name) => ({ name, ...stateOf(applications.find(({ metadata }) => metadata.name === name)) }))
+    ...APPLICATIONS.filter((name) => !without.includes(name)).map((name) => ({ name, ...stateOf(applications.find(({ metadata }) => metadata.name === name)) }))
       .filter(({ done }) => !done).map(({ name, text }) => `${name} is ${text}`),
     ...[NAME, AI].filter((name) => ready(name) < 2).map((name) => `${ready(name)} copies of ${name} are ready, not 2`),
     ...(gateway.done ? [] : [gateway.text]),

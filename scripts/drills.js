@@ -8,6 +8,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { WRONG_MODEL } from './blue-green.js';
+import { OVER } from './changes.js';
 import { createAws } from './check-foundation.js';
 import { conditionOf, createKubectl, isRunning, problemsOfApp } from './deploy.js';
 import { drillReport } from './drill-report.js';
@@ -260,12 +261,17 @@ export function createDrills({
     const waiting = programs.filter((each) => each.spec.replicas !== 0 && !isRunning(each)).map(({ metadata }) => metadata.name);
     // Asked in every round, so that a healthy one takes no longer than the others: the last one must be ready in time.
     const status = databaseStatus();
+    // If the good release of incident-ai was stopped, Argo Rollouts and Argo CD call it Degraded for the rest of the hour, although the old
+    // version gets all requests. That disturbs nothing here. Its two ready copies still count.
+    const { status: ai, metadata: { generation } = {} } = rollouts[1] ?? {};
+    const isStopped = ai?.abort === true && ai.phase === 'Degraded' && Boolean(ai.stableRS) && ai.blueGreen?.activeSelector === ai.stableRS && ai.observedGeneration === String(generation);
     const problemsOf = (rollout, what) => {
       const { phase, abort, currentPodHash, stableRS, observedGeneration } = rollout?.status ?? {};
+      if (what === AI && isStopped) return [];
       return phase === 'Healthy' && !abort && currentPodHash === stableRS && observedGeneration === String(rollout.metadata.generation) ? [] : [`${what} is ${plain(phase) || 'unknown'}`];
     };
     return [
-      ...problemsOfApp({ applications, pods: pods.filter((each) => isApp(each) || isAi(each)), gateways, routes }),
+      ...problemsOfApp({ applications, pods: pods.filter((each) => isApp(each) || isAi(each)), gateways, routes, without: isStopped ? [AI] : [] }),
       ...(nodes.length === NODES && ready === NODES ? [] : [`${ready} of ${nodes.length} nodes are ready, not ${NODES} of ${NODES}`]),
       ...(copies.length === 2 && places === 2 ? [] : [`${copies.length} copies of the gateway are ready, on ${places} nodes, not 2 on 2`]),
       ...(load === 1 ? [] : ['the program "load" does not run']),
@@ -317,20 +323,29 @@ export function createDrills({
     return over;
   }
 
-  // The bad releases are the last things that the jobs "releases" and "blue-green" do. So these are over when the version with the wrong setting
-  // exists, and nothing uses the setting any more. Whether the jobs are green, or still write their reports, cannot be seen here.
+  // The bad release is the last thing that the job "releases" does. So it is over when the version with the wrong setting exists, and nothing
+  // uses the setting any more. After it, "blue-green" can start at any time, so the mark says when no release follows. That job may be red:
+  // the drills only test notes-api. But its wrong model must be gone, because taking it back would be one more release.
   function checkReleases(limit) {
     const { items: all } = JSON.parse(ask(limit, ['get', 'replicasets.apps,rollouts.argoproj.io,applications.argoproj.io', '--all-namespaces', '--output', 'json']));
-    const isOver = (app, setting, wrong) => {
-      const items = all.filter(isIn(app));
+    // changed: the values of the application that only a release sets.
+    const lookAt = (app, setting, wrong, changed) => {
       const isWrong = (each) => each.spec.template.spec.containers[0].env?.some(({ name, value }) => name === setting && value === wrong);
       const values = all.find(({ kind, metadata }) => kind === 'Application' && metadata.name === app)?.spec.source.helm?.valuesObject;
-      const isBack = values && !['version', 'release', 'databaseOptions', 'model'].some((key) => values[key] !== undefined) && items.some(({ kind }) => kind === 'Rollout') && !items.some((each) => each.kind === 'Rollout' && isWrong(each));
-      return isBack && items.some((each) => each.kind === 'ReplicaSet' && isWrong(each));
+      const of = (kind) => all.filter((each) => each.kind === kind && isIn(app)(each));
+      return {
+        isBack: values && !changed.some((key) => values[key] !== undefined) && of('Rollout').length > 0 && !of('Rollout').some(isWrong),
+        wasBad: of('ReplicaSet').some(isWrong),
+      };
     };
-    if (!isOver(NAME, 'PGOPTIONS', WRONG) || !isOver(AI, 'AI_MODEL', WRONG_MODEL)) {
-      throw new Error('"up" is not finished with its releases. Wait until its jobs "releases" and "blue-green" are over. If a good release was red, there was no bad one, and the drills cannot run in this environment');
+    const app = lookAt(NAME, 'PGOPTIONS', WRONG, ['version', 'release', 'databaseOptions']);
+    if (!app.isBack || !app.wasBad) {
+      throw new Error('"up" is not finished with its releases. Wait until its job "releases" is over. If its good release was red, there was no bad one, and the drills cannot run in this environment');
     }
+    if (!ask(limit, ['get', 'configmap', OVER, '--namespace', NAME, '--ignore-not-found', '--output', 'name']).trim()) {
+      throw new Error('"up" is not finished: its job "blue-green" still runs or can still start, or it was stopped before its end');
+    }
+    if (!lookAt(AI, 'AI_MODEL', WRONG_MODEL, ['model']).isBack) throw new Error('"up" is not finished: incident-ai still has the wrong model');
   }
 
   // If the answer to our own question got lost, the mark can already be ours.

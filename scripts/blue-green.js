@@ -23,7 +23,9 @@ const NAME = 'incident-ai'; // the application, its namespace and its Rollout
 export const UNTIL = { first: 2 * MINUTE, good: 6 * MINUTE + 30_000, bad: 10 * MINUTE, restore: 11 * MINUTE + 30_000, end: 12 * MINUTE };
 // With less time left, a part does not start. The first one only starts if there is time for all three.
 export const NEEDS = { first: MINUTE, good: 3 * MINUTE, bad: 2 * MINUTE + 30_000 };
+const LOG = 20_000; // for the question why a summary failed
 const SETTLE = 15_000; // Prometheus is up to 5 seconds late, and the load program up to 5, after an answer that can take 10
+const MARKING = 15_000; // for the mark that says that no release follows
 const ENOUGH = 0.8; // the share of the seconds of a release that need a counted request. Fewer say nothing: the load program did not always run
 // It has the right form, so the service starts, and /ready says yes. But there is no such model, and the role would not allow it either.
 export const WRONG_MODEL = 'amazon.no-such-model-v1:0';
@@ -67,13 +69,23 @@ function readAnswer(log) {
     return undefined;
   }
 }
-const showAnswer = (answer) => (answer ? plain([answer.status, answer.error].filter(Boolean).join(' ')) || 'nothing' : 'missing');
+const showAnswer = (answer) => (answer ? `its answer was ${plain([answer.status, answer.error].filter(Boolean).join(' ')) || 'nothing'}` : 'the check gave no answer');
+
+// Why the service gave an error. It writes only these three forms, each with one word: incident-ai/src in notes-api. Every other line stays
+// in the cluster, because nobody knows what is in it. error: what the client got, so that a line about something else does not count.
+const KINDS = { ai_unavailable: 'ai error', no_summary: 'no summary', incidents_unavailable: 'incidents error' };
+export function causeIn(text, error) {
+  const found = text.split(/\r?\n/).filter((line) => /^(ai error|no summary|incidents error): \w{1,60}$/.test(line) && (!Object.hasOwn(KINDS, error) || line.startsWith(`${KINDS[error]}: `)));
+  return found.length > 0 ? `The log of incident-ai says: ${[...new Set(found)].slice(-3).join(', ')}` : 'The log of incident-ai names no cause';
+}
 
 const sum = (values) => Object.values(values ?? {}).reduce((total, each) => total + each, 0);
 
 // How many requests of the load program got the right answer, and how many did not, between two of its lines.
 export function answersOf({ from, to }) {
   if (!from || !to) return {};
+  // What the program counted before it started again is gone, and a lost request could be in it.
+  if (from.started !== to.started || Object.entries(from.load).some(([what, value]) => !(to.load[what] >= value))) return { isRestarted: true };
   const grown = Object.entries(to.load).map(([what, value]) => [what, value - (from.load[what] ?? 0)]);
   return {
     total: grown.reduce((total, [, value]) => total + value, 0), lost: grown.filter(([what]) => what !== 'right').reduce((total, [, value]) => total + value, 0),
@@ -81,7 +93,8 @@ export function answersOf({ from, to }) {
   };
 }
 
-function problemOfAnswers({ total, lost, seconds, what }) {
+function problemOfAnswers({ total, lost, seconds, what, isRestarted }) {
+  if (isRestarted) return 'the load program started again during the release, so nobody knows whether one was lost';
   if (total === undefined) return 'nobody knows whether requests were lost, because the first or the last measurement is missing';
   if (lost !== 0) return `${lost} of ${total} requests were lost: ${plain(what)}`;
   return total >= seconds * ENOUGH ? undefined : `only ${total} requests in ${seconds} seconds were counted, so nobody knows whether one was lost`;
@@ -91,7 +104,7 @@ export function createBlueGreen({
   account, aws, kubectl, expiresAt, renderChart = render, versions = readIncidentAi, write,
   send = askGateway, sleep = pause, timer = pause, clock = () => performance.now(), now = Date.now, log = console.log,
 }) {
-  const { started, passed, ask, get, insist, install } = createChanges({ kubectl, name: NAME, clock, sleep });
+  const { started, passed, ask, get, insist, install, markOver } = createChanges({ kubectl, name: NAME, clock, sleep });
   const releases = [];
   let summary; // undefined: not asked
   let numbers; // the last ones that Prometheus gave
@@ -100,11 +113,21 @@ export function createBlueGreen({
 
   const getRollout = (limit) => get(limit, 'rollouts.argoproj.io', NAME, '--namespace', NAME);
   const readLoad = (limit) => {
-    const { answers } = JSON.parse(ask(limit, ['logs', 'deployment/load', '--namespace', NAME, '--tail', '1']));
-    if (Object.keys(answers).length === 0) throw new Error('the load program has not sent anything');
-    return { at: passed(), load: answers };
+    const { started: since, answers } = JSON.parse(ask(limit, ['logs', 'deployment/load', '--namespace', NAME, '--tail', '1']));
+    if (!since || Object.keys(answers).length === 0) throw new Error('the load program has not sent anything');
+    return { at: passed(), started: since, load: answers };
   };
   const readPrometheus = (limit) => { numbers = readNumbers(ask(limit, ['get', '--raw', `${PROMETHEUS}${encodeURIComponent(QUERY)}`])); return numbers; };
+
+  // The last lines of the copies that a label selects. Never an error: what is already known stays the reason.
+  const readLog = (limit, label) => {
+    try {
+      return ask(limit, ['logs', '--selector', label, '--namespace', NAME, '--container', NAME, '--tail', '50']);
+    } catch {
+      return undefined;
+    }
+  };
+  const showCause = (text, error) => (text === undefined ? 'The log of incident-ai could not be read' : causeIn(text, error));
 
   // Records a made-up incident, and asks for its summary through the gateway, like a client. At its very first installation, Argo Rollouts
   // compares nothing, so nobody has asked that version yet. Only one request for the summary, because each one can cost an AI call.
@@ -115,14 +138,16 @@ export function createBlueGreen({
       try {
         answer = await client('POST', path, { ...options, ...(body && { body: JSON.stringify(body) }) });
       } catch (error) {
-        throw new Error(`no answer: ${safe(error.message)}`);
+        throw Object.assign(new Error(`no answer: ${safe(error.message)}`), { isRefused: true });
       }
       let found;
       try { found = JSON.parse(answer.text) ?? {}; } catch { found = {}; }
       // Never the text itself, because it could be a summary.
-      if (answer.status !== status) throw new Error(`the answer was ${[answer.status, /^[a-z_]{1,40}$/.test(found.error) && found.error].filter(Boolean).join(' ')}, not ${status}`);
+      const word = typeof found.error === 'string' && /^[a-z_]{1,40}$/.test(found.error) ? found.error : undefined;
+      if (answer.status !== status) throw Object.assign(new Error(`the answer was ${[answer.status, word].filter(Boolean).join(' ')}, not ${status}`), { isRefused: true, word });
       return found;
     };
+    let isAsked = false;
     try {
       await throughTunnel({ kubectl, send, sleep, timer, clock, limit: started + limit, what: 'the first summary' }, async (through) => {
         const { id } = await post(through, '/incidents', 201, { title: 'The shop answers slowly (a made-up incident)', severity: 'medium', startedAt: timeOf(40) });
@@ -130,6 +155,7 @@ export function createBlueGreen({
         await post(through, `/incidents/${id}/entries`, 201, { text: 'Pages need 8 seconds instead of 1. A nightly report runs at the same time and uses the whole database.', at: timeOf(35) });
         await post(through, `/incidents/${id}/entries`, 201, { text: 'We stopped the report, and moved it to 3:00 UTC. Pages need 1 second again.', at: timeOf(20) });
         await post(through, `/incidents/${id}/resolve`, 200);
+        isAsked = true;
         const found = await post(through, '/summaries', 200, { incidentId: id }, { timeout: 20_000 }); // it can take 14 seconds
         if (found.incidentId !== id || typeof found.summary !== 'string' || !found.summary.trim()) throw new Error('the answer was 200, but without a summary of this incident');
         if (found.model !== MODEL) throw new Error(`the summary comes from another model, not ${MODEL}`);
@@ -137,7 +163,8 @@ export function createBlueGreen({
       });
       log(`The first summary: ${summary.text.length} characters.`);
     } catch (error) {
-      summary = { reason: plain(error.message) };
+      const cause = isAsked && error.isRefused ? `. ${showCause(readLog(passed() + LOG, `app.kubernetes.io/name=${NAME}`), error.word)}` : '';
+      summary = { reason: `${plain(error.message)}${cause}` };
       throw new Error(`The first version wrote no summary, so nothing is released: ${summary.reason}`);
     }
   }
@@ -147,7 +174,9 @@ export function createBlueGreen({
     const [run] = get(limit, 'analysisruns.argoproj.io', '--namespace', NAME, '--selector', `rollouts-pod-template-hash=${hash}`).items;
     const { phase, message, metricResults: [{ measurements = [] } = {}] = [] } = run?.status ?? {};
     const jobs = measurements.map(({ metadata }) => metadata?.['job-name']).filter(Boolean);
-    const answer = jobs.length > 0 ? readAnswer(ask(limit, ['logs', `job/${jobs.at(-1)}`, '--namespace', NAME, '--tail', '1'])) : undefined;
+    // At its time limit, Kubernetes removes the pod of a Job, and nobody can read what it wrote. That is no answer, not a question to repeat.
+    const isThere = jobs.length > 0 && get(limit, 'pods', '--namespace', NAME, '--selector', `batch.kubernetes.io/job-name=${jobs.at(-1)}`).items.length > 0;
+    const answer = isThere ? readAnswer(ask(limit, ['logs', `job/${jobs.at(-1)}`, '--namespace', NAME, '--tail', '1'])) : undefined;
     return { phase, message: message ?? measurements.at(-1)?.message, jobs: jobs.length, answer };
   }
 
@@ -196,9 +225,12 @@ export function createBlueGreen({
     const each = { outcome: 'broken off', isRight: false, ...options };
     releases.push(each);
     const attempt = (look) => { try { return look(); } catch { return undefined; } };
+    const readNewLog = ({ hash }) => readLog(Math.min(limit, passed() + LOG), `rollouts-pod-template-hash=${hash}`);
     try {
       await follow(each, application, limit);
       each.outcome = each.place;
+      // At once: the copies of a version that was stopped are gone after 30 seconds. All that they were asked is the check.
+      if (each.place === 'stopped') each.log = readNewLog(each);
       // The old version stays for 60 seconds. A request can also be lost when it goes.
       if (each.place === 'switched' && !each.isBad) {
         await insist(limit, 'the end of the old version', () => {
@@ -216,6 +248,8 @@ export function createBlueGreen({
           return { done: true };
         });
       }
+      // Switched although the check failed: its copies still run.
+      if (each.place === 'switched' && each.check?.answer?.isGood === false) each.log = readNewLog(each);
       each.answers = answersOf(each);
       Object.assign(each, judge(each));
     } catch (error) {
@@ -223,13 +257,14 @@ export function createBlueGreen({
       each.to ??= attempt(() => readLoad(limit));
       each.answers = answersOf(each);
       if (each.hash) each.check ??= attempt(() => readCheck(limit, each.hash));
+      if (each.place === 'stopped') each.reason += `. ${showCause(each.log, each.check?.answer?.error)}`;
     }
     log(`${each.title}: ${each.isRight ? 'as it should be' : 'not as it should be'}. ${each.reason}`);
     if (!each.isRight) throw new Error(`${each.title}: ${each.reason}`);
   }
 
-  const whyStopped = ({ check: { phase, message, answer, jobs } = {} }) => (jobs > 0
-    ? `the check of the new version was ${plain(phase) || 'unknown'}: its answer was ${showAnswer(answer)}`
+  const whyStopped = ({ log: text, check: { phase, message, answer, jobs } = {} }) => (jobs > 0
+    ? `the check of the new version was ${plain(phase) || 'unknown'}: ${showAnswer(answer)}${answer?.isGood ? '' : `. ${showCause(text, answer?.error)}`}`
     : `no summary was asked for. ${plain(message)}`.trim());
 
   const judgeGood = (image) => (each) => {
@@ -241,6 +276,7 @@ export function createBlueGreen({
     return problem ? { reason: problem } : { isRight: true, reason: 'the new version wrote one summary, got all requests at once, and no request was lost' };
   };
 
+  // What its log says is only shown: nobody knows yet which name AWS gives to a wrong model.
   // That Argo Rollouts calls it stopped is not enough: Prometheus must have seen the one request of the check there, and no other.
   const judgeBad = (each) => {
     if (each.place !== 'stopped') return { reason: 'the bad version got the requests, so nothing protects against one like it. Until it is taken back, every real summary fails' };
@@ -250,7 +286,7 @@ export function createBlueGreen({
     if (!(got > 0)) return { reason: 'stopped, but Prometheus does not even know the request of the check, so nobody knows whether others arrived there' };
     if (got > jobs || got !== each.numbers.answers[503]) return { reason: `stopped, but the bad version got ${got} requests, and the check made only ${jobs}` };
     const problem = problemOfAnswers(each.answers);
-    return problem ? { reason: problem } : { isRight: true, reason: 'the check got a 503 instead of a summary, and the bad version never got another request' };
+    return problem ? { reason: problem } : { isRight: true, reason: `the check got a 503 instead of a summary, and the bad version never got another request. ${showCause(each.log, answer.error)}` };
   };
 
   // good: the version that has passed. It still runs, or did a moment ago, so Argo Rollouts goes back to it at once. If the bad one had all
@@ -307,11 +343,14 @@ export function createBlueGreen({
       if (restored === 'no') await takeBack(restore, right, releases.at(-1).old);
     });
     if (mayRun) {
-      await attempt(() => insist(end, 'ending the load program', () => {
-        ask(end, ['delete', 'deployment', 'load', '--namespace', NAME, '--ignore-not-found', '--wait=false']);
+      const last = end - MARKING;
+      await attempt(() => insist(last, 'ending the load program', () => {
+        ask(last, ['delete', 'deployment', 'load', '--namespace', NAME, '--ignore-not-found', '--wait=false']);
         return { done: true };
       }));
     }
+    // Also after a red end, because the drills do not need a green one. The time of the removal is long enough for these seconds.
+    await attempt(() => markOver(Math.max(end, passed() + MARKING)));
     // For the sum of the AI calls, also after a part that broke off. If this fails, the numbers of the last question stay.
     if (summary) try { readPrometheus(end); } catch { /* the report says what is missing */ }
     try {
