@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { answersOf, causeIn, createBlueGreen, NEEDS, placeOf, QUERY, readNumbers, UNTIL, WRONG_MODEL } from '../scripts/blue-green.js';
-import { costOf, quote } from '../scripts/blue-green-report.js';
+import { costOf, quote, usageOf } from '../scripts/blue-green-report.js';
 import { render } from '../scripts/charts.js';
 import { MODEL, read, settingsFor } from '../scripts/check-charts.js';
 import { RESERVED } from '../scripts/releases.js';
@@ -240,7 +240,7 @@ test('green: a real summary, the good version is switched without a lost request
   assert.ok(world.asked.every((command) => /^(get|logs|apply|delete|create) /.test(command) && !/secret/i.test(command)));
 });
 
-test('the reason of a failed summary comes from the log, and only as one of its three fixed forms', async () => {
+test('the reason of a failed summary comes from the log, and only as one of its five fixed forms', async () => {
   const first = await red({ ai: () => false }, /the answer was 503 ai_unavailable, not 200\. The log of incident-ai says: ai error: AccessDeniedException/);
   const later = await red({ ai: (time) => time < 10_000 }, /its answer was 503 ai_unavailable\. The log of incident-ai says: ai error: ThrottlingException/);
   // It read the log of the new version while its copies still existed.
@@ -273,6 +273,10 @@ test('no other line of the log gets through', () => {
   assert.equal(causeIn(text, 'no_summary'), 'The log of incident-ai says: no summary: max_tokens');
   assert.equal(causeIn(text, 'incidents_unavailable'), 'The log of incident-ai says: incidents error: STATUS_429');
   assert.equal(causeIn(text), 'The log of incident-ai says: incidents error: STATUS_429, ai error: One, no summary: max_tokens');
+  // Those of an investigation. The line about missing facts names more than one word.
+  const other = 'facts missing: kubernetes: nodes (STATUS_403)\nno cause: wrong_form\nfacts error: BUSY\n';
+  assert.equal(causeIn(other, 'no_cause'), 'The log of incident-ai says: no cause: wrong_form');
+  assert.equal(causeIn(other, 'facts_unavailable'), 'The log of incident-ai says: facts error: BUSY');
 });
 
 test('a lost request says who answered, and the cause if it was incident-ai', async () => {
@@ -483,6 +487,11 @@ test('missing numbers are never 0', () => {
   assert.throws(() => readNumbers('{"status":"success","data":{"result":[]}}'), /no numbers/);
   assert.throws(() => readNumbers('{"status":"success","data":{"result":[{"metric":{"status":"200"},"value":[0,"NaN"]}]}}'), /a number that is none/);
   assert.equal(costOf({ input: 1 }), undefined);
+  // "no_cause" appears only with the first one, and counts as a call without a usable answer.
+  const version = (calls) => ({ a: { calls, tokens: { input: 5 } } });
+  assert.deepEqual(usageOf(version({ ok: 2, no_summary: 1, unavailable: 0 })), { calls: { ok: 2, none: 1, failed: 0 }, tokens: { input: 5, output: undefined } });
+  assert.equal(usageOf(version({ no_summary: 1, no_cause: 2 })).calls.none, 3);
+  assert.equal(usageOf(undefined).calls.none, undefined);
   assert.equal(costOf({ input: 1e6, output: 1e6 }), 30);
 });
 

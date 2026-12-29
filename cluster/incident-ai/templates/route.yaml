@@ -1,4 +1,4 @@
-# The way to the service: only /summaries, through the gateway of notes-api. That gateway accepts only routes from its own namespace, and it stays
+# The way to the service: only /summaries and /investigations, through the gateway of notes-api. That gateway accepts only routes from its own namespace, and it stays
 # like that. So this route is there too, beside the one for /incidents, whose weights do not change. The permission at the end lets
 # routes from that namespace reach one service in this one, and nothing else.
 apiVersion: gateway.networking.k8s.io/v1
@@ -14,7 +14,8 @@ spec:
   rules:
     - matches:
         - path: { type: Exact, value: /summaries }
-      timeouts: { request: 20s } # a summary can take 14. Without this, Envoy stops after 15
+        - path: { type: Exact, value: /investigations }
+      timeouts: { request: 20s } # an investigation can take 17, and a summary 14. Without this, Envoy stops after 15
       backendRefs:
         - { group: "", kind: Service, name: incident-ai, namespace: {{ .Release.Namespace }}, port: 80, weight: 100 }
 ---
@@ -32,7 +33,7 @@ spec:
     - { group: gateway.networking.k8s.io, kind: HTTPRoute, name: incident-ai }
   timeout:
     tcp: { connectTimeout: 1s }
-    http: { connectionIdleTimeout: 3s } # only without a running request, so it never cuts off a summary
+    http: { connectionIdleTimeout: 3s } # only without a running request, so it never cuts off an answer
   retry:
     numRetries: 2
     retryOn: { triggers: [connect-failure] }

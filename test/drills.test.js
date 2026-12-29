@@ -5,9 +5,11 @@ import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-  ASK_DATABASE, ASK_GATEWAY, chooseNode, createDrills, isRefused, KILL, killerOf, LATE, LIMITS, measure, NEEDS, PARTS, problemOfMachine, readLines, SETTLE, stepsOf, UNTIL,
+  APART, ASK_DATABASE, ASK_GATEWAY, chooseNode, createDrills, isRefused, KILL, KILLER_PLACE, killerOf, LATE, LIMITS, measure, NEEDS, PARTS, problemOfMachine, readLines, SETTLE, stepsOf, UNTIL,
 } from '../scripts/drills.js';
+import { ASKING, missingIn, SEND } from '../scripts/drill-incident.js';
 import { WRONG_MODEL } from '../scripts/blue-green.js';
+import { MODEL } from '../scripts/check-charts.js';
 import { RESERVED, WRONG } from '../scripts/releases.js';
 
 const SECOND = 1000;
@@ -31,12 +33,15 @@ const failure = (code) => Object.assign(new Error(`could not check: An error occ
 // slows: [drill, seconds]: so long after that failure, every question suddenly needs 12 seconds.
 // hangs: from which second on, no question gets an answer. slowMove: so many seconds until "load" runs again.
 // dnsOn: the numbers of the nodes with the two copies of the DNS server. loadOn: the number of its node. loadStops: from which second on it writes no lines, and loadGap: [from, to].
+// answer: what the gateway says to a request of the incident of a drill, instead of the right answer: (path, body, world) => an object, a text, an error
+//   to throw, or undefined for the right answer. aiLog: the log of incident-ai. prometheusOn: the number of the node of Prometheus.
+// skew: how far the clock of this machine is ahead of the one of the cluster, in milliseconds.
 // removal: from which second on "down" removes the nodes. expires: when the hour is over. change: a last change of the first state.
 function pretend({
-  copy = {}, database = {}, node = {}, dnsOn = [1, 3], loadOn = 3, moves = true, loadStops = Infinity, loadGap = [], removal = Infinity, expires = 40 * MINUTE, change = () => {}, missing = [], marked, up = {}, tags = {}, clusterTags, onAsk = () => {}, phase = 0, slowLog = 0, hangs = Infinity, slowMove = 8, takes = 0, offset = 0, slows = [], isRemovedFirst = 'nodes', failsAs = 503,
+  copy = {}, database = {}, node = {}, dnsOn = [1, 3], loadOn = 3, moves = true, loadStops = Infinity, loadGap = [], removal = Infinity, expires = 40 * MINUTE, change = () => {}, missing = [], marked, up = {}, tags = {}, clusterTags, onAsk = () => {}, phase = 0, slowLog = 0, hangs = Infinity, slowMove = 8, takes = 0, offset = 0, slows = [], isRemovedFirst = 'nodes', failsAs = 503, answer = () => {}, aiLog = '', prometheusOn = 3, skew = 0,
 } = {}) {
   const drills = { copy: { fails: 0, repair: 8, code: 137, ...copy }, database: { fails: 40, repair: 60, ...database }, node: { fails: 20, repair: 200, ...node } };
-  const world = { time: 0, commands: [], logs: [], text: undefined, broken: [], wait: (seconds) => wait(seconds), mark: marked, cordoned: [], killer: false };
+  const world = { time: 0, commands: [], logs: [], text: undefined, broken: [], wait: (seconds) => wait(seconds), mark: marked, cordoned: [], killer: false, sent: [], causes: [], healed: [], recorded: 100, calls: { ok: 2, no_summary: 0, unavailable: 1 }, tokens: { input: 800, output: 200 } };
   const failing = []; // from, to
   const events = []; // what happens later: { at, change }
   const later = (seconds, work) => events.push({ at: world.time + seconds * SECOND, work });
@@ -53,7 +58,7 @@ function pretend({
   const makeNode = (number) => ({ kind: 'Node', metadata: { name: `node-${number}`, uid: `uid-node-${number}` }, spec: { providerID: `aws:///us-east-2a/${machineOf(number)}` }, status: { conditions: READY } });
   const program = (kind, name) => ({ kind, metadata: { name, namespace: 'argocd', generation: 1 }, spec: { replicas: 1 }, status: { observedGeneration: 1, updatedReplicas: 1, readyReplicas: 1 } });
   const state = {
-    nodes: [1, 2, 3].map(makeNode), pods: [app('app-a', 'a', 1), app('app-b', 'b', 2), gateway('gateway-1', 1), gateway('gateway-2', 2), makeLoad('load-1', loadOn), pod('argocd', 'argocd-0', {}, 1), dns('coredns-1', dnsOn[0]), dns('coredns-2', dnsOn[1]), ai('ai-1', 2), ai('ai-2', 3)],
+    nodes: [1, 2, 3].map(makeNode), pods: [app('app-a', 'a', 1), app('app-b', 'b', 2), gateway('gateway-1', 1), gateway('gateway-2', 2), makeLoad('load-1', loadOn), pod('argocd', 'argocd-0', {}, 1), dns('coredns-1', dnsOn[0]), dns('coredns-2', dnsOn[1]), pod('prometheus', 'prometheus-1', { 'app.kubernetes.io/name': 'prometheus' }, prometheusOn), ai('ai-1', 2), ai('ai-2', 3)],
     programs: [program('Deployment', 'argo-rollouts'), program('StatefulSet', 'argocd-application-controller')],
     applications: ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api', 'incident-ai'].map((name) => ({
       kind: 'Application', metadata: { name, namespace: 'argocd' }, spec: { source: { helm: { valuesObject: { registry: 'x' } } } }, status: { sync: { status: 'Synced' }, health: { status: 'Healthy' }, operationState: { phase: 'Succeeded' } },
@@ -101,6 +106,7 @@ function pretend({
   const healthyNow = (each, isIt) => { each.status.conditions = isIt ? READY : NOT_READY; };
 
   function kill() {
+    world.causes.push(world.time);
     world.broken.push('copy');
     world.killer = true;
     if (drills.copy.happens === false) return;
@@ -112,6 +118,7 @@ function pretend({
     later(drills.copy.repair, () => healthyNow(first, true));
   }
   function reboot() {
+    world.causes.push(world.time);
     world.broken.push('database');
     if (drills.database.happens === false) return;
     fail(drills.database.fails);
@@ -126,6 +133,7 @@ function pretend({
     });
   }
   function terminate(machine) {
+    world.causes.push(world.time);
     world.broken.push('node');
     world.ended = machine;
     if (drills.node.happens === false) return;
@@ -137,6 +145,7 @@ function pretend({
       state.pods = state.pods.filter(({ spec }) => spec.nodeName !== `node-${number}`);
       state.pods.push(app('app-c', 'c', 3));
       if (number === 2) state.pods.push(ai('ai-3', 3));
+      if (number === prometheusOn) state.pods.push(pod('prometheus', 'prometheus-2', { 'app.kubernetes.io/name': 'prometheus' }, 3));
       if (dnsOn.includes(number)) state.pods.push(dns('coredns-3', [1, 2, 3].find((each) => each !== number && !dnsOn.includes(each))));
     });
     later(drills.node.repair, () => { state.nodes.push(makeNode(4)); state.pods.push(gateway('gateway-3', 4)); });
@@ -169,6 +178,24 @@ function pretend({
     return {};
   };
 
+  // What notes-api and incident-ai answer behind the gateway.
+  function receive(path, body) {
+    const said = answer(path, body, world);
+    if (said instanceof Error) throw said;
+    if (said !== undefined) return said;
+    const time = new Date(START + world.time).toISOString().replace('.000Z', 'Z');
+    if (path === '/incidents') { world.recorded += 1; return { status: 201, id: world.recorded }; }
+    if (path.endsWith('/entries')) return { status: 201, id: world.sent.length, at: body.at ?? time };
+    if (path.endsWith('/resolve')) return { status: 200, id: world.recorded, resolvedAt: time };
+    world.calls.ok += 1;
+    world.tokens.input += 1000;
+    world.tokens.output += 100;
+    const both = { status: 200, incidentId: body.incidentId, model: MODEL };
+    if (path === '/summaries') return { ...both, summary: 'Something private was summarized.' };
+    assert.equal(path, '/investigations');
+    return { ...both, cause: { copy: 'app_crashed', database: 'database_down', node: 'node_lost' }[world.broken.at(-1)], reason: 'Something private was the reason.', missing: [] };
+  }
+
   const kubectl = (args, { input, timeout } = {}) => {
     const command = args.join(' ');
     world.commands.push(command.split('\n')[0]);
@@ -178,7 +205,7 @@ function pretend({
     onAsk(command, world, state);
     const [verb, kind] = args;
     if (verb === 'get' && kind.startsWith('applications.argoproj.io,')) {
-      const killer = world.killer ? [{ kind: 'Pod', metadata: { name: 'drill-kill', namespace: 'notes-api', uid: 'k' }, spec: { nodeName: 'node-1' }, status: { phase: drills.copy.killer ?? 'Succeeded' } }] : [];
+      const killer = world.killer ? [{ kind: 'Pod', metadata: { name: 'drill-kill', namespace: 'argocd', uid: 'k' }, spec: { nodeName: 'node-1' }, status: { phase: drills.copy.killer ?? 'Succeeded' } }] : [];
       for (const node of state.nodes) node.spec.unschedulable = world.cordoned.includes(node.metadata.name);
       return JSON.stringify({ items: [...state.nodes, ...state.pods, ...killer, ...state.programs, ...state.applications, state.ai, state.rollout, state.gateway, { ...state.route, metadata: { name: 'incident-ai', namespace: 'notes-api' }, spec: { rules: [{ backendRefs: [{ name: 'incident-ai', weight: 100 }] }] } }, state.route] });
     }
@@ -192,6 +219,10 @@ function pretend({
       if (world.mark) throw new Error('could not check: kubectl create: configmaps "drills" already exists');
       world.mark = command.split('run=')[1];
       return '';
+    }
+    if (command.startsWith('get --raw ')) {
+      const of = (key, values) => Object.entries(values).map(([name, value]) => ({ metric: { pod_template_hash: 'right', [key]: name }, value: [0, String(value)] }));
+      return JSON.stringify({ status: 'success', data: { result: [...of('result', world.calls), ...of('kind', world.tokens)] } });
     }
     if (verb === 'create') {
       if (drills.copy.error && !drills.copy.anyway) throw drills.copy.error;
@@ -210,6 +241,7 @@ function pretend({
     if (verb === 'cordon') { world.cordoned.push(kind); return ''; }
     if (verb === 'uncordon' && world.staysClosed) throw new Error('could not check: kubectl uncordon: no route to host');
     if (verb === 'uncordon') { world.cordoned = world.cordoned.filter((each) => each !== kind); return ''; }
+    if (command.startsWith('logs --selector app.kubernetes.io/name=incident-ai ')) return aiLog;
     if (verb === 'logs') {
       const text = `${lines.join('\n')}\n`;
       wait(slowLog);
@@ -219,6 +251,15 @@ function pretend({
     if (args.includes(ASK_DATABASE)) {
       if (state.database !== 'available' || drills.database.silent) return '{"problem":"ECONNREFUSED"}\n';
       return `${JSON.stringify({ started: new Date(state.postgres).toISOString() })}\n`;
+    }
+    if (args.includes(SEND)) {
+      const [url, limit, body] = args.slice(args.indexOf(SEND) + 1);
+      const path = url.replace('http://gateway.envoy-gateway-system', '');
+      assert.notEqual(path, url);
+      assert.ok(Number(limit) < timeout, 'the answer has time to come back');
+      world.sent.push({ at: world.time, path, body: body && JSON.parse(body), copy: args[1] });
+      const said = receive(path, body && JSON.parse(body));
+      return typeof said === 'string' ? said : `${JSON.stringify(said)}\n`;
     }
     const [method, url, title] = args.slice(args.indexOf(ASK_GATEWAY) + 1);
     assert.match(url, method === 'POST' ? /^http:\/\/gateway\.envoy-gateway-system\/incidents$/ : /^http:\/\/gateway\.envoy-gateway-system\/incidents\/7$/);
@@ -236,7 +277,7 @@ function pretend({
   wait(20 + phase); // the load program runs already
   zero = world.time;
   const { run, longest } = createDrills({
-    aws, kubectl, run: 'run-1', write: (text) => { world.text = text; }, clock: () => world.time - zero, now: () => START + world.time - zero,
+    aws, kubectl, run: 'run-1', write: (text) => { world.text = text; }, clock: () => world.time - zero, now: () => START + world.time - zero + skew,
     sleep: async (time) => { for (let done = 0; done < time; done += SECOND) tick(); }, log: (line) => world.logs.push(line),
   });
   return { run, world, state };
@@ -443,7 +484,9 @@ test('questions without an answer: the script still ends in time, wherever it be
     assert.ok(world.time <= 20 * SECOND + UNTIL.end + 35 * SECOND, `${hangs}: ${world.time}`);
   }
   // Only the last round hangs: it ends with the limit, and not minutes later.
-  const from = 55; // the node is ended about then
+  const first = pretend({ node: { repair: 100_000 } });
+  await assert.rejects(first.run());
+  const from = first.world.causes[2] / SECOND - 20; // when the node is ended
   const { run, world } = pretend({ node: { repair: 100_000 }, hangs: from + 8 * 60 });
   await assert.rejects(run());
   assert.ok(world.time <= (20 + from) * SECOND + LIMITS.node.repair + SETTLE + 100 * SECOND, `${world.time}`);
@@ -704,10 +747,11 @@ test('without numbers from "load" it is red: nobody measured, and never 0 failed
 
 test('"down" during a drill: the drill is red and ends soon, and nothing else is broken', async () => {
   // While the database is away, then "down" starts.
-  const { world } = await red({ removal: 60, database: { repair: 100 } }, /the environment is being removed/, ['copy', 'database']);
+  const { world } = await red({ removal: 80, database: { repair: 100 } }, /the environment is being removed/, ['copy', 'database']);
   assert.ok(world.time < 150 * SECOND, `${world.time}`);
+  assert.ok(world.sent.every(({ at }) => at < 80 * SECOND), 'and no incident is recorded any more');
   assert.match(world.text, /A node is ended: not run/);
-  const { run } = pretend({ removal: 60, database: { repair: 100 } });
+  const { run } = pretend({ removal: 80, database: { repair: 100 } });
   await assert.rejects(run(), (error) => { assert.doesNotMatch(error.message, /The environment stays/); return true; });
   // Between two drills.
   await red({ removal: 40, copy: { repair: 14 } }, /The database restarts: not run\. the environment is being removed/, ['copy']);
@@ -879,9 +923,349 @@ test('the question to the gateway prints one line, also if nobody answers', asyn
   assert.deepEqual(await askIt('GET', url), { problem: 'no answer' });
 });
 
+// Of one drill: the paths without the number of the incident.
+const sentFor = (world, number) => world.sent.filter(({ at }) => at > world.causes[number] && !(at > world.causes[number + 1])).map((each) => ({ ...each, path: each.path.replace(/\d+/, 'ID') }));
+const ALL = ['/incidents', '/incidents/ID/entries', '/incidents/ID/entries', '/incidents/ID/resolve', '/investigations', '/incidents/ID/entries', '/summaries'];
+const PRIVATE = /Something private/;
+// Like red(), and nothing that the AI wrote is in the log or in the error.
+async function redIncident(options, expected, broken = ['copy', 'database', 'node']) {
+  let message;
+  const { run, world, state } = pretend(options);
+  await assert.rejects(run(), (error) => { ({ message } = error); return true; });
+  assert.match(message, expected);
+  assert.match(world.logs.join('\n'), expected);
+  assert.match(world.text, /^# Drills: red/);
+  assert.deepEqual(world.broken, broken);
+  assert.match(world.text.split(/^## /m)[0].replaceAll('\\', ''), expected, 'also at the top of the report');
+  assert.doesNotMatch(message + world.logs.join(), PRIVATE);
+  return { world, state };
+}
+
+test('each drill becomes one incident: recorded, resolved, investigated, and only then the real cause and the summary', async () => {
+  const { run, world } = pretend();
+  await run();
+  for (const [number, cause] of ['app_crashed', 'database_down', 'node_lost'].entries()) {
+    const sent = sentFor(world, number);
+    assert.deepEqual(sent.map(({ path }) => path), ALL);
+    assert.deepEqual([sent[4].body, sent[6].body], [{ incidentId: 101 + number }, { incidentId: 101 + number }]);
+    assert.match(sent[5].body.text, new RegExp(`^The real cause: ${cause}\\.`));
+    const text = sectionOf(world.text, number + 1);
+    assert.match(text, /### The cause: right\n/);
+    assert.ok(text.includes(`| Suggested by the AI | ${cause} |\n| Real | ${cause} |`));
+    assert.match(text, /### The incident: resolved\n/);
+    assert.match(text, /```text\nSomething private was the reason\.\n```/);
+    assert.match(text, /```text\nSomething private was summarized\.\n```/);
+  }
+  assert.match(world.text, /^# Drills: green\n\n\*\*Did the app survive\?\*\* Yes\..*\n\n\*\*Was the cause right\?\*\* Yes\./);
+  assert.doesNotMatch(world.logs.join(), PRIVATE);
+  // Two AI calls for each drill, and those before the drills do not count.
+  assert.match(world.text, /\| AI calls: with an answer \/ without \/ failed \| 6 \/ 0 \/ 0 \|\n\| Tokens: read \/ written \| 6000 \/ 600 \|\n\| Cost, calculated \| 0\.0504 cents \|/);
+});
+
+test('nothing that the investigator can read says that it was a drill, or what was broken', async () => {
+  const forbidden = /drill|kill|signal|restart|reboot|database|postgres|\bnode|machine|terminat|\bended|crash|purpose|\btest|copy|copies|gateway|exit|137|run-1/i;
+  let seen = 0;
+  for (const options of [
+    {}, { copy: { fails: 9, repair: 12 } }, { failsAs: 'lost' }, { loadStops: 25 }, { loadGap: [70, 90] }, { copy: { repair: 150 } }, { database: { restarts: true } }, { node: { repair: 100_000 } }, { copy: { fails: 30, repair: 40 }, loadGap: [55, 60] },
+  ]) {
+    const { run, world, state } = pretend(options);
+    await run().catch(() => {});
+    for (const number of world.causes.keys()) {
+      const sent = sentFor(world, number);
+      const asked = sent.findIndex(({ path }) => path === '/investigations');
+      for (const { body } of sent.slice(0, asked < 0 ? undefined : asked + 1)) {
+        assert.doesNotMatch(JSON.stringify(body ?? ''), forbidden);
+        seen += 1;
+      }
+    }
+    // The incident from before the database restarts: the investigator does not read it, but its title says nothing either.
+    assert.doesNotMatch(world.commands.filter((command) => /^exec/.test(command)).join(), /drill/i);
+    assert.doesNotMatch(Object.values(state.incidents).map(({ title }) => title).join(), /drill|kill|restart/i);
+    // Pods, their labels and their events are only readable in these three places.
+    const readable = ['notes-api', 'envoy-gateway-system', 'kube-system'];
+    assert.ok(!readable.includes(KILLER_PLACE));
+    assert.ok(world.commands.filter((command) => command.includes('drill-kill')).every((command) => command.includes(` --namespace ${KILLER_PLACE} `)));
+  }
+  assert.ok(seen > 80, `${seen}`);
+  assert.equal(killerOf({ spec: { nodeName: 'x', containers: [{ image: 'x' }] } }, 'ID').metadata.namespace, KILLER_PLACE);
+});
+
+test('the incident says what "load" has counted, and when everything was healthy', async () => {
+  const wordsFor = async (options, number = 0) => { const { run, world } = pretend(options); await run().catch(() => {}); return sentFor(world, number).slice(0, 3).map(({ body }) => body.title ?? body.text); };
+  assert.deepEqual(await wordsFor({}), ['Not everything was healthy, but no request failed', 'None of 125 requests failed.', 'Everything was healthy again after 10 seconds.']);
+  const [title, text, end] = await wordsFor({}, 1);
+  assert.equal(title, 'Requests to notes-api failed');
+  assert.match(text, /^200 of \d+ requests failed, for 40 seconds in all\.$/);
+  assert.equal(end, 'Everything was healthy again after 60 seconds.');
+  assert.deepEqual((await wordsFor({ loadStops: 25 })).slice(0, 2), ['Not everything was healthy', 'Whether requests failed is not known.']);
+  assert.deepEqual((await wordsFor({ copy: { fails: 30, repair: 40 }, loadGap: [55, 60] })).slice(0, 2), ['Requests to notes-api failed', 'Requests failed for at least 30 seconds. How many is not known.']);
+});
+
+test('the start of the incident fits to the clock of the cluster, however wrong the one of this machine is', async () => {
+  for (const skew of [0, -8 * MINUTE, 8 * MINUTE]) {
+    for (const phase of [0, 2, 4]) {
+      for (const slowLog of [0, 3]) {
+        const { run, world } = pretend({ skew, phase, slowLog, expires: 50 * MINUTE });
+        await run();
+        for (const [number, cause] of world.causes.entries()) {
+          const [created, first, second] = sentFor(world, number).map(({ body }) => body);
+          const early = START + cause - Date.parse(created.startedAt);
+          assert.ok(early >= 0 && early <= 5 * SECOND + slowLog * SECOND, `${skew} ${phase} ${slowLog}: ${early}`);
+          assert.ok(created.startedAt <= first.at && first.at <= second.at);
+        }
+      }
+    }
+  }
+});
+
+test('a wrong cause is red, the other drills still run, and the app has survived all the same', async () => {
+  const answer = (path, { incidentId } = {}) => (path === '/investigations' && incidentId === 102 ? { status: 200, incidentId, model: MODEL, cause: 'unknown', reason: 'Something private.', missing: ['prometheus: from 12:00 until 12:01', 'events: 12 did not fit'] } : undefined);
+  const { world } = await redIncident({ answer }, /The database restarts, its incident: the suggested cause was unknown, but the real one is database_down/);
+  assert.match(world.text, /^# Drills: red\n\n\*\*Did the app survive\?\*\* Yes\. .*\n\n\*\*Was the cause right\?\*\* No: 2 right, 1 wrong, 0 without an answer, 0 not asked\./);
+  const text = sectionOf(world.text, 2);
+  assert.match(text, /within its limits/);
+  assert.match(text, /### The cause: wrong/);
+  assert.match(text, /What it could not see: prometheus: from 12:00 until 12:01; events: 12 did not fit\./);
+  assert.deepEqual(sentFor(world, 1).map(({ path }) => path), ALL, 'the real cause and the summary come all the same');
+  assert.match(world.text, /\| The database restarts \| within its limits \| 40 seconds \| 60 seconds \| unknown \| database_down \|/);
+  // What was missing for the AI is no failure.
+  const { run } = pretend({ answer: (path, { incidentId } = {}) => (path === '/investigations' && incidentId === 103 ? { status: 200, incidentId, model: MODEL, cause: 'node_lost', reason: 'x', missing: ['prometheus'] } : undefined) });
+  await run();
+});
+
+test('no answer about the cause is red with its reason, nothing is asked twice, and the other drills still run', async () => {
+  const good = { status: 200, incidentId: 101, model: MODEL, cause: 'app_crashed', reason: 'Something private.', missing: [] };
+  const form = /asking for the cause: the answer was 200, but not in the form of incident-ai/;
+  const aiLog = 'facts missing: kubernetes: nodes (STATUS_403)\nSomething private\nai error: ThrottlingException\nno cause: wrong_form\nfacts error: NOTHING_ANSWERED\n';
+  for (const [said, expected, asked = 'no answer'] of [
+    [{ status: 503, error: 'ai_unavailable' }, /asking for the cause: the answer was 503 ai_unavailable, not 200\. The log of incident-ai says: ai error: ThrottlingException/],
+    [{ status: 502, error: 'no_cause' }, /the answer was 502 no_cause, not 200\. The log of incident-ai says: no cause: wrong_form/],
+    [{ status: 503, error: 'facts_unavailable' }, /the answer was 503 facts_unavailable, not 200\. The log of incident-ai says: facts error: NOTHING_ANSWERED/],
+    [{ status: 503, error: 'ai_limit_reached' }, /the answer was 503 ai_limit_reached, not 200/],
+    [{ status: 404, error: 'not_found' }, /the answer was 404 not_found, not 200\. So probably an old version of incident-ai serves, which does not know \/investigations: see the report of blue-green/],
+    [{ status: 404 }, /the answer was 404, not 200(?!\. So probably)/],
+    [{ status: 504 }, /the answer was 504, not 200/],
+    [{ status: 500, error: 'Something private' }, /the answer was 500, not 200/],
+    [{ problem: 'no answer' }, /asking for the cause: the answer got lost: no answer/],
+    [new Error('could not check: kubectl exec: no route to host'), /asking for the cause: the answer got lost: could not check: kubectl exec: no route to host/],
+    ['{"status":200,"reason":"Something private', /asking for the cause: the answer got lost: it was cut off/],
+    ['Something private', /the answer got lost: it was cut off/],
+    [{ ...good, cause: 'Something private' }, form], [{ ...good, cause: undefined }, form], [{ ...good, reason: '' }, form], [{ ...good, missing: 'x' }, form], [{ ...good, missing: [1] }, form], [{ ...good, incidentId: 7 }, form], [{ ...good, model: 'pretend' }, form],
+  ]) {
+    const { world } = await redIncident({ aiLog, answer: (path, { incidentId } = {}) => (path === '/investigations' && incidentId === 101 ? said : undefined) }, expected);
+    assert.deepEqual(sentFor(world, 0).map(({ path }) => path), ALL, 'each request once');
+    assert.match(sectionOf(world.text, 1), new RegExp(`### The cause: ${asked}\n`));
+    assert.match(world.text, /\*\*Did the app survive\?\*\* Yes\..*\n\n\*\*Was the cause right\?\*\* Not known for all: 2 right, 0 wrong, 1 without an answer, 0 not asked\./);
+    assert.equal(world.broken.length, 3);
+  }
+  const { world } = await redIncident({ answer: (path) => (path === '/summaries' ? { status: 502, error: 'no_summary' } : undefined), aiLog: 'no summary: max_tokens' }, /asking for a summary: the answer was 502 no_summary, not 200\. The log of incident-ai says: no summary: max_tokens/);
+  assert.match(world.text, /Its summary by the AI: missing/);
+  assert.match(world.text, /\*\*Was the cause right\?\*\* Yes/);
+});
+
+test('if a right is missing, the report says so, with only fixed words from the log', async () => {
+  const withMissing = (missing) => (path, { incidentId } = {}) => (path === '/investigations' ? { status: 200, incidentId, model: MODEL, cause: 'unknown', reason: 'x', missing } : undefined);
+  const aiLog = 'not for anybody\nfacts missing: prometheus: a part of the time (NO_NUMBERS), kubernetes (STATUS_403)\n';
+  const { world } = await redIncident({ aiLog, answer: withMissing(['kubernetes']) }, /the suggested cause was unknown/);
+  for (const number of [1, 2, 3]) assert.match(sectionOf(world.text, number), /What it could not see: kubernetes\.\n\nWhy, from the log of incident-ai: prometheus: a part of the time \(NO\\_NUMBERS\), kubernetes \(STATUS\\_403\)\./);
+  assert.doesNotMatch(world.text, /not for anybody/);
+  assert.match((await redIncident({ answer: withMissing(['prometheus']) }, /unknown/)).world.text, /Why, from the log of incident-ai: the reason could not be read/);
+  // Only a gap in the numbers: the entry says all there is to say.
+  const gap = await redIncident({ aiLog, answer: withMissing(['prometheus: from 12:00 until 12:01']) }, /unknown/);
+  assert.ok(!gap.world.commands.some((command) => command.startsWith('logs --selector')));
+
+  assert.equal(missingIn('facts missing: kubernetes: nodes (BUSY)\r\nfacts missing: kubernetes: pods in kube-system (STATUS_403), kubernetes: events in notes-api (ABORT_ERR)\r\nx'), 'kubernetes: pods in kube-system (STATUS_403), kubernetes: events in notes-api (ABORT_ERR)');
+  for (const line of ['', 'facts missing: ', 'facts missing: kubernetes', 'facts missing: kubernetes (two words)', 'facts missing: something private (STATUS_403)', 'facts missing: kubernetes: pods in other (STATUS_403)', 'facts missing: kubernetes (STATUS_403), something private (X)', ' facts missing: kubernetes (STATUS_403)', `facts missing: kubernetes (${'x'.repeat(61)})`]) assert.equal(missingIn(line), undefined, line);
+});
+
+test('what the AI does never costs a later drill its time, however little is left', async () => {
+  // Every question takes 2 seconds, and the ones about the incident "each". Without them: the first is refused at once, and nothing else is asked.
+  // sick: so many seconds after the restart of the database, a copy of the app gets ready again.
+  const breaks = async (expires, sick, each) => {
+    const { run, world } = pretend({
+      expires,
+      answer: each ? undefined : (path, body, { broken }) => (broken.length === 2 ? { status: 503 } : undefined),
+      onAsk: (command, one, state) => {
+        const isSick = one.causes[1] !== undefined && one.time < one.causes[1] + sick * SECOND;
+        for (const pod of state.pods.filter(({ metadata }) => metadata.name === 'app-b')) pod.status.conditions = isSick ? NOT_READY : READY;
+        if (!command.includes(SEND)) one.wait(2);
+        else if (each && one.broken.length === 2) one.wait(each);
+      },
+    });
+    await run().catch(() => {});
+    return { world, number: world.broken.length, sent: sentFor(world, 1).length, start: world.causes[1] };
+  };
+  // Repaired in time, and only after the limit of 4 minutes. In the last two, everything is healthy again only after the incident was recorded.
+  // The script looks every few seconds, and the questions move these moments: so it can see the repair a little later, and no reserve can prevent that.
+  for (const [database, isLate, round] of [[60, false, 0], [200, false, 0], [230, true, 0], [245, true, 0], [262, true, 4], [280, true, 4]]) {
+    const { start, world } = await breaks(60 * MINUTE, database, 0);
+    assert.equal(/not everything was healthy again/.test(world.logs.join()), isLate, `${database}`);
+    const first = Math.round((start - 20 * SECOND + RESERVED + NEEDS.node) / SECOND) + database;
+    let [last, sent] = [0, 0];
+    for (let more = -10; more <= Math.min(130, last + 65); more += 1) {
+      const expires = (first + more) * SECOND;
+      if ((await breaks(expires, database, 0)).number < 3) { last = more; continue; }
+      if (more <= last + round) continue;
+      for (const each of [1, 3, 7]) {
+        const found = await breaks(expires, database, each);
+        assert.equal(found.number, 3, `repaired after ${database}, ${more} seconds more, ${each} for each question`);
+        sent = Math.max(sent, found.sent);
+      }
+    }
+    assert.ok(last > -10 && last < 130, `${database}: ${last}`);
+    assert.ok(sent > 0, 'nothing was sent at all, so this shows nothing');
+  }
+});
+
+test('an incident that cannot be recorded is red with the step, and nothing is sent twice or after it', async () => {
+  const isAt = (index) => (path, body, world) => (sentFor(world, 0).length === index + 1 && world.broken.length === 1);
+  const names = ['recording the incident', 'adding what clients noticed', 'adding what clients noticed', 'resolving the incident', undefined, 'adding the real cause'];
+  for (const [index, name] of names.entries()) {
+    if (!name) continue;
+    for (const [said, expected] of [[{ problem: 'no answer' }, 'the answer got lost: no answer'], [{ status: 503, error: 'database_unavailable' }, `the answer was 503 database_unavailable, not ${name === 'resolving the incident' ? 200 : 201}`]]) {
+      const isNow = isAt(index);
+      const { world } = await redIncident({ answer: (...args) => (isNow(...args) ? said : undefined) }, new RegExp(`killed, its incident: ${name}: ${expected}`));
+      assert.deepEqual(sentFor(world, 0).map(({ path }) => path), ALL.slice(0, index + 1));
+      assert.match(sectionOf(world.text, 1), new RegExp(`### The incident: ${index === 0 ? 'not recorded' : index < 4 ? 'open' : 'resolved'}`));
+      assert.match(sectionOf(world.text, 1), new RegExp(`### The cause: ${index < 4 ? 'not asked' : 'right'}`));
+    }
+  }
+  await redIncident({ answer: (path) => (path === '/incidents' ? { status: 201 } : undefined) }, /recording the incident: the answer was 201, but without the number of the incident/);
+});
+
+test('without a repair the incident stays open, and without the gateway it is not recorded', async () => {
+  const { world } = await redIncident({ node: { repair: 100_000 } }, /A node is ended, its incident: the incident stays open, and nobody asked for its cause, because not everything was healthy again/);
+  assert.deepEqual(sentFor(world, 2).map(({ path }) => path), ALL.slice(0, 3));
+  assert.match(sentFor(world, 2)[2].body.text, /^Not everything is healthy after 4(79|80) seconds\.$/);
+  assert.match(sectionOf(world.text, 3), /### The incident: open\n/);
+  assert.match(sectionOf(world.text, 3), /### The cause: not asked\n/);
+  const answer = (path, body, { broken }) => (broken.length === 3 ? { status: 503 } : undefined);
+  const without = await redIncident({ node: { repair: 100_000 }, answer }, /A node is ended, its incident: recording the incident: the answer was 503, not 201/);
+  assert.match(sectionOf(without.world.text, 3), /### The incident: not recorded\n/);
+  // No copy of the app runs, so nobody can ask.
+  await redIncident({ onAsk: (command, { broken }, state) => { if (broken.includes('node')) state.pods.filter(({ metadata }) => /^app-/.test(metadata.name)).forEach((pod) => { pod.status.conditions = NOT_READY; }); } }, /recording the incident: no copy of the app runs, so nobody could ask the gateway/);
+});
+
+test('if nothing was broken, or nobody knows, there is no incident', async () => {
+  for (const options of [
+    { copy: { error: new Error('could not check: kubectl create: Error from server (Forbidden): no') } }, { copy: { happens: false } }, { copy: { code: 0 } }, { copy: { error: failure('InternalError') } }, { loadStops: 0 },
+  ]) {
+    const { world } = await red(options, /./);
+    assert.deepEqual(world.sent, []);
+    assert.match(world.text, /\*\*Was the cause right\?\*\* Not known for all: 0 right, 0 wrong, 0 without an answer, 3 not asked/);
+    assert.match(world.text, /AI calls: with an answer \/ without \/ failed \| missing/);
+  }
+});
+
+test('too little time: the drills come first, and what the AI should do is left out with the reason', async () => {
+  // After the first drill, the other two could need all that is left.
+  const { world } = await redIncident({ expires: RESERVED + 15.5 * MINUTE }, /killed, its incident: recording the incident: left out, because there was no time: the drills and the end of the hour come first/);
+  assert.deepEqual(sentFor(world, 0), []);
+  assert.match(world.text, /\*\*Did the app survive\?\*\* Yes\..*\n\n\*\*Was the cause right\?\*\* Not known for all: 2 right, 0 wrong, 0 without an answer, 1 not asked/);
+  // Only for a part of it. Whatever the hour leaves, no drill has less time than without the AI, and nothing is sent too late.
+  let parts = 0;
+  for (let more = 0; more <= 90; more += 5) {
+    const expires = RESERVED + 15.5 * MINUTE + more * SECOND;
+    const { run, world: each } = pretend({ expires, onAsk: (command, one) => { if (/^exec .*(investigations|summaries|incidents\/1)/s.test(command)) one.wait(4); } });
+    await run().catch(() => {});
+    assert.equal(each.broken.length, 3, `${more}`);
+    const number = sentFor(each, 0).length;
+    if (number > 0 && number < ALL.length) parts += 1;
+    assert.ok(each.time - 20 * SECOND <= expires - RESERVED, `${each.time}`);
+  }
+  assert.ok(parts > 0, 'nothing was left out in the middle, so this shows too little');
+  // README says about 24 minutes. With questions that take as long as an AI needs, nothing is left out.
+  const enough = pretend({ takes: 1, expires: 24 * MINUTE, onAsk: (command, one) => { if (command.includes(SEND)) one.wait(5); } });
+  await enough.run();
+  for (const number of [0, 1, 2]) assert.deepEqual(sentFor(enough.world, number).map(({ path }) => path), ALL);
+});
+
+test('questions about the incident that get no answer take at most ASKING, and the last drill keeps its time', async () => {
+  let since;
+  const { run, world } = pretend({ onAsk: (command, each) => {
+    if (!/gateway\.envoy-gateway-system\/(investigations|summaries)|^logs --selector/.test(command.replaceAll('\n', ' '))) return;
+    since ??= each.time;
+    each.wait(Math.ceil(each.timeout / SECOND));
+    throw new Error('could not check: spawnSync docker ETIMEDOUT');
+  } });
+  await assert.rejects(run(), /asking for the cause: the answer got lost.*asking for a summary: the answer got lost/);
+  assert.equal(world.broken.length, 3);
+  assert.ok(world.causes[1] - since <= ASKING * 1, `${world.causes[1] - since}`);
+  assert.ok(world.time - 20 * SECOND <= UNTIL.end);
+});
+
+test('at least 30 seconds pass between "everything is healthy" and the next failure', async () => {
+  assert.equal(APART, 30 * SECOND);
+  assert.ok(APART <= SETTLE, 'NEEDS contains it already');
+  for (const answer of [undefined, () => ({ problem: 'no answer' })]) {
+    for (const [copy, database] of [[5, 20], [8, 60], [33, 41], [119, 100], [150, 100]]) {
+      const { run, world } = pretend({ answer, copy: { repair: copy }, database: { repair: database } });
+      await run().catch(() => {});
+      assert.equal(world.causes.length, 3);
+      for (const [index, repair] of [copy, database].entries()) assert.ok(world.causes[index + 1] - world.causes[index] >= repair * SECOND + APART, `${copy} ${database}: ${world.causes}`);
+    }
+  }
+  // Something breaks again in between: the 30 seconds begin again.
+  let healed;
+  const { run, world } = pretend({ onAsk: (command, each, state) => {
+    const [first, second] = each.causes;
+    if (first === undefined || second !== undefined || each.time < first + 36 * SECOND) return;
+    const isSick = each.time < first + 70 * SECOND;
+    if (!isSick) healed ??= each.time;
+    state.pods[1].status.conditions = isSick ? NOT_READY : READY;
+  } });
+  await run();
+  assert.ok(healed && world.causes[1] >= healed + APART, `${healed} ${world.causes}`);
+});
+
+test('the numbers of the AI are missing if Prometheus was on the lost node, and never too small', async () => {
+  const { run, world } = pretend({ prometheusOn: 1 });
+  await run();
+  assert.match(world.text, /AI calls: with an answer \/ without \/ failed \| missing \/ missing \/ missing \|\n\| Tokens: read \/ written \| missing \/ missing \|\n\| Cost, calculated \| missing/);
+  // The numbers are read once Prometheus has had the time to collect the last ones.
+  const raw = [];
+  const other = pretend({ onAsk: (command, each) => { if (command.startsWith('get --raw')) raw.push(each.time); } });
+  await other.run();
+  assert.equal(raw.length, 2);
+  assert.ok(raw[0] <= other.world.causes[0] && raw[1] >= other.world.sent.at(-1).at + 9 * SECOND);
+});
+
+test('the request of an incident prints one line, and never a text of an answer that it cannot read', async (context) => {
+  const { createServer } = await import('node:http');
+  const seen = [];
+  const server = createServer(async (request, response) => {
+    let body = '';
+    for await (const part of request) body += part;
+    seen.push([request.method, request.url, request.headers['content-type'], body]);
+    if (request.url === '/silent') return;
+    if (request.url === '/cut') { response.writeHead(200, { 'content-length': 100 }).write('{"reason":"Something private', () => setTimeout(() => response.destroy(), 200)); return; }
+    if (request.url === '/broken') { response.writeHead(503).end('Something private'); return; }
+    response.writeHead(200).end(JSON.stringify({ incidentId: 7, cause: 'unknown', reason: 'a\nb', missing: ['x'], model: 'm', title: 'left out' }));
+  }).listen(0, '127.0.0.1');
+  context.after(() => { server.closeAllConnections(); server.close(); });
+  await once(server, 'listening');
+  const send = async (path, wait, ...body) => {
+    const child = spawn(process.execPath, ['--input-type=module', '--eval', SEND, `http://127.0.0.1:${server.address().port}${path}`, String(wait), ...body]);
+    let text = '';
+    child.stdout.on('data', (part) => { text += part; });
+    child.stderr.on('data', (part) => { text += part; });
+    await once(child, 'close');
+    assert.equal(text.trim().split('\n').length, 1);
+    return JSON.parse(text);
+  };
+  assert.deepEqual(await send('/investigations', 60_000, '{"incidentId":7}'), { status: 200, incidentId: 7, cause: 'unknown', reason: 'a\nb', missing: ['x'], model: 'm' });
+  assert.deepEqual(seen, [['POST', '/investigations', 'application/json', '{"incidentId":7}']]);
+  assert.deepEqual(await send('/incidents/7/resolve', 60_000), { status: 200, incidentId: 7, cause: 'unknown', reason: 'a\nb', missing: ['x'], model: 'm' });
+  assert.deepEqual(seen[1], ['POST', '/incidents/7/resolve', undefined, '']);
+  assert.deepEqual(await send('/broken', 60_000), { status: 503 });
+  assert.deepEqual(await send('/cut', 60_000), { problem: 'the answer 200 did not arrive completely' });
+  assert.deepEqual(await send('/silent', 300), { problem: 'no answer' });
+  assert.equal(seen.length, 5, 'never a second request');
+});
+
 test('README explains every message and every result of a red run, with the same words', () => {
   const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
-  const script = read('../scripts/drills.js');
+  const script = read('../scripts/drills.js') + read('../scripts/drill-incident.js');
   const [, part] = /^- \*\*`drills` is red:\*\*([^]*?)\n- \*\*/m.exec(read('../README.md'));
   const readme = part.replace(/\s+/g, ' ');
   // What the script says: on the left. If it changes there, this test must change too. On the right the words in README, if they are shorter.
@@ -893,6 +1277,8 @@ test('README explains every message and every result of a red run, with the same
     ['copies of ${what} are ready, on ${places} nodes, not 2 on 2', 'copies of the DNS server coredns are ready, on 1 nodes, not 2 on 2'],
     ['no node holds exactly one copy of the gateway and one of the app'], ['Kubernetes does not say which machine the node is'], ['moving "load" to another node', 'moving load to another node'], ['the pods have changed their places meanwhile'],
     ['the machine of the node was not ended'], ['One node is still closed for new pods'], ['no report'], ['The mark of this run is still in the cluster'], ['nobody knows whether something was broken'], ['but it happened'], ['nothing was broken'],
+    ['everything must be healthy for 30 seconds before the next drill'], ['the suggested cause was'], ['recording the incident'], ['adding what clients noticed'], ['resolving the incident'], ['asking for the cause'], ['adding the real cause'], ['asking for a summary'],
+    ['the answer got lost'], ['probably an old version of incident-ai serves'], ['left out, because there was no time'], ['the incident stays open'], ['no copy of the app runs, so nobody could ask the gateway'], ['not in the form of incident-ai'], ['without the number of the incident'],
   ]) {
     assert.ok(script.includes(said), `the script no longer says: ${said}`);
     assert.ok(readme.includes(explained), `README does not explain: ${explained}`);

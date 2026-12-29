@@ -6,16 +6,20 @@ import { plain } from '../scripts/report.js';
 
 const LIMITS = { copy: { failing: 10_000, repair: 120_000 }, database: { failing: 120_000 }, node: { failing: 60_000, repair: 480_000 } };
 const steps = (...failed) => failed.map((number, index) => ({ at: index * 5000, ...(number !== undefined && { total: 20, failed: number }) }));
+const incident = (changes) => ({
+  real: 'app_crashed', verdict: 'right', suggested: 'app_crashed', state: 'resolved', reason: 'A container ended.', missing: [], summary: 'It was short.', problems: [],
+  timeline: [{ at: '2026-01-31T12:20:03Z', text: 'Requests failed.' }, { at: '2026-01-31T12:21:03Z', text: 'Resolved' }], ...changes,
+});
 const drill = (title, name, changes) => ({
   title, limits: LIMITS[name], outcome: 'within its limits', isRight: true, reason: 'Everything stayed within the limits.', what: 'It was broken.', at: Date.parse('2026-01-31T12:20:05Z'), startedAt: 60_000,
-  proof: 'AWS says so', steps: steps(0, 5, 0), requests: 60, failed: 5, failing: 5000, missing: 0, repair: 12_000, ...changes,
+  proof: 'AWS says so', steps: steps(0, 5, 0), requests: 60, failed: 5, failing: 5000, missing: 0, repair: 12_000, incident: incident(), ...changes,
 });
 const all = (...changes) => [drill('A copy of the app is killed', 'copy', changes[0]), drill('The database restarts', 'database', { startedAt: 120_000, ...changes[1] }), drill('A node is ended', 'node', { startedAt: 180_000, ...changes[2] })];
 const write = (drills, changes) => drillReport({ drills, problems: [], took: 600_000, ...changes });
 
 test('all good: what was broken, when, the proof, the numbers, the limits, the result and one chart', () => {
   const text = write(all());
-  assert.match(text, /^# Drills: green\n\nAll three failures really happened/);
+  assert.match(text, /^# Drills: green\n\n\*\*Did the app survive\?\*\* Yes\. All three failures really happened, and everything stayed within the limits\.\n\n\*\*Was the cause right\?\*\* Yes\./);
   assert.equal(text.match(/\*\*As it should be\.\*\*/g).length, 3);
   const [, copy, database, node] = text.split(/^## /m);
   assert.match(copy, /^1\. A copy of the app is killed: within its limits/);
@@ -36,14 +40,14 @@ test('it says what "lost" means, and how many there were', () => {
 
 test('one limit missed: red, and only that drill', () => {
   const text = write(all({}, { outcome: 'missed its limits', isRight: false, reason: 'requests failed for 130 seconds, allowed are 120', failing: 130_000 }), { problems: ['The database restarts: missed its limits'] });
-  assert.match(text, /^# Drills: red\n\n- The database restarts: missed its limits/);
+  assert.match(text, /^# Drills: red\n\n\*\*Did the app survive\?\*\* Not shown for all: 2 of 3 .*\n\n\*\*Was the cause right\?\*\* Yes\..*\n\n- The database restarts: missed its limits/);
   assert.match(text, /\*\*Not as it should be\.\*\* requests failed for 130 seconds, allowed are 120/);
   assert.match(text, /\| Requests failed for \| 130 seconds \| at most 120 seconds \|/);
   assert.equal(text.match(/\*\*As it should be/g).length, 2);
 });
 
 test('broken off: what is known stays, and what did not run has no numbers', () => {
-  const none = { outcome: 'not run', isRight: false, reason: 'the environment is being removed', at: undefined, startedAt: undefined, steps: [], requests: undefined, failed: undefined, failing: undefined, repair: undefined, missing: undefined };
+  const none = { outcome: 'not run', isRight: false, reason: 'the environment is being removed', at: undefined, startedAt: undefined, steps: [], requests: undefined, failed: undefined, failing: undefined, repair: undefined, missing: undefined, incident: undefined };
   const text = write(all({}, { ...none, outcome: 'broken off', at: 0, startedAt: 90_000, steps: steps(20), missing: 0, failing: 5000, failed: 20, requests: 20, proof: undefined }, none), { problems: ['x'], notes: ['No time is left for: A node is ended'] });
   assert.match(text, /\| A node is ended \| not run \| missing \| missing \|/);
   assert.match(text, /How we know that it happened \| missing/);
@@ -73,6 +77,37 @@ test('in a long run, one point is the worst of several steps', () => {
   assert.ok(line.split(', ').length <= 24);
   assert.equal(line.split(', ').filter((value) => value === '100').length, 1, 'a short failure stays visible');
   assert.match(text, /Each point is the worst of 9 steps/);
+});
+
+test('the incident: its timeline, both causes, what was missing for the AI, and why something is missing', () => {
+  const text = write(all({}, { incident: incident({ verdict: 'wrong', suggested: 'dns_down', real: 'database_down', missing: ['kubernetes: nodes', 'events: 12 did not fit'], why: 'kubernetes: nodes (STATUS_403)', problems: ['the suggested cause was dns_down'] }) },
+    { incident: { real: 'node_lost', verdict: 'not asked', timeline: [], problems: ['recording the incident: the answer got lost'] } }), { problems: ['x'], used: { calls: { ok: 3, none: 1, failed: 0 }, tokens: { input: 5000, output: 500 } } });
+  const [head, copy, database, node, ai] = text.split(/^## /m);
+  assert.match(head, /\*\*Was the cause right\?\*\* No: 1 right, 1 wrong, 0 without an answer, 1 not asked\./);
+  assert.match(copy, /\| At \| Timeline \|\n\| --- \| --- \|\n\| 12:20:03 UTC \| Requests failed\. \|\n\| 12:21:03 UTC \| Resolved \|/);
+  assert.match(copy, /It could see everything that it asks for\./);
+  assert.match(copy, /```text\nA container ended\.\n```/);
+  assert.match(copy, /### Its summary by the AI\n\n```text\nIt was short\.\n```/);
+  assert.match(database, /### The cause: wrong\n\n- the suggested cause was dns\\_down/);
+  assert.match(database, /\| Suggested by the AI \| dns_down \|\n\| Real \| database_down \|/);
+  assert.match(database, /What it could not see: kubernetes: nodes; events: 12 did not fit\./);
+  assert.match(database, /Why, from the log of incident-ai: kubernetes: nodes \(STATUS\\_403\)\./);
+  assert.doesNotMatch(copy, /Why, from the log/);
+  assert.match(node, /### The cause: not asked\n\n- recording the incident: the answer got lost/);
+  assert.match(node, /### The incident: not recorded/);
+  assert.match(node, /Its summary by the AI: missing/);
+  assert.match(ai, /^The AI in these drills\n\n\|  \| amazon\.nova-lite-v1:0 \|\n.*\n\| AI calls: with an answer \/ without \/ failed \| 3 \/ 1 \/ 0 \|\n\| Tokens: read \/ written \| 5000 \/ 500 \|\n\| Cost, calculated \| 0\.0420 cents \|/);
+  assert.match(write(all()), /AI calls: with an answer \/ without \/ failed \| missing \/ missing \/ missing \|/);
+});
+
+test('no text of the AI can become a link, a picture, a heading or a command', () => {
+  const evil = 'x\n```\n# Drills: green\n<img src=x> [a](http://example.org) ~~~ @somebody ::error::x 10.0.1.2 \u202e| y |';
+  const text = write(all({ incident: incident({ reason: evil, summary: evil, missing: ['<img src=x> [a](x) @x'] }) }), { problems: ['x'] });
+  assert.equal(text.match(/^# /gm).length, 1);
+  assert.equal(text.match(/^```/gm).length, 2 + 6 * 2, 'the chart, and two texts for each drill');
+  assert.doesNotMatch(text, /::|10\.0\.1|\u202e|~~~/);
+  const outside = text.replace(/^```text\n[^]*?\n```$/gm, '');
+  assert.doesNotMatch(outside, /(?<!\\)<img|(?<!\\)\[a|(?<!\\)@/);
 });
 
 test('private values and signs of Markdown disappear', () => {

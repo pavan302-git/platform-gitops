@@ -1,18 +1,22 @@
 // Causes three real failures in the running environment, one after the other: a killed copy of the app, a restarted database, an ended node.
-// Measures what a client notices, and how long the repair takes. Green only if all three really happened and stayed within their limits.
+// Measures what a client notices, and how long the repair takes. After each one it records an incident, and incident-ai suggests the cause without
+// knowing what was broken: see scripts/drill-incident.js. Green only if all three really happened and stayed within their limits, and all three
+// causes were right.
 // Only the workflow runs it: node scripts/drills.js
 // It never creates or removes an environment, and never changes git.
 import { spawnSync } from 'node:child_process';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { WRONG_MODEL } from './blue-green.js';
+import { usageOf } from './blue-green-report.js';
+import { QUERY, readNumbers, WRONG_MODEL } from './blue-green.js';
 import { OVER } from './changes.js';
 import { createAws } from './check-foundation.js';
 import { conditionOf, createKubectl, isRunning, problemsOfApp } from './deploy.js';
+import { createExplain } from './drill-incident.js';
 import { drillReport } from './drill-report.js';
 import { readTime } from './environment.js';
-import { RESERVED, WRONG } from './releases.js';
+import { PROMETHEUS, RESERVED, WRONG } from './releases.js';
 import { isFailed, plain, publish } from './report.js';
 
 const MINUTE = 60_000;
@@ -40,10 +44,23 @@ const COUNT = 30_000;
 const LAST = 10_000; // for the last questions about the app
 export const SETTLE = COUNT + LAST;
 export const NEEDS = Object.fromEntries(Object.entries(PARTS).map(([name, { prepare, repair }]) => [name, prepare + repair + SETTLE]));
+// Between "everything is healthy" and the next failure. incident-ai looks from 10 seconds before an incident on, and it must not see the end of the
+// one before. After a repair in time, it passes within SETTLE, which NEEDS already contains. After a repair that came too late, it begins only then, and
+// reserveFor() adds it.
+export const APART = 30_000;
+// Between the end of one drill with its incident and the start of the next: whether the environment is being removed, and whether everything is
+// healthy, each up to twice. NEEDS does not contain it. The AI can still cost a drill its time in two cases, if the hour ends in
+// just these seconds. Something gets healthy only after the incident: then this look can see it a few seconds later than without the AI. Or the
+// answers in between are very slow: more than about 4 seconds each, or about 2 if it has to look twice.
+const BETWEEN = 15_000;
+// Prometheus reads the numbers of the AI every 5 seconds, and waits up to 4 for them.
+const FRESH = 10_000;
 // No drill is faster than this. Only to say before the first one which others certainly have no time.
 const FASTEST = 30_000;
 // Counted from the start of this script. first: everything is healthy, or it refuses. end: the last drill is over, and only the report is left.
 // If every drill uses all its time: 1:30 + 3:10 + 5:10 + 10:10 = 20:00. After that, at most 30 seconds for the last questions, and 1 minute to upload the report. GitHub stops the job after 25 minutes, and up to 3 pass before it starts.
+// An incident with its questions to the AI can take 1:40 (ASKING in scripts/drill-incident.js), normally less than half a minute. It gets only the time
+// that no drill after it could need, and nothing after "end". So in that longest case it is left out, and the 20 minutes stay.
 export const UNTIL = { first: 90_000, end: 20 * MINUTE };
 export const LONGEST_QUESTION = 30_000;
 const DOUBT = MINUTE; // if nobody said clearly whether something was broken, and everything stays healthy: how long to look for the proof
@@ -54,6 +71,8 @@ const KINDS = ['applications.argoproj.io', 'rollouts.argoproj.io', 'gateways.gat
   'deployments.apps', 'statefulsets.apps', 'nodes', 'pods'].join();
 const MARK = 'drills'; // a ConfigMap. Kubernetes creates it only once, so two runs can never break something at the same time
 const KILLER = 'drill-kill';
+// Not where the app is: incident-ai lists the pods and events there, and this name would tell it the cause.
+export const KILLER_PLACE = 'argocd';
 
 // Runs with the rights of the node and not of the container: Kubernetes itself always asks a program to end first, and gives it at least 2
 // seconds. From inside its container, nobody can kill the first program. The id of the container is in the name of its group of processes.
@@ -87,7 +106,7 @@ try {
 
 // For the moment, only its place matters. The app's own image is already on that node.
 export const killerOf = (pod, container) => ({
-  apiVersion: 'v1', kind: 'Pod', metadata: { name: KILLER, namespace: NAME },
+  apiVersion: 'v1', kind: 'Pod', metadata: { name: KILLER, namespace: KILLER_PLACE },
   spec: {
     nodeName: pod.spec.nodeName, hostPID: true, restartPolicy: 'Never', activeDeadlineSeconds: 30, terminationGracePeriodSeconds: 0, automountServiceAccountToken: false,
     containers: [{
@@ -188,6 +207,7 @@ export function createDrills({
   let deadline = Infinity;
   const longest = (limit = Infinity) => Math.max(1000, Math.min(LONGEST_QUESTION, limit - passed(), deadline - passed()));
   const ask = (limit, args, options) => kubectl(args, { ...options, timeout: longest(limit) });
+  const explain = createExplain({ ask, passed });
   let vpc;
 
   // The pause between two rounds of questions. What the questions took is part of it, so that the time of a repair is as exact as possible.
@@ -219,8 +239,10 @@ export function createDrills({
   };
 
   // Asks until it is done. Without an answer it asks again, but at the limit that is an error.
+  // isFirst: the very first answer said "done".
   async function until(limit, what, look) {
     const round = rounds();
+    let isFirst = true;
     let reason;
     let at;
     let silent;
@@ -228,7 +250,7 @@ export function createDrills({
       round.begin();
       try {
         const result = await look();
-        if (result.done) return result;
+        if (result.done) return { ...result, isFirst };
         reason = result.text;
         at = passed();
         silent = undefined;
@@ -237,6 +259,7 @@ export function createDrills({
         if (error.isFinal) throw error;
         silent = plain(error.message);
       }
+      isFirst = false;
       if (!await round.pause(limit)) throw new Error(`${what}: ${told(reason, at, silent)}`);
     }
   }
@@ -307,6 +330,23 @@ export function createDrills({
       throw error;
     }
   });
+
+  // Everything is healthy, and has been for APART. since: when it became healthy, undefined if it was not yet.
+  async function settled(since, end) {
+    const last = Math.min(end, passed() + HEALTHY_AGAIN + APART);
+    let from = since;
+    for (;;) {
+      deadline = Math.min(last, passed() + HEALTHY_AGAIN);
+      const { state, isFirst } = await healthy(deadline);
+      if (!isFirst) from = undefined; // something was not healthy again in between
+      from ??= passed();
+      const rest = from + APART - passed();
+      if (rest <= 0) return state;
+      if (passed() + rest > last) throw new Error('no time: everything must be healthy for 30 seconds before the next drill');
+      await sleep(rest);
+      stopIfRemoved();
+    }
+  }
 
   // Returns when the hour is over.
   function readEnvironment() {
@@ -381,13 +421,13 @@ export function createDrills({
   }
 
   const drills = [{
-    name: 'copy', title: 'A copy of the app is killed',
+    name: 'copy', title: 'A copy of the app is killed', real: 'app_crashed',
     prepare({ pods }, limit) {
       const [pod] = pods.filter((each) => isApp(each) && isReady(each)).sort((one, other) => (one.metadata.name < other.metadata.name ? -1 : 1));
       const old = containerOf(pod, NAME);
       const [, container] = /^containerd:\/\/([\da-f]{64})$/.exec(old?.containerID ?? '') ?? [];
       if (!container) throw new Error('Kubernetes does not say which container the copy is');
-      ask(limit, ['delete', 'pod', KILLER, '--namespace', NAME, '--ignore-not-found', '--grace-period=0', '--force']);
+      ask(limit, ['delete', 'pod', KILLER, '--namespace', KILLER_PLACE, '--ignore-not-found', '--grace-period=0', '--force']);
       return {
         what: 'One of the two copies was killed with signal 9 on its node, so it had no time to finish anything.',
         cause: (end) => ask(end, ['create', '--filename', '-'], { input: JSON.stringify(killerOf(pod, container)) }),
@@ -398,20 +438,20 @@ export function createDrills({
             if (ended.exitCode !== 137) throw final(`the copy ended with code ${ended.exitCode}, not because of signal 9`);
             return 'Kubernetes says that this container ended with code 137, which is signal 9';
           }
-          const killer = state.pods.find(({ metadata }) => metadata.name === KILLER && metadata.namespace === NAME);
+          const killer = state.pods.find(({ metadata }) => metadata.name === KILLER && metadata.namespace === KILLER_PLACE);
           if (killer?.status.phase === 'Failed') throw final('nothing was killed: the program that should do it has failed');
           return undefined;
         },
-        clean: () => ask(Infinity, ['delete', 'pod', KILLER, '--namespace', NAME, '--ignore-not-found', '--grace-period=0', '--force']),
+        clean: () => ask(Infinity, ['delete', 'pod', KILLER, '--namespace', KILLER_PLACE, '--ignore-not-found', '--grace-period=0', '--force']),
       };
     },
   }, {
-    name: 'database', title: 'The database restarts',
+    name: 'database', title: 'The database restarts', real: 'database_down',
     async prepare({ pods }, limit) {
       const copies = pods.filter((each) => isApp(each) && isReady(each));
       const [pod] = copies;
       const before = await until(limit, 'asking the database when it started', () => { const { started: time, problem } = inApp(limit, pod, ASK_DATABASE); return { done: time, time, text: problem }; });
-      const title = `From the drill ${runId}`;
+      const title = `Stored before ${runId}`; // nothing in the app says that somebody breaks things on purpose
       const { written } = await until(limit, 'writing an incident', () => { const { status, problem, ...answer } = inApp(limit, pod, ASK_GATEWAY, 'POST', `${GATEWAY}/incidents`, title); return { done: status === 201 && Number.isInteger(answer.id), written: { ...answer, title }, text: problem ?? `the answer was ${status}` }; });
       return {
         what: 'The database was restarted through AWS.',
@@ -439,7 +479,7 @@ export function createDrills({
       };
     },
   }, {
-    name: 'node', title: 'A node is ended',
+    name: 'node', title: 'A node is ended', real: 'node_lost',
     async prepare(first, limit) {
       let state = first;
       let node = chooseNode(state);
@@ -531,7 +571,7 @@ export function createDrills({
       base = await until(Math.max(ready, passed() + EVERY), 'nobody measures: the program "load" shows no numbers', () => {
         const asked = passed();
         const line = readLoad(Infinity, load).at(-1);
-        return { done: line, at: line?.at, asked, text: 'its log is empty' };
+        return { done: line, at: line?.at, asked, answered: passed(), text: 'its log is empty' };
       });
       if (passed() + toWait + SETTLE > end) throw new Error('no time: preparing it took too long');
     } catch (error) {
@@ -544,6 +584,9 @@ export function createDrills({
     drill.at = now();
     const from = passed();
     drill.startedAt = from;
+    // The same moment by the clock of the cluster, which incident-ai and Prometheus use too. The line of "load" is at least as old as the answer that
+    // brought it, so this is never later than the failure. It is earlier by at most one step of "load" and the time of that question.
+    drill.began = base.at + from - base.answered;
     log(`${drill.title}: now.`);
     let reason;
     const limit = from + toWait;
@@ -605,11 +648,15 @@ export function createDrills({
       reason = plain(error.message, 600);
     }
     const over = passed();
+    drill.waited = over - from;
+    drill.copy = last.pods.find((pod) => isApp(pod) && isReady(pod))?.metadata.name;
     deadline = over + COUNT;
     try { prepared.clean?.(); } catch { /* it ends by itself after 30 seconds */ }
     const more = drill.proof ? '' : prepared.undo?.() ?? '';
     deadline = over + COUNT; // undo() has set its own
     await count(drill, load, base, over, over + COUNT);
+    const firstFailed = drill.steps.find(({ failed }) => failed > 0);
+    if (firstFailed) drill.firstFailed = base.at + firstFailed.at;
     if (reason) {
       drill.reason = reason + more;
       return;
@@ -655,12 +702,48 @@ export function createDrills({
     return notes;
   }
 
+  // The time that the drills in "rest" could still need after this one. One that certainly has no time any more needs none.
+  function reserveFor({ repair }, rest, end) {
+    let fast = passed();
+    let needed = 0;
+    for (const { name } of rest) {
+      if (fast + NEEDS[name] <= end) needed += (needed === 0 && repair === undefined ? APART : 0) + BETWEEN + NEEDS[name];
+      fast += FASTEST;
+    }
+    return needed;
+  }
+
+  // Only after a failure that really happened. The drills that can still run come first.
+  function record(drill, rest, end) {
+    if (!drill.proof || drill.reason.includes('is being removed')) return;
+    const limit = end - reserveFor(drill, drill.doubt ? [] : rest, end);
+    deadline = limit;
+    explain(drill, drill.copy, limit);
+    const { problems, suggested } = drill.incident;
+    log(`${drill.title}, its incident: ${problems.length === 0 ? `the suggested cause was right: ${suggested}` : problems.join('. ')}.`);
+  }
+
+  // What the AI has done so far. on: which Prometheus says it. A new one, after the loss of its node, does not know what was before.
+  function readUsage(pods) {
+    const on = pods.find((pod) => isIn('prometheus')(pod) && labelOf(pod, 'app.kubernetes.io/name') === 'prometheus')?.metadata.uid;
+    return { on, ...usageOf(readNumbers(ask(passed() + FRESH / 2, ['get', '--raw', `${PROMETHEUS}${encodeURIComponent(QUERY)}`]))) };
+  }
+
+  // What came between the two. undefined: at least one of them is missing, or nobody can compare them.
+  function usageBetween(from, to) {
+    const isKnown = from?.on !== undefined && from.on === to?.on;
+    const grown = (group) => Object.fromEntries(Object.entries(to?.[group] ?? {}).map(([key, value]) => [key, isKnown && value >= from[group][key] ? value - from[group][key] : undefined]));
+    return { calls: grown('calls'), tokens: grown('tokens') };
+  }
+
   async function run() {
     const results = drills.map((each) => ({ ...each, limits: LIMITS[each.name], outcome: 'not run', isRight: false, steps: [] }));
     const problems = [];
     let notes = [];
     let isMarked = false;
     let isThere = false;
+    let usage; // before the first drill
+    let used = usageBetween();
     const say = (error) => problems.push(plain(error.message, 800));
     deadline = UNTIL.first;
     try {
@@ -675,13 +758,14 @@ export function createDrills({
       isMarked = true;
       let { state } = await healthy(UNTIL.first);
       notes = announce(end);
+      try { usage = readUsage(state.pods); } catch { /* the report says that it is missing */ }
       for (const [index, drill] of results.entries()) {
         const before = results[index - 1];
         try {
           deadline = Math.min(end, passed() + HEALTHY_AGAIN);
           stopIfRemoved();
           if (before && (!before.proof || before.doubt)) throw new Error('the failure before it was refused, is not proven or had no clear answer, or nothing was broken');
-          if (before) ({ state } = await healthy(deadline));
+          if (before) state = await settled(before.repair === undefined ? undefined : before.startedAt + before.repair, end);
           if (passed() + NEEDS[drill.name] > end) throw new Error(`no time: it needs up to ${shown(NEEDS[drill.name])}, and the last ${RESERVED / MINUTE} minutes of the hour belong to the removal`);
         } catch (error) {
           for (const each of results.slice(index)) each.reason = plain(error.message, 600);
@@ -689,12 +773,22 @@ export function createDrills({
         }
         await perform(drill, state, end);
         log(`${drill.title}: ${drill.outcome}. ${plain(drill.reason, 900)}`);
+        record(drill, results.slice(index + 1), end);
+      }
+      const asked = Math.max(...results.map(({ incident }) => incident?.askedAt ?? 0));
+      if (asked > 0 && asked + FRESH + FRESH / 2 <= end) {
+        await sleep(Math.max(0, asked + FRESH - passed()));
+        deadline = end;
+        try { used = usageBetween(usage, readUsage(look(passed() + FRESH / 2).pods)); } catch { /* missing */ }
       }
     } catch (error) {
       say(error);
       for (const each of results) each.reason ??= 'nothing was broken, because the run stopped before';
     }
-    if (problems.length === 0) for (const { title, outcome, isRight, reason } of results) if (!isRight) problems.push(`${title}: ${outcome}. ${plain(reason, 800)}`);
+    if (problems.length === 0) for (const { title, outcome, isRight, reason, incident } of results) {
+      if (!isRight) problems.push(`${title}: ${outcome}. ${plain(reason, 800)}`);
+      for (const problem of incident?.problems ?? []) problems.push(`${title}, its incident: ${problem}`);
+    }
     deadline = passed() + LONGEST_QUESTION;
     if (isMarked) {
       try {
@@ -704,7 +798,7 @@ export function createDrills({
       }
     }
     try {
-      write(drillReport({ drills: results, problems, notes, took: passed() }));
+      write(drillReport({ drills: results, problems, notes, used, took: passed() }));
     } catch (error) {
       say(new Error(`no report: ${error.message}`));
     }

@@ -1,5 +1,5 @@
 # Start this by hand, on main, while an environment exists and after the job "releases" of "up" is over. It breaks things on purpose: a copy of the
-# app, the database and a node. It never creates or removes the environment. README.md says how to read its report.
+# app, the database and a node. After each, incident-ai suggests the cause, with 2 calls to the AI. It never creates or removes the environment. README.md says how to read its report.
 # The work is in environment-job.yml. Why two files: see check-foundation.yml.
 name: drills
 on:

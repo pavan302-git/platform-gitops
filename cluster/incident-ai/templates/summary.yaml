@@ -21,6 +21,7 @@ spec:
                 labels: { app.kubernetes.io/name: ask }
               spec:
                 restartPolicy: Never
+                automountServiceAccountToken: false
                 {{- include "pod.security" . | nindent 16 }}
                 volumes:
                   - name: programs

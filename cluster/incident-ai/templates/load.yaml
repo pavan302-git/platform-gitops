@@ -14,6 +14,7 @@ spec:
     metadata:
       labels: { app.kubernetes.io/name: load }
     spec:
+      automountServiceAccountToken: false
       {{- include "pod.security" . | nindent 6 }}
       volumes:
         - name: programs

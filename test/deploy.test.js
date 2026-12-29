@@ -344,11 +344,11 @@ test('a tunnel that never works makes deploy red, with what kubectl said last, a
   assert.equal(failing.world.open, 0);
 });
 
-// A gateway like ours: only /incidents and /summaries, it tidies up paths, and it adds the address of the client. Behind it, an app like ours.
+// A gateway like ours: only /incidents, /summaries and /investigations, it tidies up paths, and it adds the address of the client. Behind it, an app like ours.
 // tidy: false for no path, or a function that says for which. stored: what the app makes of a new incident.
 // trusts: which entry of X-Forwarded-For the app takes. Changes make it wrong on purpose.
 async function withGateway(changes, use) {
-  const { limit = 10, trusts = (list) => list.at(-1), isOpen = (path) => /^\/incidents(\/|$)/.test(path), before = {}, tidy: tidies = true, summaries, created = 201, stored = (incident) => incident } = changes;
+  const { limit = 10, trusts = (list) => list.at(-1), isOpen = (path) => /^\/incidents(\/|$)/.test(path), before = {}, tidy: tidies = true, summaries, investigations, created = 201, stored = (incident) => incident } = changes;
   const counts = { ...before };
   const incidents = [];
   const server = createServer(async (incoming, answer) => {
@@ -356,6 +356,7 @@ async function withGateway(changes, use) {
     const tidy = typeof tidies === 'function' ? tidies(incoming.url) : tidies;
     const path = tidy ? new URL(incoming.url.replaceAll('\\', '/'), 'http://x').pathname : incoming.url;
     if (path === '/summaries') return summaries ? say(...summaries) : say(404, '{"error":"not_found"}');
+    if (path === '/investigations') return investigations ? say(...investigations) : say(404, '{"error":"not_found"}');
     if (!isOpen(path)) return say(404);
     if (/metrics|ready|health/.test(path)) return say(tidy ? 404 : 200, 'inner page');
     const client = trusts([...(incoming.headers['x-forwarded-for']?.split(', ') ?? []), '127.0.0.1']);
@@ -398,6 +399,7 @@ test('the test through the gateway passes with a right gateway, and fails with e
     ['also what is below /notes', { isOpen: (path) => /^\/(notes\/|incidents(\/|$))/.test(path) }, /\/notes\/1 gives 429 .*, not the 404 of the gateway/],
     ['no way to incident-ai', { summaries: [404] }, /the summary of an incident that does not exist gives 404 , not the 404 of incident-ai/],
     ['incident-ai without notes-api', { summaries: [503, '{"error":"incidents_unavailable"}'] }, /the summary of an incident that does not exist gives 503/],
+    ['no way to the investigator', { investigations: [404] }, /the investigation of an incident that does not exist gives 404 , not the 404 of incident-ai/],
     ['incidents cannot be created', { created: 503 }, /creating an incident gives 503/],
     ['the incident is gone', { stored: () => undefined }, /reading the incident gives 404/],
     ['the incident has another title', { stored: (incident) => ({ ...incident, title: 'x' }) }, /reading the incident gives 200 .*, not what was created/],

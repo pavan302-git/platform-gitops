@@ -1,6 +1,5 @@
-{{- /* What all containers here have in common. */ -}}
+{{- /* What all containers here have in common. Each pod says for itself whether it gets the token for Kubernetes: only the service does. */ -}}
 {{- define "pod.security" -}}
-automountServiceAccountToken: false # none of them talks to Kubernetes. The role in AWS comes with a token of its own
 securityContext:
   runAsNonRoot: true
   runAsUser: 1000
