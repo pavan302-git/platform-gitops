@@ -1,0 +1,91 @@
+# The service, 2 copies. A new version starts completely beside the old one. One real summary decides about it: see summary.yaml. Only if that
+# works, all requests go to the new version at once. The old one stays for 60 more seconds, as a way back.
+# At the very first installation there is no old version, and Argo Rollouts asks nothing. scripts/blue-green.js asks that one through the gateway.
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: incident-ai
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  # A new version that does not get ready counts as bad.
+  progressDeadlineSeconds: 120
+  progressDeadlineAbort: true
+  strategy:
+    blueGreen:
+      activeService: incident-ai
+      previewService: incident-ai-preview
+      autoPromotionEnabled: true
+      prePromotionAnalysis:
+        templates:
+          - templateName: one-summary
+      scaleDownDelaySeconds: 60
+      abortScaleDownDelaySeconds: 30 # a bad version stays that long, so that its last numbers arrive in Prometheus
+  selector:
+    matchLabels: { app.kubernetes.io/name: incident-ai }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: incident-ai }
+      {{- with .Values.release }}
+      annotations: { release: {{ . | quote }} }
+      {{- end }}
+    spec:
+      # Only this account gets the role that may ask the AI: see environment/main.tf.
+      serviceAccountName: incident-ai
+      # It serves 5 more seconds after the signal to stop, and then has 15 for a summary that still runs.
+      terminationGracePeriodSeconds: 25
+      topologySpreadConstraints: # the copies on different nodes, if there is room
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/name: incident-ai }
+          matchLabelKeys: [rollouts-pod-template-hash] # only copies of the same version count
+      {{- include "pod.security" . | nindent 6 }}
+      containers:
+        - name: incident-ai
+          image: {{ include "image" (dict "values" .Values "name" "version") }}
+          {{- include "container.security" . | nindent 10 }}
+          env:
+            - { name: AI, value: bedrock }
+            - { name: AI_MODEL, value: {{ .Values.model | quote }} }
+            - { name: AWS_REGION, value: us-east-2 }
+            - { name: INCIDENTS_URL, value: "http://gateway.envoy-gateway-system" }
+          ports:
+            - { name: http, containerPort: 3001 }
+          readinessProbe: # says nothing about the AI
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 2
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 192Mi }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: incident-ai
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+automountServiceAccountToken: false
+{{- /* The first one gets the requests of clients. The second one always leads to the newest version. Argo Rollouts adds to each which copies it means. */ -}}
+{{- range list "incident-ai" "incident-ai-preview" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ . }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  type: ClusterIP
+  selector: { app.kubernetes.io/name: incident-ai }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+{{- end }}

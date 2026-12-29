@@ -12,8 +12,11 @@ import { CHARTS, folder, render, runLocked } from './charts.js';
 
 // Made-up values for what scripts/deploy.js fills in.
 export const SETTINGS = { registry: 'REGISTRY/notes-api', databaseHost: 'DATABASE', databaseSecret: 'rds!db-SECRET' };
-const NEEDS_SETTINGS = ['applications', 'notes-api'];
-const BY_ARGO_CD = ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api'];
+// Also with the program that only the job "blue-green" installs, so that the rules and the sum of the memory know it.
+export const settingsFor = (chart) => ({ applications: SETTINGS, 'notes-api': SETTINGS, 'incident-ai': { registry: 'REGISTRY/incident-ai', load: 'on' } })[chart] ?? {};
+const OURS = ['notes-api', 'incident-ai'];
+const BY_ARGO_CD = ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', ...OURS];
+export const MODEL = 'amazon.nova-lite-v1:0'; // the only one that the role in aws/foundation.yaml allows
 const REPOSITORY = 'https://github.com/pavan302-git/platform-gitops.git';
 const WAVE = 'argocd.argoproj.io/sync-wave';
 // What a node of the type t3.medium has for pods, in MiB: 4096, of which the machine shows about 3900, minus what EKS keeps for
@@ -33,7 +36,8 @@ export function read(text) {
 
 const groupOf = ({ apiVersion }) => (apiVersion.includes('/') ? apiVersion.split('/')[0] : '');
 const nameOf = ({ kind, metadata }) => `${kind} ${metadata.name}`;
-const podOf = ({ kind, spec }) => (kind === 'Pod' ? spec : kind === 'CronJob' ? spec.jobTemplate.spec.template.spec : spec?.template?.spec);
+const podOf = ({ kind, spec }) => (kind === 'Pod' ? spec : kind === 'CronJob' ? spec.jobTemplate.spec.template.spec
+  : kind === 'AnalysisTemplate' ? spec.metrics.find(({ provider }) => provider.job)?.provider.job.spec.template.spec : spec?.template?.spec);
 const containersOf = (object) => [...(podOf(object)?.initContainers ?? []), ...(podOf(object)?.containers ?? [])];
 const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
 // The same order on every computer, whatever its language.
@@ -90,7 +94,7 @@ const RULES = {
 
   'every image is fixed: those of others by digest, ours by commit'(charts) {
     return everything(charts).flatMap(({ chart, object }) => containersOf(object).filter(({ image }) =>
-      !(chart === 'notes-api' ? /^REGISTRY\/notes-api:[0-9a-f]{40}$/ : /^[a-z0-9./-]+:[\w.-]+@sha256:[0-9a-f]{64}$/).test(image))
+      !(OURS.includes(chart) ? new RegExp(`^REGISTRY/${chart}:[0-9a-f]{40}$`) : /^[a-z0-9./-]+:[\w.-]+@sha256:[0-9a-f]{64}$/).test(image))
       .map(({ image }) => `${chart}: ${nameOf(object)} uses ${image}`));
   },
 
@@ -117,12 +121,12 @@ const RULES = {
         const say = (what) => problems.push(`${chart}: ${nameOf(object)}, ${container.name}: ${what}`);
         const { requests, limits } = container.resources ?? {};
         if (!(mebibytes(limits?.memory) > 0) || !(mebibytes(requests?.memory) > 0) || !requests?.cpu) say('has no limit or request');
-        if (chart !== 'notes-api') continue;
+        if (!OURS.includes(chart)) continue;
         if (!limits?.cpu) say('has no limit for the processor');
         const { runAsNonRoot, runAsUser, seccompProfile } = pod.securityContext ?? {};
         if (runAsNonRoot !== true || runAsUser !== 1000 || seccompProfile?.type !== 'RuntimeDefault') say('can run as root');
         if (!same(container.securityContext, { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] } })) say('has too many rights');
-        if (pod.automountServiceAccountToken !== false || pod.hostNetwork || pod.hostPID || pod.hostIPC || pod.volumes.some(({ hostPath }) => hostPath)) say('can reach Kubernetes or the node');
+        if (pod.automountServiceAccountToken !== false || pod.hostNetwork || pod.hostPID || pod.hostIPC || pod.volumes?.some(({ hostPath }) => hostPath)) say('can reach Kubernetes or the node');
       }
     }
     return problems;
@@ -158,11 +162,11 @@ const RULES = {
     return problems;
   },
 
-  // Only the job "releases" does that, and only in the running cluster. In git it would be a bad release for everybody.
+  // Only the jobs "releases" and "blue-green" do that, and only in the running cluster. In git it would be a bad release for everybody.
   'git contains no wrong setting for the database, and no name of a release'(charts) {
     return everything(charts).filter(({ object }) => containersOf(object).some(({ env = [] }) => env.some(({ name }) => name === 'PGOPTIONS'))
       || object.spec?.template?.metadata?.annotations?.release !== undefined
-      || ['version', 'release', 'databaseOptions'].some((key) => object.spec?.source?.helm?.valuesObject?.[key] !== undefined))
+      || ['version', 'release', 'databaseOptions', 'model'].some((key) => object.spec?.source?.helm?.valuesObject?.[key] !== undefined))
       .map(({ chart, object }) => `${chart}: ${nameOf(object)} has a setting that belongs only into a running cluster`);
   },
 
@@ -195,16 +199,16 @@ const RULES = {
       && same(volumeMounts, [{ name: 'load', mountPath: '/load', readOnly: true }]) ? [] : ['notes-api: the load program has other settings'];
   },
 
-  'Prometheus sees only the pods of the app, and keeps its data on the node'({ prometheus: objects }) {
+  'Prometheus sees only the pods of the two services, and keeps its data on the node'({ prometheus: objects }) {
     const find = (kind) => objects.filter((each) => each.kind === kind);
     const roles = [...find('Role'), ...find('RoleBinding')];
     const [{ data = {} } = {}] = find('ConfigMap');
-    const [job, ...others] = read(data['prometheus.yml'] ?? '')[0]?.scrape_configs ?? [];
+    const jobs = read(data['prometheus.yml'] ?? '')[0]?.scrape_configs ?? [];
     return [
-      [roles.length === 2 && roles.every(({ metadata }) => metadata.namespace === 'notes-api') && find('ClusterRole').length + find('ClusterRoleBinding').length === 0
-        && same(find('Role')[0].rules, [{ apiGroups: [''], resources: ['pods'], verbs: ['get', 'list', 'watch'] }])
-        && same(find('RoleBinding')[0].subjects, [{ kind: 'ServiceAccount', name: 'prometheus', namespace: 'prometheus' }]), 'it has other rights than to list the pods of the app'],
-      [others.length === 0 && same(job?.kubernetes_sd_configs, [{ role: 'pod', namespaces: { names: ['notes-api'] } }]), 'it collects from somewhere else'],
+      [same(roles.map(({ kind, metadata }) => `${kind} ${metadata.namespace}`), ['Role notes-api', 'Role incident-ai', 'RoleBinding notes-api', 'RoleBinding incident-ai']) && find('ClusterRole').length + find('ClusterRoleBinding').length === 0
+        && find('Role').every(({ rules }) => same(rules, [{ apiGroups: [''], resources: ['pods'], verbs: ['get', 'list', 'watch'] }]))
+        && find('RoleBinding').every(({ subjects }) => same(subjects, [{ kind: 'ServiceAccount', name: 'prometheus', namespace: 'prometheus' }])), 'it has other rights than to list the pods of the services'],
+      [same(jobs.map((job) => [job.job_name, job.kubernetes_sd_configs]), OURS.map((name) => [name, [{ role: 'pod', namespaces: { names: [name] } }]])), 'it collects from somewhere else'],
       [find('Deployment').length === 1 && find('Deployment')[0].spec.template.spec.volumes.every(({ configMap, emptyDir }) => configMap || emptyDir), 'it keeps its data somewhere else'],
       // Kubernetes counts the data and the logs together, and removes the pod above the limit. Then a release has no answers.
       [find('Deployment').every(({ spec: { template: { spec: { containers, volumes } } } }) => mebibytes(containers[0].resources?.limits?.['ephemeral-storage'])
@@ -256,27 +260,96 @@ const RULES = {
   },
 
   // The exact text, because more would be dangerous. With "passive", the 5xx of a bad new version would take it away from Prometheus.
-  // With another reason to repeat a request, an incident could be stored twice.
-  'the gateway leaves out a copy that does not answer, and nothing else'({ 'notes-api': objects }) {
-    const policies = objects.filter(({ kind }) => kind === 'BackendTrafficPolicy');
-    return policies.length === 1 && same(policies[0].spec, {
-      targetRefs: [{ group: 'gateway.networking.k8s.io', kind: 'HTTPRoute', name: 'notes-api' }],
+  // With another reason to repeat a request, an incident could be stored twice, or a summary paid twice.
+  'the gateway leaves out a copy that does not answer, and nothing else'(charts) {
+    const policies = everything(charts).filter(({ object }) => object.kind === 'BackendTrafficPolicy');
+    const isRight = (name) => same(policies.filter(({ chart }) => chart === name).map(({ object }) => object.spec), [{
+      targetRefs: [{ group: 'gateway.networking.k8s.io', kind: 'HTTPRoute', name }],
       timeout: { tcp: { connectTimeout: '1s' } },
       retry: { numRetries: 2, retryOn: { triggers: ['connect-failure'] } },
       healthCheck: {
         panicThreshold: 30,
-        active: { type: 'HTTP', http: { path: '/ready', hostname: 'notes-api' }, interval: '2s', timeout: '1s', unhealthyThreshold: 2, healthyThreshold: 1 },
+        active: { type: 'HTTP', http: { path: '/ready', hostname: name }, interval: '2s', timeout: '1s', unhealthyThreshold: 2, healthyThreshold: 1 },
       },
-    }) ? [] : ['notes-api: the gateway treats the copies of the app in another way'];
+    }]);
+    return OURS.filter((name) => policies.length !== OURS.length || !isRight(name)).map((name) => `${name}: the gateway treats the copies of the app in another way`);
   },
 
-  'the gateway only passes on /incidents, with one rule'(charts) {
+  'the gateway passes on /incidents and /summaries, each with one route and one rule, and nobody else can add a route'(charts) {
     const routes = everything(charts).filter(({ object }) => /Route$|^ListenerSet$/.test(object.kind));
     const rules = [{
       matches: [{ path: { type: 'PathPrefix', value: '/incidents' } }],
       backendRefs: [['notes-api', 100], ['notes-api-canary', 0]].map(([name, weight]) => ({ group: '', kind: 'Service', name, port: 80, weight })),
     }];
-    return routes.length === 1 && routes[0].object.kind === 'HTTPRoute' && same(routes[0].object.spec.rules, rules) ? [] : ['notes-api: there must be exactly one route, with one rule for only /incidents'];
+    const summaries = [{
+      matches: [{ path: { type: 'Exact', value: '/summaries' } }],
+      timeouts: { request: '20s' }, // a summary can take 14. Without this, Envoy stops after 15
+      backendRefs: [{ group: '', kind: 'Service', name: 'incident-ai', namespace: 'incident-ai', port: 80, weight: 100 }],
+    }];
+    const isRight = (chart, expected) => {
+      const found = routes.filter((each) => each.chart === chart).map(({ object }) => object);
+      return found.length === 1 && found[0].kind === 'HTTPRoute' && found[0].metadata.name === chart && same(found[0].spec.rules, expected);
+    };
+    const gateway = charts['notes-api'].find(({ kind }) => kind === 'Gateway');
+    // Without a permission, no route can reach a service in another namespace. This one is for exactly one.
+    const grants = everything(charts).filter(({ object }) => object.kind === 'ReferenceGrant');
+    return [
+      [routes.length === 2 && isRight('notes-api', rules), 'notes-api: there must be exactly one route, with one rule for only /incidents'],
+      [routes.length === 2 && isRight('incident-ai', summaries), 'incident-ai: there must be exactly one route, with one rule for only /summaries'],
+      [gateway?.spec.listeners.every(({ allowedRoutes }) => same(allowedRoutes, { namespaces: { from: 'Same' } })), 'notes-api: routes of other namespaces could use the gateway'],
+      [grants.length === 1 && grants[0].chart === 'incident-ai' && grants[0].object.metadata.namespace === undefined && same(grants[0].object.spec, {
+        from: [{ group: 'gateway.networking.k8s.io', kind: 'HTTPRoute', namespace: 'notes-api' }], to: [{ group: '', kind: 'Service', name: 'incident-ai' }],
+      }), 'incident-ai: routes could reach more than this one service'],
+    ].filter(([isGood]) => !isGood).map(([, what]) => what);
+  },
+
+  'incident-ai asks the real AI, and only the model that its role allows'({ 'incident-ai': objects }) {
+    const pod = objects.find(({ kind }) => kind === 'Rollout')?.spec.template.spec;
+    const { env = [] } = pod?.containers[0] ?? {};
+    const valueOf = (name) => env.find((each) => each.name === name)?.value;
+    const accounts = objects.filter((object) => podOf(object)?.serviceAccountName).map(nameOf);
+    return [
+      [valueOf('AI') === 'bedrock', `AI is ${valueOf('AI')}: only "bedrock" is the real one`],
+      // Such a model may answer from another region, which would leave the region that was decided on. The role refuses it too.
+      [!/^(us|eu|apac|global)\./.test(valueOf('AI_MODEL')), `the model ${valueOf('AI_MODEL')} may answer from other regions`],
+      [valueOf('AI_MODEL') === MODEL, `the model is not ${MODEL}`],
+      [same(env, [{ name: 'AI', value: 'bedrock' }, { name: 'AI_MODEL', value: valueOf('AI_MODEL') }, { name: 'AWS_REGION', value: 'us-east-2' },
+        { name: 'INCIDENTS_URL', value: 'http://gateway.envoy-gateway-system' }]), 'the settings of the service are wrong'],
+      [same(accounts, ['Rollout incident-ai']) && pod.serviceAccountName === 'incident-ai', 'not only the service uses the account that may ask the AI'],
+      // It serves 5 seconds after the signal to stop, and then waits up to 15 for a summary that still runs.
+      [pod?.terminationGracePeriodSeconds >= 25, 'a stop could cut off a summary'],
+    ].filter(([isRight]) => !isRight).map(([, what]) => `incident-ai: ${what}`);
+  },
+
+  'a new version of incident-ai gets no request before it has written one summary'({ 'incident-ai': objects }) {
+    const find = (kind, name) => objects.find((each) => each.kind === kind && each.metadata.name === name);
+    const { spec: { replicas, progressDeadlineSeconds, progressDeadlineAbort, strategy, template } = {} } = find('Rollout', 'incident-ai') ?? {};
+    const metrics = find('AnalysisTemplate', 'one-summary')?.spec.metrics ?? [];
+    const [{ count, failureLimit, consecutiveErrorLimit, provider } = {}] = metrics;
+    const { backoffLimit, activeDeadlineSeconds, template: job } = provider?.job?.spec ?? {};
+    const [{ command, env, image } = {}] = job?.spec.containers ?? [];
+    const [spread, ...others] = template?.spec.topologySpreadConstraints ?? [];
+    const load = find('Deployment', 'load')?.spec;
+    const [order, ...rest] = [
+      [['ServiceAccount', 'incident-ai'], ['Service', 'incident-ai'], ['Service', 'incident-ai-preview'], ['AnalysisTemplate', 'one-summary'], ['ConfigMap', 'programs'], ['ReferenceGrant', 'incident-ai']],
+      [['HTTPRoute', 'incident-ai'], ['BackendTrafficPolicy', 'incident-ai']], [['Rollout', 'incident-ai']],
+    ].map((step, wave) => step.every(([kind, name]) => find(kind, name)?.metadata.annotations?.[WAVE] === String(wave)));
+    return [
+      [same(strategy, { blueGreen: {
+        activeService: 'incident-ai', previewService: 'incident-ai-preview', autoPromotionEnabled: true,
+        prePromotionAnalysis: { templates: [{ templateName: 'one-summary' }] }, scaleDownDelaySeconds: 60, abortScaleDownDelaySeconds: 30,
+      } }), 'the steps of a release are different'],
+      [replicas === 2 && progressDeadlineAbort === true && progressDeadlineSeconds <= 120, 'a version that never gets ready would not be stopped'],
+      // Each try can cost an AI call.
+      [metrics.length === 1 && count === 1 && failureLimit === 0 && consecutiveErrorLimit <= 2 && backoffLimit === 0 && activeDeadlineSeconds <= 60 && job.spec.restartPolicy === 'Never'
+        && same(command, ['node', '/programs/ask.mjs']) && same(env, [{ name: 'TARGET', value: 'http://incident-ai-preview' }])
+        && image === template?.spec.containers[0].image, 'the question for a summary is missing, or could be asked more than once'],
+      [order && rest.every(Boolean) && objects.length === 10, 'something is missing, has no place in the order or comes too early'],
+      [others.length === 0 && spread?.topologyKey === 'kubernetes.io/hostname' && spread.whenUnsatisfiable === 'ScheduleAnyway'
+        && same(spread.matchLabelKeys, ['rollouts-pod-template-hash']), 'the copies of one version are not spread over the nodes'],
+      [load?.replicas === 1 && same(load.template.spec.containers[0].command, ['node', '/programs/load.mjs'])
+        && same(load.template.spec.containers[0].env, [{ name: 'TARGET', value: 'http://gateway.envoy-gateway-system' }]), 'the load program has other settings'],
+    ].filter(([isRight]) => !isRight).map(([, what]) => `incident-ai: ${what}`);
   },
 
   'Argo CD may install exactly what our charts contain, from main of this repository'(charts) {
@@ -308,10 +381,10 @@ const RULES = {
       const [release, namespace] = CHARTS[name] ?? [];
       const right = release === name && project === 'notes-api' && same(source, { repoURL: REPOSITORY, targetRevision: 'main', path: `cluster/${name}` })
         && same(destination, { server, namespace })
-        && same(helm, name === 'notes-api' ? { valueFiles: ['values.yaml', 'version.yaml'], valuesObject: { databaseHost: 'DATABASE', databaseSecret: 'rds!db-SECRET', registry: 'REGISTRY/notes-api' } } : undefined)
+        && same(helm, OURS.includes(name) ? { valueFiles: ['values.yaml', 'version.yaml'], valuesObject: name === 'notes-api' ? { databaseHost: 'DATABASE', databaseSecret: 'rds!db-SECRET', registry: 'REGISTRY/notes-api' } : { registry: 'REGISTRY/incident-ai' } } : undefined)
         && same(syncPolicy.automated, { prune: true, selfHeal: false }) && syncPolicy.retry.limit <= 3
-        && same(ignoreDifferences, name === 'notes-api' ? ignored : undefined)
-        && same(syncPolicy.syncOptions, ['ServerSideApply=true', ...(name === 'notes-api' ? ['RespectIgnoreDifferences=true'] : [])]);
+        && same(ignoreDifferences, OURS.includes(name) ? ignored : undefined)
+        && same(syncPolicy.syncOptions, ['ServerSideApply=true', ...(OURS.includes(name) ? ['RespectIgnoreDifferences=true'] : [])]);
       if (!right) problems.push(`applications: ${name} installs something else`);
     }
     if (applications.length + 1 !== charts.applications.length) problems.push('applications: there is something else');
@@ -350,10 +423,10 @@ const RULES = {
 };
 
 // The most that can run at the same time: every limit is used, and every job and one more copy of a new version run too.
-// At the end of a release, all copies of both versions of the app run for half a minute.
+// At the end of a release, all copies of both versions run for a short time. Both services are counted like that, also if they never release together.
 export function room(charts) {
   const found = everything(charts).filter(({ object }) => podOf(object)).map(({ object: { kind, spec }, object }) => ({
-    copies: kind === 'Job' ? 1 : (spec.replicas ?? 1) * (kind === 'Rollout' ? 2 : 1) + (kind === 'Deployment' && spec.replicas > 1 ? 1 : 0),
+    copies: ['Job', 'AnalysisTemplate'].includes(kind) ? 1 : (spec.replicas ?? 1) * (kind === 'Rollout' ? 2 : 1) + (kind === 'Deployment' && spec.replicas > 1 ? 1 : 0),
     // Containers that start one after the other share the room with those that stay.
     memory: Math.max(...(podOf(object).initContainers ?? []).map(({ resources }) => mebibytes(resources?.limits?.memory)),
       podOf(object).containers.reduce((sum, { resources }) => sum + mebibytes(resources?.limits?.memory), 0)),
@@ -420,7 +493,7 @@ function checkForms(charts) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const charts = Object.fromEntries(Object.keys(CHARTS).map((chart) => [chart, read(render(chart, NEEDS_SETTINGS.includes(chart) ? SETTINGS : {}))]));
+  const charts = Object.fromEntries(Object.keys(CHARTS).map((chart) => [chart, read(render(chart, settingsFor(chart)))]));
   const problems = [...checkForms(charts), ...problemsIn(charts)];
   for (const problem of problems) console.error(problem);
   if (problems.length > 0) process.exit(1);

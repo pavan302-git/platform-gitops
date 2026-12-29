@@ -1,4 +1,4 @@
-// Installs everything in cluster/ in the new cluster, and tests notes-api through the gateway. Only the workflows run it:
+// Installs everything in cluster/ in the new cluster, and tests notes-api and incident-ai through the gateway. Only the workflows run it:
 // node scripts/deploy.js deploy|check
 // It never removes anything: if it fails, the environment stays until its hour is over, so that a human can look at it.
 // Trying again means "down" and then "up": GitHub cannot repeat one job while "wait" still runs, and after it "remove" has removed everything.
@@ -14,10 +14,11 @@ import { read } from './check-charts.js';
 import { imageOf, render } from './charts.js';
 import { createAws } from './check-foundation.js';
 import { namesToHide } from './environment.js';
-import { checkImage, readBefore, readVersion } from './version.js';
+import { checkImages, readBefore, readIncidentAi, readVersion } from './version.js';
 
 const MINUTE = 60_000;
 const NAME = 'notes-api'; // of the cluster, the database, the registry and the application
+const AI = 'incident-ai'; // the service beside it: its registry, namespace and application
 // When each part must be over, counted from the start of this script. GitHub stops the job after 20 minutes.
 // The end, if every part uses all its time: app 15:00, gateway 0:45, tunnel and test 1:00, closing the tunnel 0:30, diagnosis 0:45. Together 18:00.
 export const UNTIL = {
@@ -27,8 +28,8 @@ const LONGEST_COMMAND = 90_000;
 const TOKEN_AGE = 10 * MINUTE; // AWS accepts it for 14 minutes
 const LIMIT = 300; // requests of one client in 60 seconds: RATE_LIMIT_MAX in cluster/notes-api/templates/app.yaml
 const PORT = 18080;
-const APPLICATIONS = ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', NAME];
-const PLACES = ['argocd', 'external-secrets', 'envoy-gateway-system', 'argo-rollouts', 'prometheus', NAME];
+const APPLICATIONS = ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', NAME, AI];
+const PLACES = ['argocd', 'external-secrets', 'envoy-gateway-system', 'argo-rollouts', 'prometheus', NAME, AI];
 
 // GitHub hides a private value only where it appears as a whole. So it must go before a text is cut. Kubernetes cuts long messages
 // too, so a beginning of the account number at the very end goes as well. Dots can follow it. That only works at the end: clean every message
@@ -153,14 +154,14 @@ export function createKubectl(aws, { run = spawnSync, start = spawn, clock = () 
 }
 
 // One request to the gateway. The path is sent exactly as it is here: fetch would tidy it up first.
-export function ask(method, path, { headers = {}, body, port = PORT } = {}) {
+export function ask(method, path, { headers = {}, body, port = PORT, timeout = 10_000 } = {}) {
   return new Promise((resolve, reject) => {
-    const outgoing = request({ host: '127.0.0.1', port, method, path, agent: false, timeout: 10_000, headers: { ...(body && { 'content-type': 'application/json' }), ...headers } }, (answer) => {
+    const outgoing = request({ host: '127.0.0.1', port, method, path, agent: false, timeout, headers: { ...(body && { 'content-type': 'application/json' }), ...headers } }, (answer) => {
       let text = '';
       answer.setEncoding('utf8').on('data', (part) => { text += part; }).on('error', reject)
         .on('end', () => resolve({ status: answer.statusCode, headers: answer.headers, text }));
     });
-    outgoing.on('timeout', () => outgoing.destroy(new Error('no answer in 10 seconds'))).on('error', reject).end(body);
+    outgoing.on('timeout', () => outgoing.destroy(new Error(`no answer in ${timeout / 1000} seconds`))).on('error', reject).end(body);
   });
 }
 
@@ -254,7 +255,7 @@ export async function testGateway(send, { limit = 10, sleep = pause, now = () =>
   }
 
   // Envoy itself answers 404 with an empty body. The app always answers with text.
-  for (const other of ['/metrics', '/ready', '/health', '/', '/notes', '/notes/1', '/incidentsx']) {
+  for (const other of ['/metrics', '/ready', '/health', '/', '/notes', '/notes/1', '/incidentsx', '/summariesx', '/summaries/1']) {
     const answer = await send('GET', other);
     expect(answer.status === 404 && answer.text === '', `${other} gives ${shown(answer)}, not the 404 of the gateway`);
   }
@@ -262,6 +263,10 @@ export async function testGateway(send, { limit = 10, sleep = pause, now = () =>
     const answer = await send('GET', `/incidents${rest}`);
     expect(answer.status >= 300 && answer.status < 500, `/incidents${rest} gives ${shown(answer)}, so it leads around the limits of the gateway`);
   }
+
+  // incident-ai, and that it reaches notes-api. This incident does not exist, so it does not ask the AI: the job "blue-green" does that.
+  const none = await send('POST', '/summaries', { body: '{"incidentId":2147483647}' });
+  expect(none.status === 404 && none.text === '{"error":"not_found"}', `the summary of an incident that does not exist gives ${shown(none)}, not the 404 of incident-ai`);
 }
 
 // What Argo CD says about one application. done: green. broken: it has given up, so waiting makes no sense.
@@ -295,7 +300,12 @@ export function readSettings(aws, account) {
   return { registry: `${account}.dkr.ecr.us-east-2.amazonaws.com/${NAME}`, databaseHost, databaseSecret };
 }
 
+// The registry of incident-ai is beside the one of notes-api.
+export const aiRegistry = ({ registry }) => registry.replace(/[^/]+$/, AI);
+
 // How many percent of the requests the new version gets. Not 0 means that a release runs.
+// routes: of the namespace of notes-api, where that of incident-ai is too.
+export const routeOf = (routes) => routes.find(({ metadata }) => metadata.name === NAME);
 export const weightOf = (route) => route?.spec?.rules?.[0]?.backendRefs?.find(({ name }) => name === `${NAME}-canary`)?.weight;
 
 const gatewayState = ([gateway]) => {
@@ -303,22 +313,23 @@ const gatewayState = ([gateway]) => {
   return { done: programmed?.status === 'True', text: `the gateway is not ready. ${safe(programmed?.message)}`.trim() };
 };
 
-// What is not healthy, or [] if everything is. pods: the copies of the app. verify-environment and the drills mean the same by it.
-export function problemsOfApp({ applications, pods, gateways, routes }) {
+// What is not healthy, or [] if everything is. pods: the copies of the two services. verify-environment and the drills mean the same by it.
+// without: applications that do not count. Only the drills use it, for incident-ai after a release that was stopped.
+export function problemsOfApp({ applications, pods, gateways, routes, without = [] }) {
   const gateway = gatewayState(gateways);
-  const weight = weightOf(routes[0]);
-  const ready = pods.filter((pod) => conditionOf(pod, 'Ready')?.status === 'True').length;
+  const weight = weightOf(routeOf(routes));
+  const ready = (namespace) => pods.filter((pod) => pod.metadata.namespace === namespace && conditionOf(pod, 'Ready')?.status === 'True').length;
   return [
-    ...APPLICATIONS.map((name) => ({ name, ...stateOf(applications.find(({ metadata }) => metadata.name === name)) }))
+    ...APPLICATIONS.filter((name) => !without.includes(name)).map((name) => ({ name, ...stateOf(applications.find(({ metadata }) => metadata.name === name)) }))
       .filter(({ done }) => !done).map(({ name, text }) => `${name} is ${text}`),
-    ...(ready >= 2 ? [] : [`${ready} copies of notes-api are ready, not 2`]),
+    ...[NAME, AI].filter((name) => ready(name) < 2).map((name) => `${ready(name)} copies of ${name} are ready, not 2`),
     ...(gateway.done ? [] : [gateway.text]),
     ...(weight === 0 ? [] : [weight === undefined ? 'could not check: the route has no share for a new version' : `a release runs: the new version gets ${safe(weight)} percent of the requests`]),
   ];
 }
 
 export function createDeploy({
-  account, aws, kubectl, renderChart = render, send = ask, test = (each) => testGateway(each, { limit: LIMIT }), version = readVersion, before = readBefore,
+  account, aws, kubectl, renderChart = render, send = ask, test = (each) => testGateway(each, { limit: LIMIT }), version = readVersion, before = readBefore, incidentAi = readIncidentAi,
   sleep = pause, clock = () => performance.now(), log = console.log,
 }) {
   const list = (timeout, kinds, ...more) => JSON.parse(kubectl(['get', kinds, '--output', 'json', ...more], { timeout })).items;
@@ -355,6 +366,7 @@ export function createDeploy({
     };
   });
 
+  const copiesOf = (timeout, name) => list(timeout, 'pods', '--namespace', name, '--selector', `app.kubernetes.io/name=${name}`);
   const listGateways = (timeout) => list(timeout, 'gateways.gateway.networking.k8s.io', '--namespace', NAME);
 
   // For the log, after a failure. Every part for itself, because a cluster with problems can refuse one of them.
@@ -395,9 +407,9 @@ export function createDeploy({
   }
 
   async function install() {
-    // The job "releases" comes after this one, and needs the newer version. If its image is missing, a human must correct that first.
+    // The jobs "releases" and "blue-green" come after this one, and need the newer versions. If an image is missing, a human must correct that first.
     const tag = before();
-    for (const each of new Set([version(), tag])) checkImage(aws, each);
+    const { before: aiTag } = checkImages(aws, { version, before, incidentAi });
     const settings = readSettings(aws, account);
     await apply(UNTIL.argo, 'the namespaces and the quotas', renderChart('base'));
     await apply(UNTIL.argo, 'Argo CD', renderChart('argo-cd'));
@@ -407,23 +419,29 @@ export function createDeploy({
     });
     log('Argo CD runs.');
 
-    // notes-api needs the kinds and the gateway class of the others. It starts with the version before, which is not what git says.
-    const objects = read(renderChart('applications', { ...settings, version: tag, release: 'first' }));
-    const isApp = ({ kind, metadata }) => kind === 'Application' && metadata.name === NAME;
+    // notes-api needs the kinds and the gateway class of the others, and incident-ai the gateway of notes-api. Both start with the version before,
+    // which is not what git says.
+    const objects = read(renderChart('applications', { ...settings, version: tag, release: 'first', 'incidentAi.version': aiTag, 'incidentAi.release': 'first' }));
+    const isApp = (name) => ({ kind, metadata }) => kind === 'Application' && metadata.name === name;
+    const isService = (each) => [NAME, AI].some((name) => isApp(name)(each));
     const asText = (some) => some.map((each) => JSON.stringify(each)).join('\n---\n');
-    await apply(UNTIL.tools, 'the tools', asText(objects.filter((each) => !isApp(each))));
-    await waitForApplications(UNTIL.tools, APPLICATIONS.filter((name) => name !== NAME));
+    await apply(UNTIL.tools, 'the tools', asText(objects.filter((each) => !isService(each))));
+    await waitForApplications(UNTIL.tools, APPLICATIONS.filter((name) => ![NAME, AI].includes(name)));
     log('External Secrets, Envoy Gateway, Argo Rollouts and Prometheus run.');
 
-    await apply(UNTIL.app, NAME, asText(objects.filter(isApp)));
+    await apply(UNTIL.app, NAME, asText(objects.filter(isApp(NAME))));
+    await waitForApplications(UNTIL.app, APPLICATIONS.filter((name) => name !== AI));
+    await apply(UNTIL.app, AI, asText(objects.filter(isApp(AI))));
     await waitForApplications(UNTIL.app, APPLICATIONS);
     // With a limit of their own: the applications can turn green at the last moment, and one refused question must not make this red.
-    await until(UNTIL.gateway, 'the version', (timeout) => {
-      const running = list(timeout, 'pods', '--namespace', NAME, '--selector', `app.kubernetes.io/name=${NAME}`).map(({ spec }) => spec.containers[0].image);
-      const isOurs = running.includes(`${settings.registry}:${tag}`);
-      return { done: isOurs, broken: !isOurs, text: `another version runs, not ${tag}: something else has changed it since this run started` };
-    });
-    log(`notes-api runs, in the version ${tag}.`);
+    for (const [name, image, chosen] of [[NAME, settings.registry, tag], [AI, aiRegistry(settings), aiTag]]) {
+      await until(UNTIL.gateway, 'the version', (timeout) => {
+        const running = copiesOf(timeout, name).map(({ spec }) => spec.containers[0].image);
+        const isOurs = running.includes(`${image}:${chosen}`);
+        return { done: isOurs, broken: !isOurs, text: `another version runs, not ${chosen}: something else has changed it since this run started` };
+      });
+      log(`${name} runs, in the version ${chosen}.`);
+    }
     await until(UNTIL.gateway, 'the gateway', (timeout) => gatewayState(listGateways(timeout)));
 
     await throughTunnel({ kubectl, send, sleep, clock, limit: UNTIL.test, what: 'the test through the gateway' }, test);
@@ -444,7 +462,7 @@ export function createDeploy({
     await until(clock() + MINUTE, 'the app or the gateway is not ready, or deploy still runs. It', (timeout) => {
       const problems = problemsOfApp({
         applications: list(timeout, 'applications.argoproj.io', '--namespace', 'argocd'),
-        pods: list(timeout, 'pods', '--namespace', NAME, '--selector', `app.kubernetes.io/name=${NAME}`),
+        pods: [NAME, AI].flatMap((name) => copiesOf(timeout, name)),
         gateways: listGateways(timeout), routes: list(timeout, 'httproutes.gateway.networking.k8s.io', '--namespace', NAME),
       });
       return { done: problems.length === 0, text: problems.join('; ') };

@@ -8,7 +8,7 @@ const counts = {
   aws_vpc: 1, aws_subnet: 4, aws_internet_gateway: 1, aws_route_table: 1, aws_route_table_association: 2,
   aws_eks_cluster: 1, aws_eks_node_group: 1, aws_db_instance: 1, aws_db_subnet_group: 1,
   aws_security_group: 1, aws_vpc_security_group_ingress_rule: 1,
-  aws_eks_access_entry: 2, aws_eks_access_policy_association: 1, aws_eks_addon: 1, aws_eks_pod_identity_association: 1,
+  aws_eks_access_entry: 2, aws_eks_access_policy_association: 1, aws_eks_addon: 1, aws_eks_pod_identity_association: 2,
 };
 const WITHOUT_TAGS = ['aws_route_table_association', 'aws_eks_access_policy_association'];
 
@@ -57,7 +57,7 @@ test('fails for a second cluster, node group or database, and for a firewall rul
 });
 
 test('fails for one more entry to the cluster, and for a second administrator', () => {
-  for (const [type, number] of [['aws_eks_access_entry', 2], ['aws_eks_access_policy_association', 1], ['aws_eks_pod_identity_association', 1]]) {
+  for (const [type, number] of [['aws_eks_access_entry', 2], ['aws_eks_access_policy_association', 1], ['aws_eks_pod_identity_association', 2]]) {
     assert.deepEqual(problemsIn(outputWith((all, resource) => all.push(resource(type, number)))),
       [`there must be ${number} of ${type}, not ${number + 1}`]);
   }

@@ -7,9 +7,10 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { read } from './check-charts.js';
+import { createChanges, EVERY } from './changes.js';
 import { render } from './charts.js';
 import { createAws } from './check-foundation.js';
-import { ask as askGateway, createKubectl, readSettings, safe, stateOf, throughTunnel, weightOf } from './deploy.js';
+import { ask as askGateway, createKubectl, readSettings, routeOf, safe, throughTunnel, weightOf } from './deploy.js';
 import { readTime } from './environment.js';
 import { between, INCIDENT_STEPS, isFailed, plain, report, showBeside, showLimit, sidesOf } from './report.js';
 import { readBefore, readVersion } from './version.js';
@@ -25,15 +26,16 @@ export const NEEDS = { good: 6 * MINUTE, incident: 10_000, bad: 4 * MINUTE }; //
 export const INCIDENT = { longest: 2 * MINUTE, before: 45_000 };
 const SKEW = 5 * MINUTE; // the clocks of the app and of this machine differ by less
 export const RESERVED = 5 * MINUTE; // the end of the hour belongs to the removal
-const EVERY = 10_000;
+const MARKING = 30_000; // for the mark that says that no release follows
 const SETTLE = 15_000; // Prometheus and the load program are up to 5 seconds late
 const FAILED = 0.01; // the share of requests that may fail outside a bad version. A question to Prometheus allows 5 percent for a new one
 const ENOUGH = 100; // fewer requests than that say nothing about the old version
 // A place for the tables that does not exist. The app starts, and /ready says yes, but every request of a client fails.
 export const WRONG = '-c search_path=does_not_exist';
 
-const QUERY = 'sum by (pod, pod_template_hash, status) (http_requests_total) or sum by (pod, pod_template_hash, le) (http_request_duration_seconds_bucket)';
-const PROMETHEUS = '/api/v1/namespaces/prometheus/services/http:prometheus:http/proxy/api/v1/query?query=';
+// Only notes-api: incident-ai uses the same names, and its versions would count as the old one.
+const QUERY = 'sum by (pod, pod_template_hash, status) (http_requests_total{job="notes-api"}) or sum by (pod, pod_template_hash, le) (http_request_duration_seconds_bucket{job="notes-api"})';
+export const PROMETHEUS = '/api/v1/namespaces/prometheus/services/http:prometheus:http/proxy/api/v1/query?query=';
 
 // Adds up counters that start again at 0 when a program restarts, and that disappear together with a pod.
 export function createCounter() {
@@ -191,53 +193,14 @@ export function createReleases({
   account, aws, kubectl, expiresAt, renderChart = render, version = readVersion, before = readBefore, write,
   send = askGateway, sleep = pause, timer = pause, clock = () => performance.now(), now = Date.now, log = console.log,
 }) {
-  const started = clock();
-  const passed = () => clock() - started;
+  const { started, passed, ask, get, insist, install, clearOver, markOver } = createChanges({ kubectl, name: NAME, clock, sleep });
   const releases = [];
   let incident; // undefined: not checked
   let restored = 'unused';
   let isOut = false; // whether the change back has arrived in Argo CD
   let seen; // the Rollout, from the last question about it. undefined: no answer
 
-  // Less than the limit, and never more than half a minute for one question.
-  const ask = (limit, args, options) => kubectl(args, { ...options, timeout: Math.max(1000, Math.min(30_000, limit - passed())) });
-  const get = (limit, ...args) => JSON.parse(ask(limit, ['get', ...args, '--output', 'json']));
   const getRollout = (limit) => { seen = undefined; seen = get(limit, 'rollouts.argoproj.io', NAME, '--namespace', NAME); return seen; };
-  const getApplication = (limit) => get(limit, 'applications.argoproj.io', NAME, '--namespace', 'argocd');
-
-  // Repeats a question that got no answer. At the limit, it is an error.
-  async function insist(limit, what, look) {
-    for (;;) {
-      let reason;
-      try {
-        const result = look();
-        if (result.done) return result;
-        reason = result.text;
-        if (result.broken) throw Object.assign(new Error(`${what}: ${reason}`), { isFinal: true });
-      } catch (error) {
-        if (error.isFinal) throw error;
-        reason = plain(error.message);
-      }
-      if (passed() + EVERY >= limit) throw new Error(`${what} took too long: ${reason}`);
-      await sleep(EVERY);
-    }
-  }
-
-  // Returns a question: what does Argo CD say about this change? An operation that began before it can have failed for another reason.
-  async function install(limit, application) {
-    const startOf = ({ status }) => status?.operationState?.startedAt;
-    let before;
-    await insist(limit, 'changing the application in Argo CD', () => {
-      before ??= { start: startOf(getApplication(limit)) };
-      ask(limit, ['apply', '--server-side', '--force-conflicts', '--filename', '-'], { input: application });
-      return { done: true };
-    });
-    return () => {
-      const found = getApplication(limit);
-      const state = stateOf(found);
-      return { ...state, broken: state.broken && startOf(found) !== before.start };
-    };
-  }
 
   const measureNumbers = createNumbers();
   const countLoad = createCounter();
@@ -401,8 +364,8 @@ export function createReleases({
       const isClean = !rollout.spec.template.spec.containers[0].env.some(({ name }) => name === 'PGOPTIONS');
       if (!isHealthy || !isClean) return { text: `the app is ${plain(phase)}${isClean ? '' : ', and still has the setting'}` };
       const { done, broken, text } = askArgo();
-      const [route] = get(limit, 'httproutes.gateway.networking.k8s.io', '--namespace', NAME).items;
-      return { done: done && weightOf(route) === 0, broken, text };
+      const routes = get(limit, 'httproutes.gateway.networking.k8s.io', '--namespace', NAME).items;
+      return { done: done && weightOf(routeOf(routes)) === 0, broken, text };
     });
     restored = 'yes';
     log('The wrong setting is taken back, and everything is healthy.');
@@ -420,6 +383,7 @@ export function createReleases({
   // The report also appears if something breaks off, with what is known until then.
   async function run() {
     const problems = [];
+    let mayMark = true; // false: nobody knows whether the mark of an earlier try is gone, so this one says nothing about it
     let tag;
     let first;
     try {
@@ -433,6 +397,9 @@ export function createReleases({
         if (passed() + NEEDS[name] > limits[name]) throw new Error(`the hour of the environment, or of this job, is nearly over: no time for the ${what}`);
       };
       checkTime('good');
+      mayMark = false;
+      await clearOver(passed() + MARKING);
+      mayMark = true;
       [tag, first] = [version(), before()];
       const settings = readSettings(aws, account);
       const application = (more) => JSON.stringify(read(renderChart('applications', { ...settings, ...more })).find(({ kind, metadata }) => kind === 'Application' && metadata.name === NAME));
@@ -461,6 +428,8 @@ export function createReleases({
     } catch (error) {
       problems.push(`no report: ${error.message}`);
     }
+    // Red means that the job "blue-green" never starts. If this one is green, that one says when everything is over.
+    if (problems.length > 0 && mayMark) try { await markOver(passed() + MARKING); } catch (error) { problems.push(error.message); }
     if (problems.length > 0) throw new Error(`${problems.map((problem) => plain(problem, 800)).join('. ')}. The environment stays until its hour is over. To end it sooner, run down`);
   }
 

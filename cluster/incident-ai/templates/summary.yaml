@@ -1,0 +1,51 @@
+# The question about a new version: does it write one real summary? A failed Job counts as bad, and Argo Rollouts takes the version back.
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: one-summary
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  metrics:
+    - name: one-summary
+      count: 1
+      failureLimit: 0
+      consecutiveErrorLimit: 2 # only if Argo Rollouts could not start or find the Job. An answer of the service is never asked again
+      provider:
+        job:
+          spec:
+            backoffLimit: 0
+            activeDeadlineSeconds: 60
+            template:
+              metadata:
+                labels: { app.kubernetes.io/name: ask }
+              spec:
+                restartPolicy: Never
+                {{- include "pod.security" . | nindent 16 }}
+                volumes:
+                  - name: programs
+                    configMap: { name: programs }
+                containers:
+                  - name: ask
+                    image: {{ include "image" (dict "values" .Values "name" "version") }}
+                    {{- include "container.security" . | nindent 20 }}
+                    command: [node, /programs/ask.mjs]
+                    env:
+                      - { name: TARGET, value: "http://incident-ai-preview" }
+                    volumeMounts:
+                      - { name: programs, mountPath: /programs, readOnly: true }
+                    resources:
+                      requests: { cpu: 25m, memory: 64Mi }
+                      limits: { cpu: 200m, memory: 128Mi }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: programs
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+data:
+  {{- range list "ask.mjs" "load.mjs" }}
+  {{ . }}: |
+    {{- $.Files.Get (printf "files/%s" .) | nindent 4 }}
+  {{- end }}

@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import {
   ASK_DATABASE, ASK_GATEWAY, chooseNode, createDrills, isRefused, KILL, killerOf, LATE, LIMITS, measure, NEEDS, PARTS, problemOfMachine, readLines, SETTLE, stepsOf, UNTIL,
 } from '../scripts/drills.js';
+import { WRONG_MODEL } from '../scripts/blue-green.js';
 import { RESERVED, WRONG } from '../scripts/releases.js';
 
 const SECOND = 1000;
@@ -45,20 +46,24 @@ function pretend({
   const app = (name, letter, on) => pod('notes-api', name, { 'app.kubernetes.io/name': 'notes-api' }, on, {
     containerStatuses: [{ name: 'notes-api', restartCount: 0, containerID: `containerd://${containerId(letter, 0)}`, state: { running: {} } }],
   });
+  const ai = (name, on) => pod('incident-ai', name, { 'app.kubernetes.io/name': 'incident-ai' }, on);
   const gateway = (name, on) => pod('envoy-gateway-system', name, { 'gateway.envoyproxy.io/owning-gateway-name': 'notes-api' }, on);
   const makeLoad = (name, on) => pod('notes-api', name, { 'app.kubernetes.io/name': 'load' }, on);
   const makeNode = (number) => ({ kind: 'Node', metadata: { name: `node-${number}`, uid: `uid-node-${number}` }, spec: { providerID: `aws:///us-east-2a/${machineOf(number)}` }, status: { conditions: READY } });
   const program = (kind, name) => ({ kind, metadata: { name, namespace: 'argocd', generation: 1 }, spec: { replicas: 1 }, status: { observedGeneration: 1, updatedReplicas: 1, readyReplicas: 1 } });
   const state = {
-    nodes: [1, 2, 3].map(makeNode), pods: [app('app-a', 'a', 1), app('app-b', 'b', 2), gateway('gateway-1', 1), gateway('gateway-2', 2), makeLoad('load-1', loadOn), pod('argocd', 'argocd-0', {}, 1)],
+    nodes: [1, 2, 3].map(makeNode), pods: [app('app-a', 'a', 1), app('app-b', 'b', 2), gateway('gateway-1', 1), gateway('gateway-2', 2), makeLoad('load-1', loadOn), pod('argocd', 'argocd-0', {}, 1), ai('ai-1', 2), ai('ai-2', 3)],
     programs: [program('Deployment', 'argo-rollouts'), program('StatefulSet', 'argocd-application-controller')],
-    applications: ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api'].map((name) => ({
+    applications: ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api', 'incident-ai'].map((name) => ({
       kind: 'Application', metadata: { name, namespace: 'argocd' }, spec: { source: { helm: { valuesObject: { registry: 'x' } } } }, status: { sync: { status: 'Synced' }, health: { status: 'Healthy' }, operationState: { phase: 'Succeeded' } },
     })),
     rollout: { kind: 'Rollout', metadata: { name: 'notes-api', namespace: 'notes-api', generation: 4 }, spec: { template: { spec: { containers: [{ env: [] }] } } }, status: { phase: 'Healthy', currentPodHash: 'good', stableRS: 'good', observedGeneration: '4' } },
+    isOver: true, // the mark of "blue-green", or of red "releases"
+    ai: { kind: 'Rollout', metadata: { name: 'incident-ai', namespace: 'incident-ai', generation: 3 }, spec: { template: { spec: { containers: [{ env: [] }] } } }, status: { phase: 'Healthy', currentPodHash: 'right', stableRS: 'right', observedGeneration: '3', blueGreen: { activeSelector: 'right' } } },
     gateway: { kind: 'Gateway', metadata: { name: 'notes-api', namespace: 'notes-api' }, status: { conditions: [{ type: 'Programmed', status: 'True' }] } },
     route: { kind: 'HTTPRoute', metadata: { name: 'notes-api', namespace: 'notes-api' }, spec: { rules: [{ backendRefs: [{ name: 'notes-api', weight: 100 }, { name: 'notes-api-canary', weight: 0 }] }] } },
-    versions: [[], [{ name: 'PGOPTIONS', value: WRONG }]].map((env) => ({ kind: 'ReplicaSet', spec: { template: { spec: { containers: [{ env }] } } } })),
+    versions: [['notes-api', []], ['incident-ai', [{ name: 'AI_MODEL', value: 'right' }]], ['incident-ai', [{ name: 'AI_MODEL', value: WRONG_MODEL }]], ['notes-api', [{ name: 'PGOPTIONS', value: WRONG }]]]
+      .map(([namespace, env]) => ({ kind: 'ReplicaSet', metadata: { namespace }, spec: { template: { spec: { containers: [{ env }] } } } })),
     database: 'available', postgres: START - 30 * MINUTE, incidents: {}, machines: Object.fromEntries([1, 2, 3].map((number) => [machineOf(number), 'running'])),
   };
   change(state);
@@ -130,6 +135,7 @@ function pretend({
       state.nodes = state.nodes.filter(({ metadata }) => metadata.name !== `node-${number}`);
       state.pods = state.pods.filter(({ spec }) => spec.nodeName !== `node-${number}`);
       state.pods.push(app('app-c', 'c', 3));
+      if (number === 2) state.pods.push(ai('ai-3', 3));
     });
     later(drills.node.repair, () => { state.nodes.push(makeNode(4)); state.pods.push(gateway('gateway-3', 4)); });
   }
@@ -172,10 +178,13 @@ function pretend({
     if (verb === 'get' && kind.startsWith('applications.argoproj.io,')) {
       const killer = world.killer ? [{ kind: 'Pod', metadata: { name: 'drill-kill', namespace: 'notes-api', uid: 'k' }, spec: { nodeName: 'node-1' }, status: { phase: drills.copy.killer ?? 'Succeeded' } }] : [];
       for (const node of state.nodes) node.spec.unschedulable = world.cordoned.includes(node.metadata.name);
-      return JSON.stringify({ items: [...state.nodes, ...state.pods, ...killer, ...state.programs, ...state.applications, state.rollout, state.gateway, state.route] });
+      return JSON.stringify({ items: [...state.nodes, ...state.pods, ...killer, ...state.programs, ...state.applications, state.ai, state.rollout, state.gateway, { ...state.route, metadata: { name: 'incident-ai', namespace: 'notes-api' }, spec: { rules: [{ backendRefs: [{ name: 'incident-ai', weight: 100 }] }] } }, state.route] });
     }
-    if (verb === 'get' && kind === 'replicasets.apps,rollouts.argoproj.io') return JSON.stringify({ items: [...state.versions, state.rollout] });
-    if (verb === 'get' && kind === 'applications.argoproj.io') return JSON.stringify(state.applications.at(-1));
+    if (verb === 'get' && kind === 'replicasets.apps,rollouts.argoproj.io,applications.argoproj.io') return JSON.stringify({ items: [...state.versions, state.rollout, state.ai, ...state.applications] });
+    if (command.startsWith('get configmap releases-over ')) {
+      assert.equal(command, 'get configmap releases-over --namespace notes-api --ignore-not-found --output name');
+      return state.isOver ? 'configmap/releases-over\n' : '';
+    }
     if (verb === 'get' && kind === 'configmap') return JSON.stringify({ data: { run: world.mark } });
     if (verb === 'create' && kind === 'configmap') {
       if (world.mark) throw new Error('could not check: kubectl create: configmaps "drills" already exists');
@@ -258,8 +267,28 @@ test('green: all three failures happen, in this order, and stay within their lim
   ]);
 });
 
+// Like after a good release of incident-ai that the check has stopped: the old version has all requests.
+function stopped(state) {
+  Object.assign(state.ai.status, { phase: 'Degraded', abort: true, currentPodHash: 'new' });
+  const application = state.applications.find(({ metadata }) => metadata.name === 'incident-ai');
+  Object.assign(application.status, { health: { status: 'Degraded' }, operationState: { phase: 'Failed' } });
+}
+
+test('a red blue-green does not cost the drills, because they only test notes-api', async () => {
+  const withoutBad = (state) => { state.versions = state.versions.filter(({ spec }) => !spec.template.spec.containers[0].env.some(({ value }) => value === WRONG_MODEL)); };
+  for (const change of [
+    // The first summary failed, or "releases" was red after its bad release: the version from "deploy" still runs.
+    (state) => { withoutBad(state); Object.assign(state.applications.find(({ metadata }) => metadata.name === 'incident-ai').spec.source.helm.valuesObject, { version: 'x', release: 'first' }); },
+    (state) => { withoutBad(state); stopped(state); },
+  ]) {
+    const { run, world } = pretend({ change });
+    await run();
+    assert.match(world.text, /^# Drills: green/);
+  }
+});
+
 test('it refuses before it breaks anything, and says why', async () => {
-  const last = (state) => state.applications.at(-1);
+  const last = (state, name = 'notes-api') => state.applications.find(({ metadata }) => metadata.name === name);
   for (const [name, options, expected] of [
     ['no environment', { missing: ['cluster'] }, /there is no environment: AWS has no cluster/],
     ['no nodes', { missing: ['nodes'] }, /there is no environment: AWS has no nodes/],
@@ -270,6 +299,14 @@ test('it refuses before it breaks anything, and says why', async () => {
     ['the bad release runs', { change: (state) => { last(state).spec.source.helm.valuesObject.databaseOptions = WRONG; } }, /"up" is not finished with its releases/],
     ['the good release runs', { change: (state) => { last(state).spec.source.helm.valuesObject.release = 'x'; } }, /"up" is not finished with its releases/],
     ['the bad version is still there', { change: (state) => { state.rollout.spec.template.spec.containers[0].env = [{ name: 'PGOPTIONS', value: WRONG }]; } }, /"up" is not finished with its releases/],
+    ['blue-green runs or can still start', { change: (state) => { state.isOver = false; } }, /"up" is not finished: its job "blue-green" still runs or can still start/],
+    ['the bad release of incident-ai runs', { change: (state) => { last(state, 'incident-ai').spec.source.helm.valuesObject.model = WRONG_MODEL; } }, /"up" is not finished: incident-ai still has the wrong model/],
+    ['the bad version of incident-ai is still there', { change: (state) => { state.ai.spec.template.spec.containers[0].env = [{ name: 'AI_MODEL', value: WRONG_MODEL }]; } }, /"up" is not finished: incident-ai still has the wrong model/],
+    ['a release of incident-ai that still goes on', { change: (state) => { Object.assign(state.ai.status, { phase: 'Progressing', currentPodHash: 'new' }); } }, /incident-ai is Progressing/],
+    ['a release of incident-ai that waits', { change: (state) => { Object.assign(state.ai.status, { phase: 'Paused', currentPodHash: 'new' }); } }, /incident-ai is Paused/],
+    ['a stopped version of incident-ai that has the requests', { change: (state) => { Object.assign(state.ai.status, { phase: 'Degraded', abort: true, blueGreen: { activeSelector: 'new' } }); } }, /incident-ai is Degraded/],
+    ['one copy after a stopped release of incident-ai', { change: (state) => { stopped(state); state.pods.at(-1).status.conditions = NOT_READY; } }, /1 copies of incident-ai are ready, not 2/],
+    ['one copy of incident-ai', { change: (state) => { state.pods.at(-1).status.conditions = NOT_READY; } }, /1 copies of incident-ai are ready, not 2/],
     ['a release runs', { change: (state) => { state.route.spec.rules[0].backendRefs[1].weight = 10; } }, /a release runs: the new version gets 10 percent/],
     ['a stopped release', { change: (state) => { Object.assign(state.rollout.status, { phase: 'Degraded', abort: true }); } }, /the app is Degraded/],
     ['two nodes', { change: (state) => { state.nodes.pop(); } }, /2 of 2 nodes are ready, not 3 of 3/],
@@ -833,7 +870,7 @@ test('README explains every message and every result of a red run, with the same
   const readme = part.replace(/\s+/g, ' ');
   // What the script says: on the left. If it changes there, this test must change too. On the right the words in README, if they are shorter.
   for (const [said, explained = said] of [
-    ['there is no environment'], ['not ACTIVE'], ['the cluster does not say when its hour is over'], ['"up" is not finished', 'up is not finished'],
+    ['there is no environment'], ['not ACTIVE'], ['the cluster does not say when its hour is over'], ['"up" is not finished', 'up is not finished'], ['its job "blue-green" still runs or can still start', 'its job blue-green still runs or can still start'], ['incident-ai still has the wrong model'],
     ['the hour of the environment is nearly over'], ['no time'], ['preparing it took too long'], ['marking the environment'], ['another run of drills is working, or was stopped in the middle'], ['The last question got no answer'], ['Everything stayed healthy for a minute, and nothing showed the failure'], ['not everything is healthy'],
     ['nobody measures'], ['not everything was healthy again after'], ['the environment is being removed'], ['Kubernetes does not say which container the copy is'], ['nothing was killed: the program that should do it has failed'],
     ['not because of signal 9'], ['asking the database when it started'], ['writing an incident'], ['reading the incident'], ['a copy of the app restarted'], ['the incident from before the drill is gone'], ['the incident from before the drill is different now'],

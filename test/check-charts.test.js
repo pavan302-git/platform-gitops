@@ -1,12 +1,11 @@
 // The rules of scripts/check-charts.js. Each one must find what it is for, in the charts that we really install.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mebibytes, problemsIn, read, room, schemasFrom, SETTINGS } from '../scripts/check-charts.js';
+import { mebibytes, problemsIn, read, room, schemasFrom, settingsFor } from '../scripts/check-charts.js';
 import { CHARTS, imageOf, render, runLocked } from '../scripts/charts.js';
 
-const needSettings = ['applications', 'notes-api'];
 const rendered = JSON.stringify(Object.fromEntries(Object.keys(CHARTS)
-  .map((chart) => [chart, read(render(chart, needSettings.includes(chart) ? SETTINGS : {}))])));
+  .map((chart) => [chart, read(render(chart, settingsFor(chart)))])));
 const copy = () => JSON.parse(rendered);
 
 // The problems after a change. change gets a function that finds an object: chart, kind and, if it matters, name.
@@ -146,6 +145,34 @@ const broken = {
   'rights for the readers from another chart': [(find) => { find('argo-cd', 'ClusterRoleBinding').subjects.push({ kind: 'Group', name: 'notes-api-readers' }); }, /gives rights to Group notes-api-readers/],
   'rights for everybody': [(find) => { find('argo-cd', 'RoleBinding').subjects.push({ kind: 'Group', name: 'system:authenticated' }); }, /gives rights to Group system:authenticated/],
 
+  'the pretend AI': [(find) => { container(find('incident-ai', 'Rollout')).env[0].value = 'pretend'; }, /AI is pretend: only "bedrock" is the real one/],
+  'no word about the AI': [(find) => without(container(find('incident-ai', 'Rollout')), 'AI'), /AI is undefined/],
+  'a model that may answer from other regions': [(find) => { container(find('incident-ai', 'Rollout')).env[1].value = 'us.amazon.nova-lite-v1:0'; }, /us\.amazon\.nova-lite-v1:0 may answer from other regions/],
+  'a model that may answer from the whole world': [(find) => { container(find('incident-ai', 'Rollout')).env[1].value = 'global.amazon.nova-2-lite-v1:0'; }, /may answer from other regions/],
+  'another model': [(find) => { container(find('incident-ai', 'Rollout')).env[1].value = 'amazon.no-such-model-v1:0'; }, /the model is not amazon\.nova-lite-v1:0/],
+  'another region for the AI': [(find) => { container(find('incident-ai', 'Rollout')).env[2].value = 'us-east-1'; }, /settings of the service are wrong/],
+  'another program with the account for the AI': [(find) => { find('incident-ai', 'Deployment', 'load').spec.template.spec.serviceAccountName = 'incident-ai'; }, /not only the service uses the account/],
+  'a stop that cuts off a summary': [(find) => { delete find('incident-ai', 'Rollout').spec.template.spec.terminationGracePeriodSeconds; }, /cut off a summary/],
+  'a model in the application of Argo CD': [(find) => { find('applications', 'Application', 'incident-ai').spec.source.helm.valuesObject.model = 'x'; }, /Application incident-ai has a setting that belongs only/],
+  'a switch that asks nobody': [(find) => { delete find('incident-ai', 'Rollout').spec.strategy.blueGreen.prePromotionAnalysis; }, /incident-ai: the steps of a release are different/],
+  'an old version of incident-ai that goes too early': [(find) => { find('incident-ai', 'Rollout').spec.strategy.blueGreen.scaleDownDelaySeconds = 5; }, /incident-ai: the steps of a release are different/],
+  'a new version of incident-ai that never gets ready': [(find) => { delete find('incident-ai', 'Rollout').spec.progressDeadlineAbort; }, /incident-ai: a version that never gets ready/],
+  'a question that asks the old version': [(find) => { find('incident-ai', 'AnalysisTemplate').spec.metrics[0].provider.job.spec.template.spec.containers[0].env[0].value = 'http://incident-ai'; }, /question for a summary is missing/],
+  'a question that is asked again': [(find) => { find('incident-ai', 'AnalysisTemplate').spec.metrics[0].provider.job.spec.backoffLimit = 3; }, /could be asked more than once/],
+  'a question with too many rights': [(find) => { delete find('incident-ai', 'AnalysisTemplate').spec.metrics[0].provider.job.spec.template.spec.automountServiceAccountToken; }, /AnalysisTemplate one-summary, ask: can reach Kubernetes/],
+  'an incident-ai that comes before its route': [(find) => { find('incident-ai', 'Rollout').metadata.annotations['argocd.argoproj.io/sync-wave'] = '0'; }, /incident-ai: something is missing, has no place in the order/],
+  'copies of incident-ai on one node': [(find) => { delete find('incident-ai', 'Rollout').spec.template.spec.topologySpreadConstraints; }, /incident-ai: the copies of one version are not spread/],
+  'two programs that ask incident-ai': [(find) => { find('incident-ai', 'Deployment', 'load').spec.replicas = 2; }, /incident-ai: the load program has other settings/],
+  'an image of another registry': [(find) => { container(find('incident-ai', 'Rollout')).image = `REGISTRY/notes-api:${'1'.repeat(40)}`; }, /incident-ai: Rollout incident-ai uses REGISTRY\/notes-api/],
+  'a route for more than /summaries': [(find) => { find('incident-ai', 'HTTPRoute').spec.rules[0].matches[0].path.value = '/'; }, /only \/summaries/],
+  'a route that stops a slow summary': [(find) => { delete find('incident-ai', 'HTTPRoute').spec.rules[0].timeouts; }, /only \/summaries/],
+  'a route to the version that nobody has checked': [(find) => { find('incident-ai', 'HTTPRoute').spec.rules[0].backendRefs[0].name = 'incident-ai-preview'; }, /only \/summaries/],
+  'a gateway for the routes of everybody': [(find) => { find('notes-api', 'Gateway').spec.listeners[0].allowedRoutes.namespaces.from = 'All'; }, /routes of other namespaces could use the gateway/],
+  'a permission for every service': [(find) => { delete find('incident-ai', 'ReferenceGrant').spec.to[0].name; }, /more than this one service/],
+  'a permission for every namespace': [(find) => { find('incident-ai', 'ReferenceGrant').spec.from.push({ group: 'gateway.networking.k8s.io', kind: 'HTTPRoute', namespace: 'argocd' }); }, /more than this one service/],
+  'a second permission': [(find, charts) => { charts['notes-api'].push(structuredClone(find('incident-ai', 'ReferenceGrant'))); }, /more than this one service/],
+  'a gateway that pays for a summary twice': [(find) => { find('incident-ai', 'BackendTrafficPolicy').spec.retry.retryOn.triggers.push('retriable-4xx'); }, /incident-ai: the gateway treats the copies/],
+  'numbers of only one service': [(find) => { const { data } = find('prometheus', 'ConfigMap'); data['prometheus.yml'] = data['prometheus.yml'].replace('job_name: incident-ai', 'job_name: notes-api'); }, /collects from somewhere else/],
   'too much memory': [(find) => { container(find('argo-cd', 'StatefulSet')).resources.limits.memory = '3Gi'; }, /all limits together/],
   'too many pods': [(find) => { find('notes-api', 'Rollout').spec.replicas = 12; }, /pods, and there must be room/],
 };
@@ -158,8 +185,8 @@ for (const [name, [change, expected]] of Object.entries(broken)) {
 
 test('the sum counts the system, every limit, and one more copy during a release', () => {
   const { pods, memory } = room(copy());
-  assert.equal(pods, 29);
-  assert.ok(memory > 4000 && memory < 8000, `${memory}`);
+  assert.equal(pods, 35);
+  assert.ok(memory > 4000 && memory < 9000, `${memory}`);
   const { pods: more, memory: moreMemory } = room({ ...copy(), base: [{ kind: 'Deployment', metadata: {}, spec: { replicas: 2, template: { spec: {
     initContainers: [{ resources: { limits: { memory: '1Gi' } } }],
     containers: [{ resources: { limits: { memory: '100Mi' } } }, { resources: { limits: { memory: '200Mi' } } }],

@@ -99,6 +99,12 @@ run "network" {
     error_message = "Exactly External Secrets must get the role from aws/foundation.yaml."
   }
 
+  # The AI: only the pods of incident-ai get the role that can ask it.
+  assert {
+    condition     = endswith(aws_eks_pod_identity_association.incident_ai.role_arn, ":role/notes-api-incident-ai") && aws_eks_pod_identity_association.incident_ai.namespace == "incident-ai" && aws_eks_pod_identity_association.incident_ai.service_account == "incident-ai"
+    error_message = "Exactly incident-ai must get the role that can ask the AI."
+  }
+
   assert {
     condition     = aws_eks_addon.pod_identity.addon_name == "eks-pod-identity-agent"
     error_message = "Without this program on the nodes, no pod gets a role."

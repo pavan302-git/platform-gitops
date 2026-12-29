@@ -1,0 +1,8 @@
+{{- /* Its registry is beside the one of notes-api. */}}
+{{- $values := dict "registry" (printf "%s/incident-ai" (dir (required "registry is missing" .Values.registry))) }}
+{{- /* Only in the running cluster, instead of what version.yaml and values.yaml in git say. */}}
+{{- range $key := list "version" "release" "model" }}
+{{- with index $.Values.incidentAi $key }}{{ $_ := set $values $key . }}{{ end }}
+{{- end }}
+{{ include "application" (dict "name" "incident-ai" "namespace" "incident-ai"
+  "helm" (dict "valueFiles" (list "values.yaml" "version.yaml") "valuesObject" $values) "releases" true) }}

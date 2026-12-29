@@ -1,4 +1,4 @@
-# Start this by hand, on main. Creates the environment for 1 hour, installs notes-api in it, waits, and removes it.
+# Start this by hand, on main. Creates the environment for 1 hour, installs notes-api and incident-ai in it, waits, and removes it.
 # If this run stops early, remove-expired.yml is the backup.
 # The work is in environment-job.yml. Why two files: see check-foundation.yml.
 name: up

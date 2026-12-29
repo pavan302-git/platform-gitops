@@ -13,7 +13,7 @@ const TYPES = {
   aws_eks_addon: 1,
   aws_eks_cluster: 1,
   aws_eks_node_group: 1,
-  aws_eks_pod_identity_association: 1,
+  aws_eks_pod_identity_association: 2, // External Secrets and incident-ai
   aws_internet_gateway: 1,
   aws_route_table: 1,
   aws_route_table_association: 2,

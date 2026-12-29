@@ -1,0 +1,33 @@
+{{- /* Only for the job "blue-green", which installs and removes it: see scripts/blue-green.js. Argo CD does not know it. Always there, its requests
+       would also reach notes-api, and mix with what "releases" measures. It uses the image of the version before, like "load" of notes-api. */ -}}
+{{- if .Values.load }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: load
+spec:
+  replicas: 1
+  strategy: { type: Recreate } # two at once would be more requests than planned
+  selector:
+    matchLabels: { app.kubernetes.io/name: load }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: load }
+    spec:
+      {{- include "pod.security" . | nindent 6 }}
+      volumes:
+        - name: programs
+          configMap: { name: programs }
+      containers:
+        - name: load
+          image: {{ include "image" (dict "values" .Values "name" "before") }}
+          {{- include "container.security" . | nindent 10 }}
+          command: [node, /programs/load.mjs]
+          env:
+            - { name: TARGET, value: "http://gateway.envoy-gateway-system" }
+          volumeMounts:
+            - { name: programs, mountPath: /programs, readOnly: true }
+          resources:
+            requests: { cpu: 25m, memory: 64Mi }
+            limits: { cpu: 200m, memory: 128Mi }
+{{- end }}
