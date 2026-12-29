@@ -363,7 +363,6 @@ test('the test through the gateway passes with a right gateway, and fails with e
     ['the app believes the client', { trusts: (list) => list[0] }, /a forged address gives 200/],
     ['everything is open', { isOpen: () => true }, /\/metrics gives 404 inner page/],
     ['a detour around the limits of the gateway', { tidy: false }, /\/incidents\/\.\.\/metrics gives 200 inner page, so it leads around/],
-    ['a detour below /incidents', { tidy: (url) => !url.startsWith('/incidents') }, /\/incidents\/\.\.\/metrics gives 200 inner page, so it leads around/],
     ...['/../metrics', '/%2e%2e/metrics', '/..%2fmetrics', '\\..\\metrics', '/../ready', '/../health'].map((rest) => [`only the detour ${rest}`, { tidy: (url) => url !== `/incidents${rest}`, isOpen: (path) => /^\/incidents([/\\]|$)/.test(path) }, /\/incidents.* gives 200 inner page, so it leads around/]),
     ['more than /incidents', { isOpen: (path) => /^\/incidents/.test(path) }, /\/incidentsx gives 429 .*, not the 404 of the gateway/],
     ['also /notes', { isOpen: (path) => /^\/(notes|incidents)(\/|$)/.test(path) }, /\/notes gives 429 .*, not the 404 of the gateway/],

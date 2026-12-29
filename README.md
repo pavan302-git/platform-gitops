@@ -105,8 +105,8 @@ Argo CD and the gateway, but no secrets, and you cannot change anything. Without
   most 5 seconds for the table, otherwise it fails and changes nothing. This has not run on AWS yet.
 
 1. In `notes-api`, open Actions, the newest green run of `verify` on `main`, and its job `publish`: it uploaded the image. Or open ECR
-   in the AWS console, in us-east-2, the repository `notes-api`: the tag of the image is the commit id. It must contain ticket 020,
-   or `releases` fails.
+   in the AWS console, in us-east-2, the repository `notes-api`: the tag of the image is the commit id. Because newer
+   versions delete the table of the notes, it must be `52bdaf4` or later, and so must the `before` of step 2: see the rules above.
 2. In `cluster/notes-api/version.yaml`, copy the old `version` to `before`, and write the new id into `version`. Do it in a pull request, and merge it. Then start `up`.
 
 The registry keeps only the 10 newest images, so an old `before` can be gone.
