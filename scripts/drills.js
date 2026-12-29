@@ -49,8 +49,9 @@ export const NEEDS = Object.fromEntries(Object.entries(PARTS).map(([name, { prep
 // reserveFor() adds it.
 export const APART = 30_000;
 // Between the end of one drill with its incident and the start of the next: whether the environment is being removed, and whether everything is
-// healthy, each up to twice. NEEDS does not contain it. If something gets healthy only after the incident, this look can see it a few seconds later than
-// without the AI: the only way left in which the AI can cost a drill its time, if the hour ends in just these seconds.
+// healthy, each up to twice. NEEDS does not contain it. The AI can still cost a drill its time in two cases, if the hour ends in
+// just these seconds. Something gets healthy only after the incident: then this look can see it a few seconds later than without the AI. Or the
+// answers in between are very slow: more than about 4 seconds each, or about 2 if it has to look twice.
 const BETWEEN = 15_000;
 // Prometheus reads the numbers of the AI every 5 seconds, and waits up to 4 for them.
 const FRESH = 10_000;

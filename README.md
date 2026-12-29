@@ -580,6 +580,9 @@ start it again.
     facts, so the cause is probably "unknown" or wrong. The line "Why" below it says more. "STATUS_403" means that the right in
     `cluster/base/templates/incident-ai.yaml` is missing. "STATUS_401" means that Kubernetes did not accept the token of incident-ai. With `kubernetes: nodes`,
     `kubernetes: pods in ...` or `kubernetes: events in ...`, only that part is missing. "the reason could not be read" means that the log did not answer, or had no such line.
+  - **"What it could not see: prometheus" in every drill:** incident-ai does not reach Prometheus, or Prometheus has no numbers of the two services for that time
+    ("NO_NUMBERS" in the line "Why"). Run `verify-environment`: it says whether Prometheus runs. It does not ask for numbers, so it can be green with "NO_NUMBERS".
+    Then look at the report of `releases`, which needs the numbers of notes-api.
   - **"not in the form of incident-ai" or "without the number of the incident":** the answer was a success, but something else than `docs/incident-ai-api.md` or `docs/api.md` of
     `notes-api` says. The versions do not fit together.
   - **"left out, because there was no time":** the drills came first, or the hour was nearly over. Start `drills` sooner after `blue-green`.
