@@ -238,6 +238,12 @@ resource "aws_eks_addon" "coredns" {
     }
   })
 
+  # AWS can return the same JSON with other spaces or in another order. The provider 6.75.0 compares only the text, so the check at the
+  # end of "up" would see a change, and remove the environment. https://github.com/hashicorp/terraform-provider-aws/issues/39391
+  lifecycle {
+    ignore_changes = [configuration_values]
+  }
+
   # The two copies need two nodes before it is ready.
   depends_on = [aws_eks_node_group.this]
 }

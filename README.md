@@ -185,7 +185,7 @@ waits for the hour, and `remove` tries again. The run stays red then, also if `r
 ### Download the reports
 
 The jobs `releases`, `blue-green` and `drills` each write a report. It is on the page Summary of the run, and also a file with the same text, in Markdown. The
-file is there after a red job too.
+file is there after a red job too, but not if the job was cancelled, reached its time limit, or was red before its script started.
 
 - **In the browser:** open the run. At the bottom of the page Summary, under Artifacts, are `report-releases` and `report-blue-green`, or in a run of
   `drills` `report-drills`. Each is a zip with one file.
@@ -273,7 +273,8 @@ If a run misses one, that is a result: decide whether the app gets better or the
 1. **Once, before the first time:** update the stack, see "To the template with the drills" below.
 2. Start `up`, and wait until its jobs `releases` and `blue-green` are over. `releases` should be **green**. A red `blue-green` does not matter here, unless
    incident-ai itself is not healthy: the drills only test notes-api.
-3. Within about 5 minutes, an estimate, open Actions, `drills`, Run workflow, on `main`. The whole job took 4 and a half and 5 minutes so far, and the script stops after 20 at most.
+3. Within about 5 minutes, an estimate, open Actions, `drills`, Run workflow, on `main`. The whole job took between 4 and a half and 5 minutes in its three runs, and the script
+   stops after 20 at most.
    It ends at least 5 minutes before the hour is over. If the time is too short for all three, the log says so before the first one.
 4. Read the report on the page Summary of that run. It also appears if the job is red. To save it, see "Download the reports".
 5. Run `verify-environment` afterwards, if you want. **While `drills` runs it can be red**, and says what is not ready.
@@ -442,7 +443,8 @@ start it again.
   - **"it was switched without a summary", "Prometheus saw no request of the load program there":** the switch is not proven.
   - **"requests were lost":** what came instead follows. Look at the pods in `incident-ai` and `envoy-gateway-system`.
     - **"none":** no answer. **"lost":** a 404 that incident-ai did not write.
-    - **A number and a word, such as "503 incidents_unavailable":** incident-ai wrote it. The cause from its log follows, as for a summary that failed.
+    - **A number and a word, such as "503 incidents_unavailable":** incident-ai wrote it. After "ai_unavailable", "no_summary" and
+      "incidents_unavailable", the cause from its log follows, if it is found there. For its other errors, incident-ai logs nothing.
     - **A number and "from the gateway":** the gateway wrote it. "no copy available" means that it knew no healthy copy, "no connection to a copy" that none
       accepted one, "connection broken off" that a copy closed it before its answer, and "no answer in time" that the time of the route was over.
       "another reason" is any other error of the gateway.
