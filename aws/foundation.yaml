@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  The permanent foundation of notes-api: sign-in from GitHub without keys, the image registry,
+  The permanent foundation of notes-api: sign-in from GitHub without keys, the two image registries,
   the state of Terraform and the budget alert. Created and updated by a human in the AWS console, never by GitHub. See README.md.
 
 Parameters:
@@ -63,7 +63,7 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              # AWS can only allow this one for all resources. It gives a password for the registry,
+              # AWS can only allow this one for all resources. It gives a password for the registries,
               # and what that password can do is decided by the statement below.
               - Effect: Allow
                 Action: ecr:GetAuthorizationToken
@@ -78,7 +78,9 @@ Resources:
                   - ecr:CompleteLayerUpload
                   - ecr:PutImage
                   - ecr:BatchGetImage
-                Resource: !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${Registry}"
+                Resource:
+                  - !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${Registry}"
+                  - !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${IncidentAiRegistry}"
       Tags:
         - { Key: project, Value: notes-api }
         - { Key: layer, Value: permanent }
@@ -112,7 +114,9 @@ Resources:
                 Action:
                   - ecr:DescribeRepositories
                   - ecr:GetLifecyclePolicy
-                Resource: !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${Registry}"
+                Resource:
+                  - !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${Registry}"
+                  - !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${IncidentAiRegistry}"
               - Effect: Allow
                 Action: budgets:ViewBudget
                 Resource: !Sub "arn:aws:budgets::${AWS::AccountId}:budget/${Budget}"
@@ -174,7 +178,7 @@ Resources:
         - { Key: layer, Value: permanent }
 
   # For one workflow file on main of platform-gitops: create and remove the environment, install the app in it, and break it on purpose.
-  # It can hand over three of the roles below to EKS. It cannot create or change a role or a policy, and has no rights to this stack.
+  # It can hand over four of the roles below to EKS. It cannot create or change a role or a policy, and has no rights to this stack.
   EnvironmentRole:
     Type: AWS::IAM::Role
     Properties:
@@ -586,11 +590,13 @@ Resources:
               - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:access-entry/notes-api/*"
               - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:addon/notes-api/*"
               - !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:podidentityassociation/notes-api/*"
-          # Hand over the role that reads the password, and only to pods of EKS. This role itself cannot use it. The value of the
+          # Hand over the role that reads the password and the one that asks the AI, and only to pods of EKS. This role itself cannot use them. The value of the
           # condition is from AWS: Service Authorization Reference, Amazon EKS, the row of CreatePodIdentityAssociation.
           - Effect: Allow
             Action: iam:PassRole
-            Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/${SecretsRole}"
+            Resource:
+              - !Sub "arn:aws:iam::${AWS::AccountId}:role/${SecretsRole}"
+              - !Sub "arn:aws:iam::${AWS::AccountId}:role/${IncidentAiRole}"
             Condition:
               StringEquals:
                 iam:PassedToService: pods.eks.amazonaws.com
@@ -602,10 +608,13 @@ Resources:
               - !Sub "arn:aws:iam::${AWS::AccountId}:role/notes-api-check"
               - !Sub "arn:aws:iam::${AWS::AccountId}:role/notes-api-environment"
               - !Sub "arn:aws:iam::${AWS::AccountId}:role/${SecretsRole}"
-          # Whether the version of the app that git names is still in the registry.
+              - !Sub "arn:aws:iam::${AWS::AccountId}:role/${IncidentAiRole}"
+          # Whether the versions of the app and of incident-ai that git names are still in their registries.
           - Effect: Allow
             Action: ecr:DescribeImages
-            Resource: !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${Registry}"
+            Resource:
+              - !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${Registry}"
+              - !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${IncidentAiRegistry}"
 
   # Only for the service EKS. GitHub can hand it over, but not use it.
   ClusterRole:
@@ -676,6 +685,40 @@ Resources:
         - { Key: project, Value: notes-api }
         - { Key: layer, Value: permanent }
 
+  # Asks the AI for a summary. Only the pods of incident-ai in our cluster can use it, as above. GitHub can hand it over, but not use
+  # it. But GitHub is administrator in the cluster, and whoever is that can start a pod there that gets this role.
+  IncidentAiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: notes-api-incident-ai
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+            Condition:
+              StringEquals:
+                aws:RequestTag/eks-cluster-arn: !Sub "arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/notes-api"
+                aws:RequestTag/kubernetes-namespace: incident-ai
+                aws:RequestTag/kubernetes-service-account: incident-ai
+      Policies:
+        - PolicyName: incident-ai
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # The call "Converse" needs this right too. The model belongs to AWS, so its address has no account number.
+              # Only Nova Lite, only in our region: no other model, no streaming, no profile that sends requests to other regions.
+              # Not proven yet: AWS also writes that the call needs this right for the default project of the account. That is not given here.
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/amazon.nova-lite-v1:0"
+      Tags:
+        - { Key: project, Value: notes-api }
+        - { Key: layer, Value: permanent }
+
   # AWS defines what these three can do, and only the named service can use them. They cannot have tags here.
   # AWS would create each one at the first use, but then GitHub would need the right to create roles.
   EksServiceRole:
@@ -741,6 +784,27 @@ Resources:
       RepositoryName: notes-api
       ImageTagMutability: IMMUTABLE # a tag can never be overwritten
       EmptyOnDelete: true # otherwise images would block deleting the stack
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [{
+              "rulePriority": 1,
+              "description": "Keep only the newest 10 images",
+              "selection": { "tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 10 },
+              "action": { "type": "expire" }
+            }]
+          }
+      Tags:
+        - { Key: project, Value: notes-api }
+        - { Key: layer, Value: permanent }
+
+  # The same for the image of the service incident-ai.
+  IncidentAiRegistry:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: incident-ai
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: true
       LifecyclePolicy:
         LifecyclePolicyText: |
           {

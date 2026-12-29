@@ -1,6 +1,7 @@
 // The rules for aws/foundation.yaml. Each test compares with the exact text that AWS will get,
 // so a wider right fails, also one that nobody thought of.
 import assert from 'node:assert/strict';
+import { statSync } from 'node:fs';
 import { test } from 'node:test';
 import { fillIn, readTemplate } from './cloudformation.js';
 
@@ -10,7 +11,7 @@ const values = {
   'AWS::AccountId': 'ACCOUNT', 'AWS::Region': 'us-east-2', 'AWS::StackName': 'STACK',
   GitHubProvider: 'GITHUB-PROVIDER', Registry: 'notes-api', Budget: 'BUDGET',
   StateBucket: 'STATE-BUCKET', ClusterRole: 'notes-api-cluster', NodeRole: 'notes-api-node', SecretsRole: 'notes-api-secrets',
-  EnvironmentAccessPolicy: 'ACCESS-POLICY',
+  EnvironmentAccessPolicy: 'ACCESS-POLICY', IncidentAiRegistry: 'incident-ai', IncidentAiRole: 'notes-api-incident-ai',
 };
 // The same order on every computer, whatever its language.
 const byText = (one, other) => (one < other ? -1 : Number(one > other));
@@ -46,12 +47,14 @@ test('the template contains exactly these resources', () => {
     ClusterRole: 'AWS::IAM::Role',
     NodeRole: 'AWS::IAM::Role',
     SecretsRole: 'AWS::IAM::Role',
+    IncidentAiRole: 'AWS::IAM::Role',
     EksServiceRole: 'AWS::IAM::ServiceLinkedRole',
     EksNodesServiceRole: 'AWS::IAM::ServiceLinkedRole',
     RdsServiceRole: 'AWS::IAM::ServiceLinkedRole',
     StateBucket: 'AWS::S3::Bucket',
     StateBucketPolicy: 'AWS::S3::BucketPolicy',
     Registry: 'AWS::ECR::Repository',
+    IncidentAiRegistry: 'AWS::ECR::Repository',
     Budget: 'AWS::Budgets::Budget',
   });
   // A transform or macro could add resources that this test does not see.
@@ -74,9 +77,9 @@ test('only GitHub Actions is an identity provider, for the audience of AWS', () 
   });
 });
 
-test('there are exactly three roles for GitHub, for at most 1 hour, two for AWS, and one for External Secrets', () => {
+test('there are exactly three roles for GitHub, for at most 1 hour, two for AWS, one for External Secrets and one for incident-ai', () => {
   const roles = Object.keys(resources).filter((name) => resources[name].Type === 'AWS::IAM::Role');
-  assert.deepEqual(roles.sort(byText), ['CheckRole', 'ClusterRole', 'EnvironmentRole', 'NodeRole', 'PublishRole', 'SecretsRole']);
+  assert.deepEqual(roles.sort(byText), ['CheckRole', 'ClusterRole', 'EnvironmentRole', 'IncidentAiRole', 'NodeRole', 'PublishRole', 'SecretsRole']);
   for (const name of ['CheckRole', 'EnvironmentRole', 'PublishRole']) {
     const role = resources[name].Properties;
     assert.equal(role.MaxSessionDuration, 3600);
@@ -141,7 +144,10 @@ test('the ids can only be numbers, so no wildcard and no other text gets into th
   }
 });
 
-test('publish can only sign in to the registry and upload to our repository', () => {
+// Both images: the app and the service incident-ai. Each by its full name.
+const bothRegistries = ['notes-api', 'incident-ai'].map((name) => `arn:aws:ecr:us-east-2:ACCOUNT:repository/${name}`);
+
+test('publish can only sign in to the registry and upload to our two repositories', () => {
   assert.deepEqual(resources.PublishRole.Properties.Policies, [{
     PolicyName: 'publish',
     PolicyDocument: {
@@ -158,7 +164,7 @@ test('publish can only sign in to the registry and upload to our repository', ()
             'ecr:PutImage',
             'ecr:BatchGetImage',
           ],
-          Resource: 'arn:aws:ecr:us-east-2:ACCOUNT:repository/notes-api',
+          Resource: bothRegistries,
         },
       ],
     },
@@ -210,7 +216,7 @@ test('check can only read: the foundation, networks, machines, the cluster, data
         {
           Effect: 'Allow',
           Action: ['ecr:DescribeRepositories', 'ecr:GetLifecyclePolicy'],
-          Resource: 'arn:aws:ecr:us-east-2:ACCOUNT:repository/notes-api',
+          Resource: bothRegistries,
         },
         {
           Effect: 'Allow',
@@ -413,15 +419,15 @@ test('environment decides who gets into our cluster: itself as administrator, an
       {
         Effect: 'Allow',
         Action: 'iam:PassRole',
-        Resource: 'arn:aws:iam::ACCOUNT:role/notes-api-secrets',
+        Resource: ['secrets', 'incident-ai'].map((name) => `arn:aws:iam::ACCOUNT:role/notes-api-${name}`),
         Condition: { StringEquals: { 'iam:PassedToService': 'pods.eks.amazonaws.com' } },
       },
       {
         Effect: 'Allow',
         Action: 'iam:GetRole',
-        Resource: ['check', 'environment', 'secrets'].map((name) => `arn:aws:iam::ACCOUNT:role/notes-api-${name}`),
+        Resource: ['check', 'environment', 'secrets', 'incident-ai'].map((name) => `arn:aws:iam::ACCOUNT:role/notes-api-${name}`),
       },
-      { Effect: 'Allow', Action: 'ecr:DescribeImages', Resource: 'arn:aws:ecr:us-east-2:ACCOUNT:repository/notes-api' },
+      { Effect: 'Allow', Action: 'ecr:DescribeImages', Resource: bothRegistries },
     ],
   });
 });
@@ -477,6 +483,47 @@ test('only External Secrets in our cluster can read passwords of databases, and 
       },
     }],
   });
+});
+
+test('only incident-ai in our cluster can ask the AI: exactly one model, in our region, and it can do nothing else', () => {
+  const { Tags, ...role } = resources.IncidentAiRole.Properties;
+  assert.deepEqual(role, {
+    RoleName: 'notes-api-incident-ai',
+    AssumeRolePolicyDocument: {
+      Version: '2012-10-17',
+      Statement: [{
+        Effect: 'Allow',
+        Principal: { Service: 'pods.eks.amazonaws.com' },
+        Action: ['sts:AssumeRole', 'sts:TagSession'],
+        Condition: {
+          StringEquals: {
+            'aws:RequestTag/eks-cluster-arn': CLUSTER,
+            'aws:RequestTag/kubernetes-namespace': 'incident-ai',
+            'aws:RequestTag/kubernetes-service-account': 'incident-ai',
+          },
+        },
+      }],
+    },
+    Policies: [{
+      PolicyName: 'incident-ai',
+      PolicyDocument: {
+        Version: '2012-10-17',
+        Statement: [{
+          Effect: 'Allow',
+          // Without InvokeModelWithResponseStream, so no streaming.
+          Action: 'bedrock:InvokeModel',
+          // No account number: a foundation model belongs to AWS. An inference profile would have one.
+          Resource: 'arn:aws:bedrock:us-east-2::foundation-model/amazon.nova-lite-v1:0',
+        }],
+      },
+    }],
+  });
+});
+
+test('no other role or policy has a right for the AI, so GitHub cannot call it itself', () => {
+  const { IncidentAiRole, ...others } = resources;
+  assert.match(JSON.stringify(IncidentAiRole), /bedrock:/);
+  assert.doesNotMatch(JSON.stringify(others), /bedrock/i);
 });
 
 // Every policy of every role, also one that is added later.
@@ -536,6 +583,11 @@ test('with names of the real length, every policy stays below the limit of AWS',
   }
 });
 
+test('the template stays below the smaller limit of AWS', () => {
+  // The console uploads it to a bucket, and then 1 MB is allowed. Below 51200 bytes, every other way works too.
+  assert.ok(statSync(new URL('../aws/foundation.yaml', import.meta.url)).size <= 51_200);
+});
+
 test('the state bucket is private, encrypted and versioned, and keeps old versions for 30 days', () => {
   const { Tags, ...bucket } = resources.StateBucket.Properties;
   // Exact, so there is no other setting that could open it. The bucket policy is checked below.
@@ -574,16 +626,18 @@ test('the state bucket only accepts HTTPS, and its policy gives nobody a right',
   });
 });
 
-test('the registry never overwrites a tag and keeps the newest 10 images', () => {
-  const { Tags, LifecyclePolicy, ...registry } = resources.Registry.Properties;
-  // No RepositoryPolicyText either: it could give others access.
-  assert.deepEqual(registry, { RepositoryName: 'notes-api', ImageTagMutability: 'IMMUTABLE', EmptyOnDelete: true });
-  const { rules } = JSON.parse(LifecyclePolicy.LifecyclePolicyText);
-  assert.deepEqual(rules.map(({ selection, action }) => ({ selection, action })), [{
-    selection: { tagStatus: 'any', countType: 'imageCountMoreThan', countNumber: 10 },
-    action: { type: 'expire' },
-  }]);
-});
+for (const [resource, RepositoryName] of [['Registry', 'notes-api'], ['IncidentAiRegistry', 'incident-ai']]) {
+  test(`the registry ${RepositoryName} never overwrites a tag and keeps the newest 10 images`, () => {
+    const { Tags, LifecyclePolicy, ...registry } = resources[resource].Properties;
+    // No RepositoryPolicyText either: it could give others access.
+    assert.deepEqual(registry, { RepositoryName, ImageTagMutability: 'IMMUTABLE', EmptyOnDelete: true });
+    const { rules } = JSON.parse(LifecyclePolicy.LifecyclePolicyText);
+    assert.deepEqual(rules.map(({ selection, action }) => ({ selection, action })), [{
+      selection: { tagStatus: 'any', countType: 'imageCountMoreThan', countNumber: 10 },
+      action: { type: 'expire' },
+    }]);
+  });
+}
 
 test('deleting the stack removes everything', () => {
   for (const [name, resource] of Object.entries(resources)) {
