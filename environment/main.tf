@@ -212,8 +212,8 @@ resource "aws_eks_addon" "pod_identity" {
 }
 
 # The DNS server of the cluster, two copies. EKS installs it by itself, but lets both copies start on one node: on 2026-12-29 the drills ended
-# that node, and nobody found a name until Kubernetes had replaced both. As an add-on, we can say that they never share a node. With one copy
-# lost, there is always another node for a new one.
+# that node, and requests failed for 100 seconds. The loss of both copies is the likely cause, but no log proves it. As an add-on, we can say that
+# they never share a node. With one copy lost, there is always another node for a new one.
 # No version is named: AWS then takes its default for this version of Kubernetes. The add-on is only created and deleted, never
 # changed, so GitHub needs no right to update it.
 resource "aws_eks_addon" "coredns" {
