@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { read } from './check-charts.js';
 import { imageOf, render } from './charts.js';
 import { createAws } from './check-foundation.js';
@@ -215,7 +216,8 @@ export async function throughTunnel({ kubectl, send, sleep, clock, limit, what, 
 export async function testGateway(send, { limit = 10, sleep = pause, now = () => performance.now() } = {}) {
   const expect = (condition, problem) => { if (!condition) throw new Error(`the test through the gateway failed: ${problem}`); };
   const shown = ({ status, text }) => `${status} ${safe(text, 100)}`;
-  const post = () => send('POST', '/notes', { body: JSON.stringify({ text: 'from deploy' }) });
+  const incident = { title: 'Test by the job deploy', severity: 'low' };
+  const post = () => send('POST', '/incidents', { body: JSON.stringify(incident) });
 
   let started = now();
   let created = await post();
@@ -224,10 +226,11 @@ export async function testGateway(send, { limit = 10, sleep = pause, now = () =>
     started = now();
     created = await post();
   }
-  expect(created.status === 201, `creating a note gives ${shown(created)}, not 201`);
-  const { id } = JSON.parse(created.text);
-  const note = await send('GET', `/notes/${id}`);
-  expect(note.status === 200 && JSON.parse(note.text).text === 'from deploy', `reading the note gives ${shown(note)}`);
+  expect(created.status === 201, `creating an incident gives ${shown(created)}, not 201`);
+  const stored = JSON.parse(created.text);
+  const path = `/incidents/${stored.id}`;
+  const found = await send('GET', path);
+  expect(found.status === 200 && isDeepStrictEqual(JSON.parse(found.text), { ...stored, ...incident, entries: [] }), `reading the incident gives ${shown(found)}, not what was created`);
 
   // Several at once if there are many, or they would take longer than the minute.
   let next = 3;
@@ -235,7 +238,7 @@ export async function testGateway(send, { limit = 10, sleep = pause, now = () =>
     while (next <= limit) {
       const number = next;
       next += 1;
-      const answer = await send('GET', `/notes/${id}`);
+      const answer = await send('GET', path);
       expect(answer.status === 200, `request ${number} of ${limit} gives ${shown(answer)}, not 200`);
     }
   }));
@@ -245,21 +248,19 @@ export async function testGateway(send, { limit = 10, sleep = pause, now = () =>
     ['two forged addresses', { 'x-forwarded-for': '198.51.100.9, 203.0.113.8' }],
   ];
   for (const [name, headers] of over) {
-    const answer = await send('GET', '/notes', { headers });
+    const answer = await send('GET', '/incidents', { headers });
     expect(now() - started < 55_000, 'the requests took almost a minute, so the limit could not be tested');
     expect(answer.status === 429, `${name} gives ${shown(answer)}, not 429`);
   }
 
   // Envoy itself answers 404 with an empty body. The app always answers with text.
-  for (const path of ['/metrics', '/ready', '/health', '/', '/notesx', '/incidentsx']) {
-    const answer = await send('GET', path);
-    expect(answer.status === 404 && answer.text === '', `${path} gives ${shown(answer)}, not the 404 of the gateway`);
+  for (const other of ['/metrics', '/ready', '/health', '/', '/notes', '/notes/1', '/incidentsx']) {
+    const answer = await send('GET', other);
+    expect(answer.status === 404 && answer.text === '', `${other} gives ${shown(answer)}, not the 404 of the gateway`);
   }
-  // Also below /incidents: the version that runs here may not know them, but the gateway passes them on.
-  const detours = ['/../metrics', '/%2e%2e/metrics', '/..%2fmetrics', '\\..\\metrics', '/../ready', '/../health'];
-  for (const path of ['/notes', '/incidents'].flatMap((start) => detours.map((rest) => `${start}${rest}`))) {
-    const answer = await send('GET', path);
-    expect(answer.status >= 300 && answer.status < 500, `${path} gives ${shown(answer)}, so it leads around the limits of the gateway`);
+  for (const rest of ['/../metrics', '/%2e%2e/metrics', '/..%2fmetrics', '\\..\\metrics', '/../ready', '/../health']) {
+    const answer = await send('GET', `/incidents${rest}`);
+    expect(answer.status >= 300 && answer.status < 500, `/incidents${rest} gives ${shown(answer)}, so it leads around the limits of the gateway`);
   }
 }
 

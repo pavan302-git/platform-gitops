@@ -1,7 +1,9 @@
 # Two versions of notes-api, each as the full commit id on main of notes-api, 40 characters. README.md says how to choose them.
 # "up" first installs "before", and then releases "version" in steps. They may be the same.
-# "before" must have the setting RATE_LIMIT_MAX, so it cannot be older than 5f0d232. "version" must know incidents, so it cannot be older than cc75250.
-# These two differ in the incidents: "before" has none, and "version" brings a migration that only adds two tables.
+# Neither can be older than cc75250, the first one with incidents: "deploy" creates one in "before", and "releases" one in "version".
+# 0324590 and every later version delete the table of the notes. Never combine one of them with a version older than 52bdaf4, which still uses that
+# table: its requests about notes would get a 503. Nothing checks this, and "up" could even be green, because the gateway passes on only /incidents.
+# These two: 52bdaf4 has no code for notes, and 0324590 is the same with the migration that deletes their table.
 # Only zeros mean that nobody has chosen one yet: then "up" refuses.
-version: "cc7525088918d178a9cd2048e2c7e48a56a4cda2"
-before: "c7a0dd2b0d4a27de22ad2b2206ed5d0ea31425bf"
+version: "0324590a1090a64256333c2c68c11f1e75029ecf"
+before: "52bdaf40d66cc87ffeef153677330e7d75bf9912"

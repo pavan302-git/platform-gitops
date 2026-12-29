@@ -14,8 +14,8 @@ spec:
       allowedRoutes:
         namespaces: { from: Same }
 ---
-# Only /notes, /incidents and what is below them. /metrics, /ready and /health get a 404 from Envoy.
-# One rule for both, so that the weights of a release always count for both. A version without incidents answers 404 to them itself.
+# Only /incidents and what is below it. Everything else, such as /metrics, /ready, /health and /notes, gets a 404 from Envoy.
+# One rule, so that the weights of a release count for every request.
 # Argo Rollouts changes the weights during a release. Argo CD leaves them alone: see cluster/applications.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -28,7 +28,6 @@ spec:
     - { group: gateway.networking.k8s.io, kind: Gateway, name: notes-api }
   rules:
     - matches:
-        - path: { type: PathPrefix, value: /notes }
         - path: { type: PathPrefix, value: /incidents }
       backendRefs:
         - { group: "", kind: Service, name: notes-api, port: 80, weight: 100 }
@@ -48,7 +47,7 @@ spec:
     - { group: gateway.networking.k8s.io, kind: HTTPRoute, name: notes-api }
   timeout:
     tcp: { connectTimeout: 1s }
-  # Only if no connection was made. Otherwise the app could already have stored a note, and a second try would store it twice.
+  # Only if no connection was made. Otherwise the app could already have stored an incident, and a second try would store it twice.
   retry:
     numRetries: 2
     retryOn: { triggers: [connect-failure] }

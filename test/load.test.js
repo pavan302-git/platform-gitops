@@ -12,7 +12,15 @@ import { EVERY, startLoad } from '../cluster/notes-api/files/load.mjs';
 
 async function run(answer, options, enough) {
   const seen = [];
-  const server = createServer((incoming, outgoing) => { seen.push(`${incoming.method} ${incoming.url}`); answer(outgoing, seen.length); });
+  const bodies = [];
+  const server = createServer((incoming, outgoing) => {
+    seen.push(`${incoming.method} ${incoming.url}`);
+    if (incoming.method === 'POST') {
+      let body = '';
+      incoming.on('data', (part) => { body += part; }).on('end', () => bodies.push([incoming.headers['content-type'], body]));
+    }
+    answer(outgoing, seen.length);
+  });
   await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
   const lines = [];
   const stop = startLoad(`http://127.0.0.1:${server.address().port}`, { every: 5, report: 10, log: (line) => lines.push(JSON.parse(line)), ...options });
@@ -23,14 +31,17 @@ async function run(answer, options, enough) {
     server.closeAllConnections();
     server.close();
   }
-  return { seen, lines };
+  return { seen, bodies, lines };
 }
 
-test('it writes, reads the list and reads one note, and counts every kind of answer', { timeout: 20_000 }, async () => {
-  const { seen, lines } = await run((outgoing, number) => { outgoing.writeHead(number % 4 === 0 ? 503 : 200).end('x'); }, {}, (answers) => answers[503] >= 10);
+test('it creates an incident, reads the list and reads one incident, and counts every kind of answer', { timeout: 20_000 }, async () => {
+  const { seen, bodies, lines } = await run((outgoing, number) => { outgoing.writeHead(number % 4 === 0 ? 503 : 200).end('x'); }, {}, (answers) => answers[503] >= 10);
   const round = seen.slice(0, 20);
-  assert.deepEqual([...new Set(round)].sort(), ['GET /notes', 'GET /notes/1', 'POST /notes']);
-  assert.deepEqual(['POST /notes', 'GET /notes', 'GET /notes/1'].map((each) => round.filter((one) => one === each).length), [1, 10, 9]);
+  assert.deepEqual([...new Set(round)].sort(), ['GET /incidents', 'GET /incidents/1', 'POST /incidents']);
+  assert.deepEqual(['POST /incidents', 'GET /incidents', 'GET /incidents/1'].map((each) => round.filter((one) => one === each).length), [1, 10, 9]);
+  // Exactly what docs/api.md in notes-api asks for. With anything else, every one of these would be a 400, and nobody would count it as failed.
+  assert.equal(bodies[0][0], 'application/json');
+  assert.deepEqual(JSON.parse(bodies[0][1]), { title: 'From the load program', severity: 'low' });
   const { answers } = lines.at(-1);
   assert.deepEqual(Object.keys(answers), ['200', '503']);
   assert.ok(answers[200] >= 28);
@@ -63,7 +74,7 @@ test('it starts as a program from a ConfigMap, where every file is a link', { ti
   const child = spawn(process.execPath, [program], { env: { ...process.env, TARGET: `http://127.0.0.1:${server.address().port}` }, stdio: 'ignore' });
   t.after(() => { child.kill('SIGKILL'); server.closeAllConnections(); server.close(); });
   const ended = new Promise((resolve) => { child.on('exit', (code) => resolve(`it ended with code ${code}`)); });
-  assert.equal(await Promise.race([request, ended]), 'POST /notes');
+  assert.equal(await Promise.race([request, ended]), 'POST /incidents');
 });
 
 test('it stays below the rate limit of the app, with some room', () => {

@@ -346,7 +346,7 @@ test('red if the bad release goes through', async () => {
   assert.equal(world.applied.length, 3, 'the wrong setting is taken back');
   assert.equal(world.promoted, 1, 'the good version comes back without steps');
   assert.match(world.text, /The wrong setting: taken back, and everything is healthy/);
-  assert.match(world.text, /Until it is taken back, every request about notes gets a 503/);
+  assert.match(world.text, /Until it is taken back, every request gets a 503/);
   assert.ok(world.time < UNTIL.end);
   await red({ bad: { goes: 'through' } }, /Bad release: the bad version went through/);
 });
@@ -415,7 +415,7 @@ test('red if the wrong setting cannot be taken back, and the report says so', as
 test('red if the bad version went through and the good one does not come back in time, and the report says what a client sees', async () => {
   const world = await red({ bad: { errors: 0 }, returns: false }, /went through.*taking the wrong setting back took too long/);
   assert.equal(world.promoted, 1);
-  assert.match(world.text, /no longer in the application in Argo CD, but the app was not healthy in time.*the bad version gets all requests, so every request about notes gets a 503.*down ends it/);
+  assert.match(world.text, /no longer in the application in Argo CD, but the app was not healthy in time.*the bad version gets all requests, so every request gets a 503.*down ends it/);
   // Another version, because main has changed meanwhile, has not passed. So it does not come back at once.
   const other = await red({ bad: { errors: 0 }, comesBack: 'other' }, /taking the wrong setting back took too long/);
   assert.equal(other.promoted, undefined);

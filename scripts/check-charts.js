@@ -256,7 +256,7 @@ const RULES = {
   },
 
   // The exact text, because more would be dangerous. With "passive", the 5xx of a bad new version would take it away from Prometheus.
-  // With another reason to repeat a request, a note could be stored twice.
+  // With another reason to repeat a request, an incident could be stored twice.
   'the gateway leaves out a copy that does not answer, and nothing else'({ 'notes-api': objects }) {
     const policies = objects.filter(({ kind }) => kind === 'BackendTrafficPolicy');
     return policies.length === 1 && same(policies[0].spec, {
@@ -270,13 +270,13 @@ const RULES = {
     }) ? [] : ['notes-api: the gateway treats the copies of the app in another way'];
   },
 
-  'the gateway only passes on /notes and /incidents, with one rule for both'(charts) {
+  'the gateway only passes on /incidents, with one rule'(charts) {
     const routes = everything(charts).filter(({ object }) => /Route$|^ListenerSet$/.test(object.kind));
     const rules = [{
-      matches: ['/notes', '/incidents'].map((value) => ({ path: { type: 'PathPrefix', value } })),
+      matches: [{ path: { type: 'PathPrefix', value: '/incidents' } }],
       backendRefs: [['notes-api', 100], ['notes-api-canary', 0]].map(([name, weight]) => ({ group: '', kind: 'Service', name, port: 80, weight })),
     }];
-    return routes.length === 1 && routes[0].object.kind === 'HTTPRoute' && same(routes[0].object.spec.rules, rules) ? [] : ['notes-api: there must be exactly one route, with one rule for /notes and /incidents'];
+    return routes.length === 1 && routes[0].object.kind === 'HTTPRoute' && same(routes[0].object.spec.rules, rules) ? [] : ['notes-api: there must be exactly one route, with one rule for only /incidents'];
   },
 
   'Argo CD may install exactly what our charts contain, from main of this repository'(charts) {

@@ -147,7 +147,7 @@ test('if the wrong setting is not taken back, the report says what a client sees
   const line = (isOut, serving) => /^The wrong setting: .*$/m.exec(write({ problems: ['x'], restored: 'no', left: { isOut, serving } }))[0];
   assert.match(line(false, 'old'), /perhaps still in the application in Argo CD.*the old version gets all requests.*down ends it/);
   assert.match(line(false, 'part'), /a part of the requests.*503/);
-  assert.match(line(true, 'bad'), /no longer in the application in Argo CD, but the app was not healthy in time.*the bad version gets all requests, so every request about notes gets a 503/);
+  assert.match(line(true, 'bad'), /no longer in the application in Argo CD, but the app was not healthy in time.*the bad version gets all requests, so every request gets a 503/);
   assert.match(line(true, 'unknown'), /nobody knows which version answers/);
   assert.match(line(true, 'old'), /no longer in the application.*the old version gets all requests/);
 });

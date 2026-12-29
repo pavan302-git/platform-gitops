@@ -120,14 +120,15 @@ const broken = {
   'as many copies of the gateway as nodes': [(find) => { find('envoy-gateway', 'EnvoyProxy').spec.provider.kubernetes.envoyDeployment.replicas = 3; }, /not have two copies on different nodes/],
   'old copies of the app that count for the new version': [(find) => { delete find('notes-api', 'Rollout').spec.template.spec.topologySpreadConstraints[0].matchLabelKeys; }, /not spread over the nodes/],
   'a gateway that hides the errors of a bad version': [(find) => { find('notes-api', 'BackendTrafficPolicy').spec.healthCheck.passive = { consecutive5XxErrors: 5 }; }, /treats the copies of the app in another way/],
-  'a gateway that could store a note twice': [(find) => { find('notes-api', 'BackendTrafficPolicy').spec.retry.retryOn.triggers.push('reset'); }, /treats the copies of the app in another way/],
+  'a gateway that could store an incident twice': [(find) => { find('notes-api', 'BackendTrafficPolicy').spec.retry.retryOn.triggers.push('reset'); }, /treats the copies of the app in another way/],
   'a gateway that asks nobody': [(find, charts) => { charts['notes-api'] = charts['notes-api'].filter(({ kind }) => kind !== 'BackendTrafficPolicy'); }, /treats the copies of the app in another way/],
 
   'a route for everything': [(find) => { find('notes-api', 'HTTPRoute').spec.rules[0].matches[0].path.value = '/'; }, /exactly one route/],
   'a route without /incidents': [(find) => { find('notes-api', 'HTTPRoute').spec.rules[0].matches.pop(); }, /exactly one route/],
+  'a route for /notes too': [(find) => { find('notes-api', 'HTTPRoute').spec.rules[0].matches.unshift({ path: { type: 'PathPrefix', value: '/notes' } }); }, /exactly one route/],
   'a route for /metrics too': [(find) => { find('notes-api', 'HTTPRoute').spec.rules[0].matches.push({ path: { type: 'PathPrefix', value: '/metrics' } }); }, /exactly one route/],
-  'a route for everything that begins like /incidents': [(find) => { find('notes-api', 'HTTPRoute').spec.rules[0].matches[1].path = { type: 'RegularExpression', value: '/incidents.*' }; }, /exactly one route/],
-  'a second rule, whose shares could differ': [(find) => { const { rules } = find('notes-api', 'HTTPRoute').spec; rules.push({ ...rules[0], matches: rules[0].matches.splice(1) }); }, /exactly one route, with one rule/],
+  'a route for everything that begins like /incidents': [(find) => { find('notes-api', 'HTTPRoute').spec.rules[0].matches[0].path = { type: 'RegularExpression', value: '/incidents.*' }; }, /exactly one route/],
+  'a second rule, whose shares could differ': [(find) => { const { rules } = find('notes-api', 'HTTPRoute').spec; rules.push(structuredClone(rules[0])); }, /exactly one route, with one rule/],
   'a second route': [(find, charts) => { charts['envoy-gateway'].push(structuredClone(find('notes-api', 'HTTPRoute'))); }, /exactly one route/],
 
   'a kind that is not allowed': [(find, charts) => charts['external-secrets'].push({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'x' }, spec: { containers: [] } }), /but the charts contain .*\/Pod/],

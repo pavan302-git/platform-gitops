@@ -6,7 +6,7 @@ Where [notes-api](https://github.com/pavan302-git/notes-api) runs. It has two pa
   a place for the state of Terraform, and an email before costs surprise us. It costs cents per month, and
   nothing in it is paid by the hour.
 - **An environment that removes itself.** An EKS cluster with three nodes and a Postgres database, for 1 hour. In the
-  cluster, Argo CD installs notes-api and a gateway from this repository. The gateway passes on only `/notes` and `/incidents`. Then two releases
+  cluster, Argo CD installs notes-api and a gateway from this repository. The gateway passes on only `/incidents`. Then two releases
   show that a bad version is taken back, and in between a test records an incident. If you want, `drills` then breaks
   three things on purpose and measures what a client notices. It costs about 27 cents per hour.
 
@@ -93,12 +93,16 @@ Argo CD and the gateway, but no secrets, and you cannot change anything. Without
 `cluster/notes-api/version.yaml` names two versions of notes-api. Each is the full commit id, 40 characters, of a commit on `main` of
 `notes-api`. As long as one has only zeros, `up` refuses, before it creates anything. It also refuses if the registry does not have both images.
 
-- **`version`:** the one that you want. `up` releases it in steps. It must know incidents, so it cannot be older than `cc75250`. Otherwise `releases` is red.
+- **`version`:** the one that you want. `up` releases it in steps.
 - **`before`:** the one that `up` installs first. Normally the value that `version` had until now.
-- **Both can be the same.** The releases still happen, and the report says so. But `before` also needs
-  the setting `RATE_LIMIT_MAX` of ticket 016, so it cannot be older than `5f0d232`. Without it, the test of `deploy` fails.
-- **Now:** `before` knows no incidents, and `version` does. Its migration only adds two tables. During the release, the old version answers 404
-  to `/incidents`. That is expected.
+- **Both can be the same.** The releases still happen, and the report says so.
+- **Neither can be older than `cc75250`,** the first one with incidents. `deploy` creates an incident in `before`: an older one answers 404, `deploy` is
+  red, and nothing is released. `releases` creates one in `version`: with an older one it is red.
+- **`0324590` and every later version can only follow `52bdaf4` or a later one.** They delete the table of the notes for good, while `before` still
+  runs. A version older than `52bdaf4` still uses that table: its requests about notes would get a 503, also after a release that was stopped. So never go
+  back behind `52bdaf4` either. **Nothing checks this, and `up` could even be green,** because the gateway passes on only `/incidents`.
+- **Now:** `before` is `52bdaf4`, without any code for notes. `version` is `0324590`, the same with the migration that deletes their table. It waits at
+  most 5 seconds for the table, otherwise it fails and changes nothing. This has not run on AWS yet.
 
 1. In `notes-api`, open Actions, the newest green run of `verify` on `main`, and its job `publish`: it uploaded the image. Or open ECR
    in the AWS console, in us-east-2, the repository `notes-api`: the tag of the image is the commit id. It must contain ticket 020,
@@ -144,7 +148,7 @@ and 14 minutes. AWS can be slower or faster.
 - **Installing, 4 minutes:** `deploy` stops after 18, and GitHub after 20.
 - **The two releases, 8 and a half minutes:** the good one 5, the bad one 2 and a half, and taking the wrong setting back less than 1. The script
   stops after 17, and GitHub after 20. They also never run into the last 5 minutes of the hour. About 35 minutes are left for you.
-- **The incident between them:** some seconds, an estimate, because it has not run on AWS yet. The check gives up after 2 minutes, and closing its
+- **The incident between them, about 2 seconds with the tunnel:** measured on 2026-12-28. The check gives up after 2 minutes, and closing its
   tunnel can take half a minute more. It ends so early that the bad release keeps its time, and the 17 minutes stay the same.
 - **Creating, 12 minutes:** the cluster 8, then the nodes 2 and a half. The database takes 5, at the same time as the cluster.
 - **Removing, 12 minutes:** the nodes 8, then the cluster 2 and a half. The database takes 2, at the same time as the nodes.
@@ -174,7 +178,7 @@ Open the run of `up` and its page Summary. The report is below the jobs. It also
 - **Incident:** after the good release, `releases` creates an incident through the gateway, adds an entry, resolves it and reads it back. Each
   answer must be what was sent. The table shows each step, or which one failed. "not tried" means that an earlier one failed, and "not checked"
   that the good release failed or that there was no time. A failed step makes `releases` red, but the bad release still runs, because it tests something else.
-- **2. Bad release:** the same version with a wrong setting for the database. It starts and says that it is ready, but every request about notes
+- **2. Bad release:** the same version with a wrong setting for the database. It starts and says that it is ready, but every request
   fails with 503. It should be stopped after 10 percent, because of its share of errors. That setting is never in git.
 - **"Requests that failed":** what the program in the cluster saw that sends steady requests, 4 to 5 in a second. In the bad release,
   those of the bad version do not count, so this shows whether the old version went on answering. More than 1 percent is red.
@@ -191,7 +195,7 @@ The workflow `drills` causes three real failures. The program `load` in the clus
 | Drill | What happens | Requests may fail for | Everything healthy within |
 |---|---|---|---|
 | A copy of the app is killed | It gets no time to finish anything | 10 seconds | 2 minutes |
-| The database restarts | Through AWS. No copy of the app may restart, and a note from before must still be there | 2 minutes | no goal, it waits up to 4 minutes |
+| The database restarts | Through AWS. No copy of the app may restart, and an incident from before must still be there, unchanged | 2 minutes | no goal, it waits up to 4 minutes |
 | A node is ended | AWS ends the machine, without an orderly shutdown. It holds one of the two copies of the gateway and of the app | 1 minute | 8 minutes |
 
 The limits are goals. **Measured in the first run,** on 2026-12-28. That is only one run, and AWS can be slower:
@@ -298,6 +302,7 @@ start it again.
     `cluster/`, "Insufficient memory" too little room on the three nodes.
   - **"exceeded quota":** something in a chart asked for a load balancer or a disk. The cluster refused, as it should. Switch it off in `values.yaml`.
   - **"the test through the gateway failed" or "no tunnel to the gateway":** everything runs, but a request got the wrong answer. The message says which.
+    "creating an incident gives 404" with `not_found` means that `before` is too old, see "Choose the version".
   - **"another version runs":** something else changed the application while `up` was running. Run `down`, and then `up`.
   - **`argo-rollouts` does not get ready:** at its start it downloads the plugin, 78 MB, from GitHub, and compares it. Its log says whether the
     download or the sha256 is the problem. It tries again by itself.
@@ -319,7 +324,7 @@ start it again.
   - **"it went through with ... good analyses, not 2":** the version runs, but Prometheus was not asked twice. The steps in
     `cluster/notes-api/templates/app.yaml` are not what they should be, or Argo Rollouts saw nothing new.
   - **"the bad version went through":** the most important alarm. Nothing would stop a bad version of yours either. From then on, **every request
-    about notes gets a 503**, until the job brings the good version back. That should take about 2 minutes, an estimate. Compare the answers of
+    gets a 503**, until the job brings the good version back. That should take about 2 minutes, an estimate. Compare the answers of
     Prometheus in the report with the limits, and correct `cluster/notes-api/templates/analysis.yaml` before you release anything.
   - **"stopped, but not because of its numbers":** it was stopped, but the test proves nothing. The text after it says why.
   - **"too few requests":** the program `load` sends too little, or most of its requests get a 429. Look at its pod in the namespace `notes-api`.
@@ -341,7 +346,7 @@ start it again.
     - **"no longer in the application in Argo CD, but the app was not healthy in time":** the good version may still come back by itself.
     - **"the old version gets all requests":** clients notice nothing.
     - **"the bad version still gets a part of the requests":** those requests get a 503.
-    - **"the bad version gets all requests":** every request about notes gets a 503.
+    - **"the bad version gets all requests":** every request gets a 503.
     - **"nobody knows which version answers":** the cluster gave no answer. Run `down`.
   - **There is no report:** somebody cancelled the job, or GitHub stopped it. Then nobody took the wrong setting back either, if the bad release had
     already started: everything from the list above is possible. Run `down`.
@@ -381,10 +386,11 @@ start it again.
   - **"nothing was killed: the program that should do it has failed":** it did not find the process of the copy, or was not allowed to end it. Look at the pod
     `drill-kill` in `notes-api`, if it is still there. If it happens again, the program in `scripts/drills.js` does not fit to the nodes any more.
   - **"the copy ended with code ..., not because of signal 9":** it ended for another reason. The drill proves nothing. Start it again.
-  - **The database: "asking the database when it started" or "writing a note":** nothing was broken. The app, the database or the gateway did not answer these
+  - **The database: "asking the database when it started" or "writing an incident":** nothing was broken. The app, the database or the gateway did not answer these
     questions in time. The reason follows. Run `verify-environment`.
-  - **"a copy of the app restarted" or "the note from before the drill is gone":** a fault in the app or in the database. Look at the pods in `notes-api`.
-    **"reading the note":** the gateway gave no usable answer, so nobody knows whether the note is still there.
+  - **"a copy of the app restarted", "the incident from before the drill is gone" or "the incident from before the drill is different now":** a fault in
+    the app or in the database. Look at the pods in `notes-api`.
+    **"reading the incident":** the gateway gave no usable answer, so nobody knows whether the incident is still there.
   - **The node: "no node holds exactly one copy of the gateway and one of the app":** the copies are spread in another way in this environment. Losing a node
     would show something else, so nothing was ended. Start `drills` again in the next environment.
   - **"Kubernetes does not say which machine the node is":** its address has another form than expected. Nothing was ended. `scripts/drills.js` needs a change.
