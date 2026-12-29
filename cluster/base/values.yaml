@@ -6,3 +6,4 @@ namespaces:
   - argo-rollouts
   - prometheus
   - notes-api
+  - incident-ai

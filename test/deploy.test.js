@@ -7,22 +7,24 @@ import { test } from 'node:test';
 import { render } from '../scripts/charts.js';
 import { read } from '../scripts/check-charts.js';
 import { ask, createDeploy, createKubectl, isRunning, safe, stateOf, testGateway, UNTIL } from '../scripts/deploy.js';
-import { checkImage, readBefore, readVersion } from '../scripts/version.js';
+import { checkImage, readBefore, readIncidentAi, readVersion } from '../scripts/version.js';
 
 const MINUTE = 60_000;
 const TAG = 'a1'.repeat(20);
+const AI_TAG = 'c3'.repeat(20);
+const AI_IMAGE = `ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/incident-ai:${AI_TAG}`;
 const GREEN = { sync: { status: 'Synced' }, health: { status: 'Healthy' }, operationState: { phase: 'Succeeded' } };
 const refusal = (code) => Object.assign(new Error(`could not check: An error occurred (${code})`), { code });
 const items = (list) => JSON.stringify({ items: list });
 const pod = (name, namespace, status, image = `ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api:${TAG}`) =>
   ({ metadata: { name, namespace }, spec: { containers: [{ image }] }, status });
 const gateway = (status, message) => [{ metadata: { name: 'notes-api' }, status: { conditions: [{ type: 'Accepted', status: 'True' }, { type: 'Programmed', status, message }] } }];
-const route = (weight) => [{ metadata: { name: 'notes-api' }, spec: { rules: [{ backendRefs: [{ name: 'notes-api', weight: 100 - weight }, { name: 'notes-api-canary', weight }] }] } }];
+const route = (weight) => [{ metadata: { name: 'incident-ai' }, spec: { rules: [{ backendRefs: [{ name: 'incident-ai', weight: 100 }] }] } }, { metadata: { name: 'notes-api' }, spec: { rules: [{ backendRefs: [{ name: 'notes-api', weight: 100 - weight }, { name: 'notes-api-canary', weight }] }] } }];
 const READY = { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] };
 
 // states: what Argo CD says about an application, once it is installed. answers: what else the cluster says, by kind.
 // refuses: a kubectl command that fails, as often as the number says. Time only passes while the script sleeps.
-function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image = {}, tunnels = [], send, test: through = async () => {}, version = () => TAG, before = version } = {}) {
+function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image = {}, tunnels = [], send, test: through = async () => {}, version = () => TAG, before = version, incidentAi = () => ({ version: AI_TAG, before: AI_TAG }) } = {}) {
   const world = { time: 0, applied: [], asked: [], asks: [], logs: [], open: 0, opened: [], tested: 0 };
   const installed = new Set();
   const aws = (service, command, ...args) => {
@@ -52,6 +54,8 @@ function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image
     const [, kind] = args;
     if (kind === 'applications.argoproj.io') return items([...installed].map((app) => ({ metadata: { name: app }, status: states[app] ?? GREEN })));
     const normal = { pods: [pod('app-1', 'notes-api', READY), pod('app-2', 'notes-api', READY)], 'gateways.gateway.networking.k8s.io': gateway('True'), 'httproutes.gateway.networking.k8s.io': route(0) };
+    // The copies of incident-ai are asked for on their own.
+    if (command.startsWith('get pods') && args.includes('incident-ai')) return items(answers.ai ?? [pod('ai-1', 'incident-ai', READY, AI_IMAGE), pod('ai-2', 'incident-ai', READY, AI_IMAGE)]);
     const answer = answers[kind] ?? normal[kind] ?? [];
     return items(typeof answer === 'function' ? answer(world) : answer);
   };
@@ -64,9 +68,9 @@ function pretend({ states = {}, answers = {}, refuses = {}, database = {}, image
     assert.equal(world.open, 1, 'never two at once: they use the same port');
     return { problem: () => problem && 'it ended with code 1', complaint: () => problem ?? '', close: async () => { world.open -= 1; } };
   };
-  const applications = ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api'].map((name) => JSON.stringify({ kind: 'Application', metadata: { name } }));
+  const applications = ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api', 'incident-ai'].map((name) => JSON.stringify({ kind: 'Application', metadata: { name } }));
   const operations = createDeploy({
-    account: 'ACCOUNT', aws, kubectl, version, before,
+    account: 'ACCOUNT', aws, kubectl, version, before, incidentAi,
     renderChart: (chart, settings) => {
       if (settings) world.settings = settings;
       return chart === 'applications' ? ['{"kind":"AppProject","metadata":{"name":"notes-api"}}', ...applications].join('\n---\n') : `chart ${chart}`;
@@ -82,10 +86,11 @@ test('deploy installs in the right order and tests through the gateway', async (
   const { deploy, world, log } = pretend();
   await deploy();
   assert.deepEqual(world.applied.map((text) => text.match(/chart [\w-]+|(?<="name":")[\w-]+/g)), [
-    ['chart base'], ['chart argo-cd'], ['notes-api', 'external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus'], ['notes-api'],
+    ['chart base'], ['chart argo-cd'], ['notes-api', 'external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus'], ['notes-api'], ['incident-ai'],
   ]);
-  assert.deepEqual(world.settings, { registry: 'ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api', databaseHost: 'DATABASE', databaseSecret: 'rds!db-some-id', version: TAG, release: 'first' });
+  assert.deepEqual(world.settings, { registry: 'ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api', databaseHost: 'DATABASE', databaseSecret: 'rds!db-some-id', version: TAG, release: 'first', 'incidentAi.version': AI_TAG, 'incidentAi.release': 'first' });
   assert.match(world.asked[0], new RegExp(`^ecr describe-images --repository-name notes-api --image-ids imageTag=${TAG}$`));
+  assert.match(world.asked[1], new RegExp(`^ecr describe-images --repository-name incident-ai --image-ids imageTag=${AI_TAG}$`));
   assert.deepEqual([world.tested, world.opened.length, world.open], [1, 1, 0]);
   assert.match(log(), /The test through the gateway passed/);
   assert.ok(world.asked.every((command) => !/secret/i.test(command)), 'nothing asks the cluster for a secret');
@@ -106,7 +111,7 @@ test('deploy installs the version before, and refuses if one of the two is not t
   const image = `ACCOUNT.dkr.ecr.us-east-2.amazonaws.com/notes-api:${BEFORE}`;
   const { deploy, world, log } = pretend({ before: () => BEFORE, answers: { pods: [pod('app-1', 'notes-api', READY, image)] } });
   await deploy();
-  assert.deepEqual(world.asked.filter((each) => each.startsWith('ecr')).map((each) => each.split('=')[1]), [TAG, BEFORE]);
+  assert.deepEqual(world.asked.filter((each) => each.startsWith('ecr')).map((each) => each.split('=')[1]), [TAG, BEFORE, AI_TAG]);
   assert.deepEqual([world.settings.version, world.settings.release], [BEFORE, 'first']);
   assert.match(log(), new RegExp(`in the version ${BEFORE}`));
   await assert.rejects(pretend({ before: () => BEFORE }).deploy(), /another version runs, not b2b2/);
@@ -115,6 +120,29 @@ test('deploy installs the version before, and refuses if one of the two is not t
   assert.deepEqual([readVersion(text(BEFORE)), readBefore(text(BEFORE))], [TAG, BEFORE]);
   assert.throws(() => readBefore(text('0'.repeat(40))), /nobody has chosen a version/);
   assert.throws(() => readBefore(`version: "${TAG}"\n`), /the version before in .* is not a full commit id/);
+});
+
+test('deploy installs the version before of incident-ai, after notes-api, and is red if it does not run', async () => {
+  const BEFORE = 'd4'.repeat(20);
+  const incidentAi = () => ({ version: AI_TAG, before: BEFORE });
+  const image = AI_IMAGE.replace(AI_TAG, BEFORE);
+  const { deploy, world, log } = pretend({ incidentAi, answers: { ai: [pod('ai-1', 'incident-ai', READY, image)] } });
+  await deploy();
+  assert.deepEqual(world.asked.filter((each) => each.includes('--repository-name incident-ai')).map((each) => each.split('=')[1]), [AI_TAG, BEFORE]);
+  assert.equal(world.settings['incidentAi.version'], BEFORE);
+  assert.match(log(), new RegExp(`incident-ai runs, in the version ${BEFORE}`));
+  await assert.rejects(pretend({ incidentAi }).deploy(), /another version runs, not d4d4/);
+
+  const broken = pretend({ states: { 'incident-ai': { ...GREEN, health: { status: 'Degraded', message: 'a copy does not start' } } } });
+  await assert.rejects(broken.deploy(), /took too long: incident-ai is Synced, Degraded, Succeeded\. a copy does not start/);
+  assert.equal(broken.world.tested, 0);
+  // Without a healthy notes-api, incident-ai is not even installed.
+  const alone = pretend({ states: { 'notes-api': { ...GREEN, health: { status: 'Degraded' } } } });
+  await assert.rejects(alone.deploy(), /notes-api took too long/);
+  assert.ok(!alone.installed.has('incident-ai'));
+  const missing = pretend({ incidentAi: () => readIncidentAi(`version: "${'0'.repeat(40)}"\n`) });
+  await assert.rejects(missing.deploy(), /nobody has chosen a version of incident-ai yet: cluster\/incident-ai\/version\.yaml/);
+  assert.deepEqual(missing.world.applied, []);
 });
 
 test('deploy names the version that the registry no longer has', async () => {
@@ -316,17 +344,18 @@ test('a tunnel that never works makes deploy red, with what kubectl said last, a
   assert.equal(failing.world.open, 0);
 });
 
-// A gateway like ours: only /incidents, it tidies up paths, and it adds the address of the client. Behind it, an app like ours.
+// A gateway like ours: only /incidents and /summaries, it tidies up paths, and it adds the address of the client. Behind it, an app like ours.
 // tidy: false for no path, or a function that says for which. stored: what the app makes of a new incident.
 // trusts: which entry of X-Forwarded-For the app takes. Changes make it wrong on purpose.
 async function withGateway(changes, use) {
-  const { limit = 10, trusts = (list) => list.at(-1), isOpen = (path) => /^\/incidents(\/|$)/.test(path), before = {}, tidy: tidies = true, created = 201, stored = (incident) => incident } = changes;
+  const { limit = 10, trusts = (list) => list.at(-1), isOpen = (path) => /^\/incidents(\/|$)/.test(path), before = {}, tidy: tidies = true, summaries, created = 201, stored = (incident) => incident } = changes;
   const counts = { ...before };
   const incidents = [];
   const server = createServer(async (incoming, answer) => {
     const say = (status, body = '', headers = {}) => answer.writeHead(status, headers).end(body);
     const tidy = typeof tidies === 'function' ? tidies(incoming.url) : tidies;
     const path = tidy ? new URL(incoming.url.replaceAll('\\', '/'), 'http://x').pathname : incoming.url;
+    if (path === '/summaries') return summaries ? say(...summaries) : say(404, '{"error":"not_found"}');
     if (!isOpen(path)) return say(404);
     if (/metrics|ready|health/.test(path)) return say(tidy ? 404 : 200, 'inner page');
     const client = trusts([...(incoming.headers['x-forwarded-for']?.split(', ') ?? []), '127.0.0.1']);
@@ -367,6 +396,8 @@ test('the test through the gateway passes with a right gateway, and fails with e
     ['more than /incidents', { isOpen: (path) => /^\/incidents/.test(path) }, /\/incidentsx gives 429 .*, not the 404 of the gateway/],
     ['also /notes', { isOpen: (path) => /^\/(notes|incidents)(\/|$)/.test(path) }, /\/notes gives 429 .*, not the 404 of the gateway/],
     ['also what is below /notes', { isOpen: (path) => /^\/(notes\/|incidents(\/|$))/.test(path) }, /\/notes\/1 gives 429 .*, not the 404 of the gateway/],
+    ['no way to incident-ai', { summaries: [404] }, /the summary of an incident that does not exist gives 404 , not the 404 of incident-ai/],
+    ['incident-ai without notes-api', { summaries: [503, '{"error":"incidents_unavailable"}'] }, /the summary of an incident that does not exist gives 503/],
     ['incidents cannot be created', { created: 503 }, /creating an incident gives 503/],
     ['the incident is gone', { stored: () => undefined }, /reading the incident gives 404/],
     ['the incident has another title', { stored: (incident) => ({ ...incident, title: 'x' }) }, /reading the incident gives 200 .*, not what was created/],
@@ -603,7 +634,7 @@ test('the limits leave time for the diagnosis, before GitHub stops the job after
 test('verify-environment checks the app and the gateway, and only reads', async () => {
   const prepare = (options) => {
     const each = pretend(options);
-    ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api'].forEach((name) => each.installed.add(name));
+    ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', 'notes-api', 'incident-ai'].forEach((name) => each.installed.add(name));
     return each;
   };
   const green = prepare({ answers: { 'gateways.gateway.networking.k8s.io': gateway('True') } });
@@ -617,6 +648,8 @@ test('verify-environment checks the app and the gateway, and only reads', async 
     [{ refuses: { pods: Infinity } }, /could not check/],
     [{ answers: { 'httproutes.gateway.networking.k8s.io': route(10) } }, /a release runs: the new version gets 10 percent/],
     [{ answers: { 'httproutes.gateway.networking.k8s.io': [] } }, /could not check: the route/],
+    [{ answers: { ai: [pod('ai-1', 'incident-ai', READY)] } }, /1 copies of incident-ai are ready, not 2/],
+    [{ states: { 'incident-ai': { ...GREEN, health: { status: 'Progressing' } } } }, /incident-ai is Synced, Progressing/],
     [{ states: { prometheus: { ...GREEN, health: { status: 'Progressing' } } } }, /prometheus is Synced, Progressing/],
     [{ states: { 'argo-rollouts': { ...GREEN, health: { status: 'Degraded' } } } }, /argo-rollouts is Synced, Degraded/],
   ]) {

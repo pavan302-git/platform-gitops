@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { imageOf, render, runLocked } from '../scripts/charts.js';
-import { read, SETTINGS } from '../scripts/check-charts.js';
+import { QUERY, readNumbers } from '../scripts/blue-green.js';
+import { read, settingsFor, SETTINGS } from '../scripts/check-charts.js';
 
 const objects = read(render('notes-api', SETTINGS));
 const { metrics } = objects.find(({ kind }) => kind === 'AnalysisTemplate').spec;
@@ -85,11 +86,45 @@ test('good numbers pass; errors, slow answers, too few requests and no data do n
   for (const metric of metrics) assert.equal(decide(metric, Number.NaN, few), false);
 });
 
+test('the question of blue-green counts each version for itself, also a pod that is gone, and never notes-api', () => {
+  const pod = (hash, name) => `job="incident-ai",pod="${name}",pod_template_hash="${hash}"`;
+  const requests = (labels, status, values, route = '/summaries') => ({ series: `http_requests_total{${labels},method="POST",route="${route}",status="${status}"}`, values });
+  const calls = (labels, result, values) => ({ series: `ai_calls_total{${labels},result="${result}"}`, values });
+  const expected = {
+    old: { answers: { 200: 1, 404: 90 }, calls: { ok: 1 }, tokens: { input: 300, output: 100 } },
+    bad: { answers: { 503: 1 }, calls: { unavailable: 1 }, tokens: {} },
+  };
+  const samples = Object.entries(expected).flatMap(([hash, { answers, calls: made, tokens }]) => [['status', answers], ['result', made], ['kind', tokens]]
+    .flatMap(([label, values]) => Object.entries(values).map(([key, value]) => ({ labels: `{${label}="${key}",pod_template_hash="${hash}"}`, value }))));
+  writeFileSync(join(folder, 'blue-green.yml'), JSON.stringify({ evaluation_interval: '5s', tests: [{
+    interval: '5s',
+    input_series: [
+      // The first one is gone after 25 seconds, and the last number of it counts.
+      requests(pod('old', 'one'), 404, '10+10x4 stale'), requests(pod('old', 'two'), 404, '40x60'), requests(pod('old', 'two'), 200, '1x60'), requests(pod('bad', 'three'), 503, '1x4 stale'),
+      requests(pod('bad', 'three'), 404, '7x60', 'unmatched'), requests('job="notes-api",pod="four",pod_template_hash="other"', 404, '99x60'),
+      calls(pod('old', 'two'), 'ok', '1x60'), calls(pod('bad', 'three'), 'unavailable', '1x4 stale'),
+      { series: `ai_tokens_total{${pod('old', 'two')},kind="input"}`, values: '300x60' }, { series: `ai_tokens_total{${pod('old', 'two')},kind="output"}`, values: '100x60' },
+    ],
+    promql_expr_test: [{ expr: QUERY, eval_time: '4m', exp_samples: samples }],
+  }] }));
+  const { status, stdout, stderr } = promtool('test', 'rules', '/work/blue-green.yml');
+  assert.equal(status, 0, stdout + stderr);
+  // The script reads such an answer back into the same numbers.
+  const result = samples.map(({ labels, value }) => ({ metric: Object.fromEntries([...labels.matchAll(/(\w+)="([^"]*)"/g)].map(([, key, each]) => [key, each])), value: [0, String(value)] }));
+  assert.deepEqual(readNumbers(JSON.stringify({ status: 'success', data: { result } })), expected);
+});
+
 test('Prometheus accepts its settings, and gives each number the version that it belongs to', () => {
   writeFileSync(join(folder, 'prometheus.yml'), config);
   const { status, stdout, stderr } = promtool('check', 'config', '--syntax-only', '/work/prometheus.yml');
   assert.equal(status, 0, stdout + stderr);
-  const [{ scrape_configs: [{ relabel_configs: rules }] }] = read(config);
+  const [{ scrape_configs: [{ relabel_configs: rules }, { job_name: other, relabel_configs: others }] }] = read(config);
+  // The same for incident-ai, except for its name.
+  assert.deepEqual(JSON.parse(JSON.stringify(others).replaceAll('incident-ai', 'notes-api')), rules);
+  const beside = read(render('incident-ai', settingsFor('incident-ai')));
+  const { template } = beside.find(({ kind }) => kind === 'Rollout').spec;
+  assert.deepEqual([template.metadata.labels['app.kubernetes.io/name'], template.spec.containers[0].ports[0].name], [other, 'http']);
+  assert.ok(beside.filter(({ kind }) => kind !== 'Rollout').every((each) => !JSON.stringify(each.spec?.template ?? {}).includes('"app.kubernetes.io/name":"incident-ai"')), 'not from the load program');
   // Argo Rollouts gives each pod the label rollouts-pod-template-hash. Prometheus writes _ for every other sign.
   assert.deepEqual(rules.filter((rule) => rule.target_label), [
     { source_labels: ['__meta_kubernetes_pod_name'], target_label: 'pod' },

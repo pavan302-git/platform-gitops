@@ -1,0 +1,5 @@
+# incident-ai, the service beside notes-api that asks an AI for a summary of one incident. The order comes from argocd.argoproj.io/sync-wave:
+# 0: what a release needs. 1: the way through the gateway. 2: the service.
+apiVersion: v2
+name: incident-ai
+version: 0.0.0

@@ -120,6 +120,8 @@ function pretend({ tunnels = [], answers = {}, closing, timer = () => new Promis
     }
     if (args[0] === 'logs') return `${JSON.stringify({ time: 'x', answers: Object.fromEntries(Object.entries(load).map(([status, number]) => [status, Math.round(number)])) })}\n`;
     if (args[1] === '--raw') {
+      // incident-ai has numbers with the same names, and they must not count as those of the old version.
+      assert.equal(decodeURIComponent(args[2]).match(/job="notes-api"/g).length, 2);
       const result = Object.entries(pods).flatMap(([hash, { answers, slow }]) => {
         const all = Object.values(answers).reduce((sum, each) => sum + each, 0);
         const metric = { pod: `${hash}-1`, pod_template_hash: hash };
@@ -139,7 +141,7 @@ function pretend({ tunnels = [], answers = {}, closing, timer = () => new Promis
       });
     }
     if (kind === 'analysisruns.argoproj.io') return JSON.stringify({ items: runs.filter(({ hash }) => command.includes(`rollouts-pod-template-hash=${hash} `)).map(({ item }) => item) });
-    if (kind === 'httproutes.gateway.networking.k8s.io') return JSON.stringify({ items: [{ spec: { rules: [{ backendRefs: [{ name: 'notes-api', weight: 100 - app.weight }, { name: 'notes-api-canary', weight: app.weight }] }] } }] });
+    if (kind === 'httproutes.gateway.networking.k8s.io') return JSON.stringify({ items: [{ metadata: { name: 'incident-ai' }, spec: { rules: [{ backendRefs: [{ name: 'incident-ai', weight: 100 }] }] } }, { metadata: { name: 'notes-api' }, spec: { rules: [{ backendRefs: [{ name: 'notes-api', weight: 100 - app.weight }, { name: 'notes-api-canary', weight: app.weight }] }] } }] });
     assert.equal(kind, 'applications.argoproj.io');
     const status = states(world, operation.hash ?? 'first');
     return JSON.stringify({ status: { ...status, operationState: { ...status.operationState, startedAt: operation.startedAt, ...operations(operation, world) } } });

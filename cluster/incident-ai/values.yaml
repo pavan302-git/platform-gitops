@@ -1,0 +1,7 @@
+# The application incident-ai in Argo CD fills this in: see cluster/applications. version.yaml has the versions.
+registry: ""
+model: amazon.nova-lite-v1:0 # the only one that the role in aws/foundation.yaml allows
+# Only the jobs of "up" set this one, and only in the running cluster. scripts/check-charts.js refuses it in git.
+release: "" # another text makes a release, also if the version stays the same
+# Only scripts/blue-green.js sets this one, to get templates/load.yaml. Argo CD never installs that program.
+load: ""

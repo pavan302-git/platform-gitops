@@ -169,6 +169,38 @@ jobs:
         env:
           EXPIRES_AT: ${{ needs.run.outputs.expires-at }}
 
+  # Only for up, after green releases: one good and one bad release of incident-ai, blue/green, and a report on the page of this run. A job of its
+  # own, so that the limits of "releases" stay as they are. Like that one, it removes nothing, is outside the queue, and ends 5 minutes before the hour is over.
+  blue-green:
+    needs: [run, releases]
+    if: ${{ !cancelled() && inputs.operation == 'up' && needs.releases.result == 'success' }}
+    runs-on: ubuntu-latest
+    # scripts/blue-green.js stops before that, so that the report still appears. The limits of the steps: see "releases".
+    timeout-minutes: 16
+    permissions:
+      contents: read
+      id-token: write # to sign in to AWS
+    env:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 1
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts
+        timeout-minutes: 1
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        id: sign-in
+        timeout-minutes: 1
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/notes-api-environment
+          aws-region: us-east-2
+          role-duration-seconds: 1800 # longer than this job
+          retry-max-attempts: 3
+      - run: node scripts/blue-green.js
+        env:
+          EXPIRES_AT: ${{ needs.run.outputs.expires-at }}
+
   # Only for drills: causes three real failures in the running environment, and writes a report on the page of this run. It waits for no other
   # job and is outside the queue, so "down" works in the meantime. scripts/drills.js refuses if there is no environment or a release runs.
   drills:

@@ -115,8 +115,8 @@ resource "aws_route_table_association" "public" {
   route_table_id = aws_route_table.public.id
 }
 
-# The human creates every role in aws/foundation.yaml. GitHub may only hand them over: this one, and those of the nodes and of
-# External Secrets.
+# The human creates every role in aws/foundation.yaml. GitHub may only hand them over: this one, and those of the nodes, of
+# External Secrets and of incident-ai.
 resource "aws_eks_cluster" "this" {
   name     = local.name
   version  = "1.36"
@@ -217,6 +217,15 @@ resource "aws_eks_pod_identity_association" "secrets" {
   namespace       = "external-secrets"
   service_account = "external-secrets"
   role_arn        = "arn:aws:iam::${data.aws_caller_identity.this.account_id}:role/notes-api-secrets"
+  tags            = local.tags
+}
+
+# Only the pods of incident-ai get the role that can ask the AI. It can do nothing else.
+resource "aws_eks_pod_identity_association" "incident_ai" {
+  cluster_name    = aws_eks_cluster.this.name
+  namespace       = "incident-ai"
+  service_account = "incident-ai"
+  role_arn        = "arn:aws:iam::${data.aws_caller_identity.this.account_id}:role/notes-api-incident-ai"
   tags            = local.tags
 }
 

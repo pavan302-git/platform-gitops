@@ -10,13 +10,14 @@ import { createAws } from '../scripts/check-foundation.js';
 import {
   createEnvironment, createTerraform, decide, isExpired, namesToHide, passOn, readSchedule, UNTIL, waitUntilOver,
 } from '../scripts/environment.js';
-import { readVersion } from '../scripts/version.js';
+import { readIncidentAi, readVersion } from '../scripts/version.js';
 import { readTemplate } from './cloudformation.js';
 
 const NOW = Date.parse('2026-01-31T12:00:00Z');
 const LATER = '2026-01-31T13:00:00Z'; // 1 hour ahead, what "up" writes
 const EARLIER = '2026-01-31T11:00:00Z';
 const VERSION = 'a1'.repeat(20);
+const OTHER_APP = 'c3'.repeat(20); // the version of incident-ai
 const OLDER = 'b2'.repeat(20); // a version that the registry does not have
 // The same order on every computer, whatever its language.
 const byText = (one, other) => (one < other ? -1 : Number(one > other));
@@ -76,7 +77,7 @@ const tagsOf = ({ expiresAt }) => Object.entries({ project: 'notes-api', layer: 
 // changes: what an answer of EKS or RDS says differently, by type. left: what is related to us in AWS.
 // broken: AWS refuses this one command.
 function pretend({
-  resources = [], state, schedule = 'active', reader, version = () => VERSION, before = version, extraTags = [], now = () => NOW, clock = () => 0, changes = {}, broken,
+  resources = [], state, schedule = 'active', reader, version = () => VERSION, before = version, incidentAi = () => ({ version: OTHER_APP, before: OTHER_APP }), noAi = false, extraTags = [], now = () => NOW, clock = () => 0, changes = {}, broken,
   left = resources.length > 1 ? related() : nothingRelated(), ...terraformDoes
 } = {}) {
   const world = { resources, state, changes, left, commands: [], sleeps: 0, logs: [], passedOn: [] };
@@ -134,6 +135,11 @@ function pretend({
     },
     'describe-images': (args) => {
       if (args[3] === `imageTag=${OLDER}`) throw refusal('ImageNotFoundException');
+      if (args[1] === 'incident-ai') {
+        assert.deepEqual(args.slice(2), ['--image-ids', `imageTag=${OTHER_APP}`]);
+        if (noAi) throw refusal('ImageNotFoundException');
+        return { imageDetails: [{}] };
+      }
       assert.deepEqual(args, ['--repository-name', 'notes-api', '--image-ids', `imageTag=${VERSION}`]);
       if (terraformDoes.image instanceof Error) throw terraformDoes.image;
       return terraformDoes.image ?? { imageDetails: [{}] };
@@ -190,7 +196,7 @@ function pretend({
     return (terraformDoes[command] ?? normal[command])(args, world);
   };
   const environment = createEnvironment({
-    account: 'ACCOUNT', aws, terraform, reader, version, before, now, clock,
+    account: 'ACCOUNT', aws, terraform, reader, version, before, incidentAi, now, clock,
     schedule: async () => { if (schedule instanceof Error) throw schedule; return schedule; },
     sleep: async (duration) => { world.sleeps += 1; terraformDoes.onSleep?.(world, duration); },
     log: (line) => world.logs.push(line),
@@ -1093,6 +1099,8 @@ test('up refuses before it creates anything if no version is chosen or its image
     ['only zeros for the version before', { before: zeros }, /up refuses: nobody has chosen a version.*README/],
     ['no image of the version before', { before: () => OLDER }, new RegExp(`up refuses: the registry has no image with the tag ${OLDER}`)],
     ['no such image', { image: refusal('ImageNotFoundException') }, new RegExp(`up refuses: the registry has no image with the tag ${VERSION}`)],
+    ['no image of incident-ai', { noAi: true }, new RegExp(`up refuses: the registry has no image with the tag ${OTHER_APP} of incident-ai`)],
+    ['only zeros for incident-ai', { incidentAi: () => readIncidentAi(`version: "${'0'.repeat(40)}"\n`) }, /up refuses: nobody has chosen a version of incident-ai/],
     ['no answer', { image: refusal('AccessDenied') }, /up refuses: could not check.*AccessDenied/],
     ['an empty answer', { image: {} }, /up refuses: could not check: AWS gave no image/],
   ]) {

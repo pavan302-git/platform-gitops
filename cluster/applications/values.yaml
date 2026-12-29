@@ -1,8 +1,10 @@
 # scripts/deploy.js fills these in. They are not in git, because they contain the account number or change with every environment.
-registry: "" # the address of the image, without the version
+registry: "" # the address of the image of notes-api, without the version. That of incident-ai is beside it
 databaseHost: ""
 databaseSecret: "" # the name of the secret with the password, not the password
 # Only during a run of "up": see cluster/notes-api/values.yaml. Empty means what git says.
 version: ""
 release: ""
 databaseOptions: ""
+# The same for incident-ai: see cluster/incident-ai/values.yaml.
+incidentAi: { version: "", release: "", model: "" }

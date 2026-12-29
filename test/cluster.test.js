@@ -5,7 +5,7 @@ import { createHash, X509Certificate } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { parse } from 'yaml';
 import { CHARTS, imageOf, KUBERNETES } from '../scripts/charts.js';
-import { readBefore, readVersion } from '../scripts/version.js';
+import { readBefore, readIncidentAi, readVersion } from '../scripts/version.js';
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url));
 
@@ -52,4 +52,7 @@ test('the version of the app is a full commit id, in one place', () => {
   const both = chosen.replace(`before: "${before}"`, `before: "${'b2'.repeat(20)}"`);
   assert.deepEqual([readVersion(both), readBefore(both)], [parse(both).version, parse(both).before]);
   assert.ok(!('version' in parse(read('cluster/notes-api/values.yaml').toString())));
+  const { version: newer, before: older } = parse(read('cluster/incident-ai/version.yaml').toString());
+  assert.deepEqual(readIncidentAi(), { version: newer, before: older });
+  assert.ok(!('version' in parse(read('cluster/incident-ai/values.yaml').toString())));
 });

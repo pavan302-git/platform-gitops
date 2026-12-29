@@ -15,6 +15,7 @@ export const CHARTS = {
   'argo-rollouts': ['argo-rollouts', 'argo-rollouts'],
   prometheus: ['prometheus', 'prometheus'],
   'notes-api': ['notes-api', 'notes-api'],
+  'incident-ai': ['incident-ai', 'incident-ai'],
 };
 export const folder = fileURLToPath(new URL('../cluster', import.meta.url));
 
@@ -45,7 +46,7 @@ export function render(chart, settings = {}, more = [], run = spawnSync) {
   const values = Object.entries(settings).flatMap(([key, value]) => ['--set-literal', `${key}=${value}`]);
   const { status, stdout, stderr } = runLocked('helm', { '/cluster': folder }, [
     'template', release, `/cluster/${chart}`, '--namespace', namespace, '--kube-version', KUBERNETES, '--include-crds',
-    ...(chart === 'notes-api' ? ['--values', '/cluster/notes-api/version.yaml'] : []), ...values, ...more,
+    ...(['notes-api', 'incident-ai'].includes(chart) ? ['--values', `/cluster/${chart}/version.yaml`] : []), ...values, ...more,
   ], { run });
   if (status !== 0) throw new Error(`helm could not render ${chart}: ${stderr.trim()}`);
   return stdout;

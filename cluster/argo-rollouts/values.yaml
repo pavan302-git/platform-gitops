@@ -1,4 +1,5 @@
-# Brings a new version of notes-api in steps, and takes it back when the numbers are bad: see cluster/notes-api/templates/app.yaml.
+# Brings a new version of notes-api in steps, and takes it back when the numbers are bad: see cluster/notes-api/templates/app.yaml. It also starts
+# a new version of incident-ai beside the old one, and switches once it has written a summary: see cluster/incident-ai/templates/app.yaml.
 argo-rollouts:
   # Roles that would add rights to the general ones of Kubernetes. Nobody here has those.
   createClusterAggregateRoles: false

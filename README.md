@@ -6,14 +6,15 @@ Where [notes-api](https://github.com/pavan302-git/notes-api) runs. It has two pa
   a place for the state of Terraform, and an email before costs surprise us. It costs cents per month, and
   nothing in it is paid by the hour.
 - **An environment that removes itself.** An EKS cluster with three nodes and a Postgres database, for 1 hour. In the
-  cluster, Argo CD installs notes-api and a gateway from this repository. The gateway passes on only `/incidents`. Then two releases
-  show that a bad version is taken back, and in between a test records an incident. If you want, `drills` then breaks
-  three things on purpose and measures what a client notices. It costs about 27 cents per hour.
+  cluster, Argo CD installs notes-api, incident-ai and a gateway from this repository. The gateway passes on only `/incidents` and
+  `/summaries`. Then two releases of notes-api show that a bad version is taken back, and in between a test records an incident. After that,
+  incident-ai asks an AI for one real summary, and two releases show that all requests switch at once, or not at all. If you want, `drills` then
+  breaks three things on purpose and measures what a client notices. It costs about 27 cents per hour.
 
 `aws/foundation.yaml` describes the foundation. **You** create and update it, in the AWS console. GitHub
 has no right to change it, so no workflow can give itself more rights. The reasons are in
 `docs/decisions/0007-aws-foundation.md`, `0009-disposable-environment.md`, `0010-cluster-and-database.md`,
-`0011-app-on-the-cluster.md` and `0012-canary-releases.md` of `notes-api`.
+`0011-app-on-the-cluster.md`, `0012-canary-releases.md` and `0016-aws-package-for-bedrock.md` of `notes-api`.
 
 | Role in AWS | Who can use it | What it can do |
 |---|---|---|
@@ -23,7 +24,7 @@ has no right to change it, so no workflow can give itself more rights. The reaso
 | `notes-api-cluster` | Only the service EKS | What AWS defines for a cluster |
 | `notes-api-node` | Only machines in EC2: the nodes | Join the cluster, set up its network, download images |
 | `notes-api-secrets` | Only the program External Secrets in our cluster | Read the passwords that RDS makes, nothing else |
-| `notes-api-incident-ai` | Only the pods of the service `incident-ai` in our cluster. That service does not exist yet | Ask one AI model, Amazon Nova Lite, in us-east-2. Nothing else |
+| `notes-api-incident-ai` | Only the pods of the service `incident-ai` in our cluster | Ask one AI model, Amazon Nova Lite, in us-east-2. Nothing else |
 
 The stack also creates three **service roles** of AWS: for EKS, its nodes and RDS. AWS would create them at the
 first use, but then GitHub would need the right to create roles. A fourth one, `AWSServiceRoleForAutoScaling`,
@@ -103,7 +104,8 @@ Argo CD and the gateway, but no secrets, and you cannot change anything. Without
   runs. A version older than `52bdaf4` still uses that table: its requests about notes would get a 503, also after a release that was stopped. So never go
   back behind `52bdaf4` either. **Nothing checks this, and `up` could even be green,** because the gateway passes on only `/incidents`.
 - **Now:** `before` is `52bdaf4`, without any code for notes. `version` is `0324590`, the same with the migration that deletes their table. It waits at
-  most 5 seconds for the table, otherwise it fails and changes nothing. This has not run on AWS yet.
+  most 5 seconds for the table, otherwise it fails and changes nothing. This ran on AWS on 2026-12-28 and worked: in the good release,
+  0 of 1393 requests failed.
 
 1. In `notes-api`, open Actions, the newest green run of `verify` on `main`, and its job `publish`: it uploaded the image. Or open ECR
    in the AWS console, in us-east-2, the repository `notes-api`: the tag of the image is the commit id. Because newer
@@ -111,6 +113,11 @@ Argo CD and the gateway, but no secrets, and you cannot change anything. Without
 2. In `cluster/notes-api/version.yaml`, copy the old `version` to `before`, and write the new id into `version`. Do it in a pull request, and merge it. Then start `up`.
 
 The registry keeps only the 10 newest images, so an old `before` can be gone.
+
+**incident-ai has a file of its own,** `cluster/incident-ai/version.yaml`, with the same two names. Its images are in the registry `incident-ai`, and
+their tags are commit ids of `notes-api` too. `deploy` installs `before`, and the job `blue-green` releases `version`. **Now both are the same,** because
+there is only one image so far. The good release then differs only in an annotation of its pods: it shows that a switch works, not that a new
+version does. With the next image, copy the old `version` to `before` as above. Do not change it while `blue-green` runs.
 
 **A change while an environment exists** is also a release in steps, but only once the job `releases` has started its good release. Until then, Argo CD
 keeps the version `before`, whatever `main` says. If `deploy` is red, or `releases` ends before its good release, it stays like that until the
@@ -133,8 +140,8 @@ Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 
 | Workflow | What it does |
 |---|---|
-| `up` | Creates the environment for **1 hour**, checks it, installs notes-api, releases it twice, waits, and removes it. The hour starts before creating, which takes about 12 minutes. If creating or checking fails, it removes what it created and stays red. If only installing or a release fails, the environment stays, so that you can look at it. It refuses if anything exists already, or if one of the two versions has no image, so running it again never extends the time |
-| `verify-environment` | Checks that the cluster, all three nodes and the database are ready and closed, compares AWS with what should exist, and checks that notes-api, the gateway, Prometheus and Argo Rollouts are ready. During a release it is red, and says so. It only reads, and cannot connect to the database |
+| `up` | Creates the environment for **1 hour**, checks it, installs notes-api and incident-ai, releases each of them twice, waits, and removes it. The hour starts before creating, which takes about 12 minutes. If creating or checking fails, it removes what it created and stays red. If only installing or a release fails, the environment stays, so that you can look at it. It refuses if anything exists already, or if one of the chosen versions has no image, so running it again never extends the time |
+| `verify-environment` | Checks that the cluster, all three nodes and the database are ready and closed, compares AWS with what should exist, and checks that notes-api, incident-ai, the gateway, Prometheus and Argo Rollouts are ready. It never asks the AI. During a release it is red, and says so. It only reads, and cannot connect to the database |
 | `drills` | Only if you want it: breaks three things in a running environment, one after the other, and writes a report. See "Break it on purpose". It never creates or removes the environment, and never makes the hour longer |
 | `down` | Removes everything, then asks AWS whether anything is left. Green means that nothing is. It takes about 12 minutes. It stops trying after 43, or earlier if trying again does not help |
 | `remove-expired` | The backup, scheduled every 30 minutes. Removes the environment when its hour is over |
@@ -146,15 +153,18 @@ than 10 minutes longer than 1 hour.
 **How long it takes.** Measured: installing and the releases in the first run with releases, the rest in the first complete run, which took 1 hour
 and 14 minutes. AWS can be slower or faster.
 
-- **Installing, 4 minutes:** `deploy` stops after 18, and GitHub after 20.
+- **Installing, 4 minutes:** `deploy` stops after 18, and GitHub after 20. incident-ai adds about 1 minute, an estimate.
 - **The two releases, 8 and a half minutes:** the good one 5, the bad one 2 and a half, and taking the wrong setting back less than 1. The script
-  stops after 17, and GitHub after 20. They also never run into the last 5 minutes of the hour. About 35 minutes are left for you.
+  stops after 17, and GitHub after 20. They also never run into the last 5 minutes of the hour.
 - **The incident between them, about 2 seconds with the tunnel:** measured on 2026-12-28. The check gives up after 2 minutes, and closing its
   tunnel can take half a minute more. It ends so early that the bad release keeps its time, and the 17 minutes stay the same.
+- **incident-ai, blue/green, about 5 minutes:** an estimate until it has run. The first summary half a minute, the good release 2 and a half, the bad
+  one 1 and a half, and taking the wrong model back half a minute. The script stops after 12, and GitHub after 16. It does not start if less than
+  8 and a half minutes are left before the last 5 of the hour. After it, about 30 minutes are left for you, an estimate.
 - **Creating, 12 minutes:** the cluster 8, then the nodes 2 and a half. The database takes 5, at the same time as the cluster.
 - **Removing, 12 minutes:** the nodes 8, then the cluster 2 and a half. The database takes 2, at the same time as the nodes.
 
-**If only the job `deploy` or `releases` is red,** the environment stays until its hour is over. Then `wait` and `remove` do the same as always, and the run
+**If only the job `deploy`, `releases` or `blue-green` is red,** the environment stays until its hour is over. Then `wait` and `remove` do the same as always, and the run
 stays red. `down` ends it sooner, also while one of them still runs.
 
 **If creating fails or takes more than 25 minutes,** `up` removes everything at once and is red. If it cannot, it still
@@ -198,6 +208,25 @@ Open the run of `up` and its page Summary. The report is below the jobs. It also
 - **The charts:** bars are the new version. The line is what the gateway was told, or the old version.
 - **"missing"** means that nobody could measure it. It never means 0.
 
+### Read the report of blue/green
+
+It is on the same page, below the one of the releases, and comes from the job `blue-green`. That job only runs after green releases.
+
+- **A real summary:** the job records a made-up incident, resolves it, and asks for its summary through the gateway, like a client. This also proves the
+  version that was installed first, because Argo Rollouts never checks a first installation. The text comes from the AI, so nothing in it can become
+  a link or a picture. It is only here, never in a log.
+- **1. Good release:** the new version starts beside the old one, and a small job in the cluster asks it for one real summary. Only then all requests
+  switch at once. The old version stays for 60 more seconds, and the measurement goes on until it is gone.
+- **2. Bad release:** the same with a wrong name for the model. It starts and says that it is ready, but the check gets a 503. So it must never get a
+  request of a client. That model name is never in git.
+- **"Requests that were lost":** a program in the cluster asks once per second for the summary of an incident that does not exist. The right answer is
+  the 404 of incident-ai. Anything else counts as lost, and a single one is red. This costs no AI call. The program exists only during this job.
+- **"Requests that the bad version got":** what Prometheus counted there. It must be exactly the one of the check: more means that others arrived, and
+  none that nobody measured. In rare cases, Argo Rollouts asks a second time because it could not find its own job.
+- **The AI in this environment:** normally 3 calls, 2 with a summary and 1 that failed. The cost is worked out from the tokens and the public price, not
+  taken from a bill. One summary costs about 0.01 cents, an estimate. A copy makes at most 50 calls.
+- **"missing"** means that nobody could measure it. It never means 0.
+
 ### Break it on purpose
 
 The workflow `drills` causes three real failures. The program `load` in the cluster sends 4 to 5 requests in a second meanwhile.
@@ -208,19 +237,20 @@ The workflow `drills` causes three real failures. The program `load` in the clus
 | The database restarts | Through AWS. No copy of the app may restart, and an incident from before must still be there, unchanged | 2 minutes | no goal, it waits up to 4 minutes |
 | A node is ended | AWS ends the machine, without an orderly shutdown. It holds one of the two copies of the gateway and of the app | 1 minute | 8 minutes |
 
-The limits are goals. **Measured in the first run,** on 2026-12-28. That is only one run, and AWS can be slower:
+The limits are goals. **Measured in two runs** on 2026-12-28. The second one is run 52442642226, and its whole job took 5 minutes and 1 second. AWS can be slower.
+incident-ai was in neither of them. It must be healthy again too, and nobody has measured yet whether that takes longer:
 
-| Drill | Requests failed for | Everything healthy after |
+| Drill | Requests failed for, first / second run | Everything healthy after, first / second run |
 |---|---|---|
-| A copy of the app is killed | 0 seconds | 7 seconds |
-| The database restarts | 20 seconds | 47 seconds |
-| A node is ended | 30 seconds | 138 seconds |
+| A copy of the app is killed | 0 / 0 seconds | 7 / 9 seconds |
+| The database restarts | 20 / 15 seconds | 47 / 51 seconds |
+| A node is ended | 30 / 5 seconds | 138 / 139 seconds |
 
 If a run misses one, that is a result: decide whether the app gets better or the goal changes.
 
 1. **Once, before the first time:** update the stack, see "To the template with the drills" below.
-2. Start `up`, and wait until its job `releases` is **green**.
-3. Within about 10 minutes, open Actions, `drills`, Run workflow, on `main`. In the first run, the whole job took 4 and a half minutes, and the script stops after 20 at most.
+2. Start `up`, and wait until its jobs `releases` and `blue-green` are **green**.
+3. Within about 5 minutes, an estimate, open Actions, `drills`, Run workflow, on `main`. The whole job took 4 and a half and 5 minutes so far, and the script stops after 20 at most.
    It ends at least 5 minutes before the hour is over. If the time is too short for all three, the log says so before the first one.
 4. Read the report on the page Summary of that run. It also appears if the job is red.
 5. Run `verify-environment` afterwards, if you want. **While `drills` runs it can be red**, and says what is not ready.
@@ -244,9 +274,9 @@ If a run misses one, that is a result: decide whether the app gets better or the
 
 Nothing in it can be reached from the internet, and it has no page of its own. In the AWS console, in us-east-2, after step 6 of the setup:
 
-- Open EKS, the cluster `notes-api`, tab Resources. **Pods:** choose all namespaces. notes-api runs in `notes-api`, Envoy in
+- Open EKS, the cluster `notes-api`, tab Resources. **Pods:** choose all namespaces. notes-api runs in `notes-api`, incident-ai in `incident-ai`, Envoy in
   `envoy-gateway-system`, Prometheus in `prometheus`, and Argo Rollouts in `argo-rollouts`. A pod shows its state and its events.
-- **Argo CD and the gateway:** `verify-environment` is green only if all five applications are Synced and Healthy and the gateway is
+- **Argo CD and the gateway:** `verify-environment` is green only if all six applications are Synced and Healthy and the gateway is
   ready. Otherwise it says which one is not. You have the right to read them yourself, but AWS does not document whether the console
   shows them. If it does, they are in the same tab under Extensions.
 - **A message that you have no access** to secrets, settings and other kinds is right. If it appears for pods too, compare `AWS_READER_ARN` with the
@@ -278,7 +308,7 @@ start it again.
     `True` under Replacement, stop. Confirm that the stack creates IAM resources with custom names.
   - **Without the update,** `check-foundation` is red and names the registry `incident-ai`, and `notes-api` cannot upload the image of `incident-ai`. So
     update before the service is merged there.
-  - **`up` is not needed now.** It does no harm, but shows nothing new: nothing in the environment uses the registry or the role yet.
+  - **`up` needs this template,** because it installs incident-ai and gives its pods that role.
 - **A new version of Argo CD, External Secrets, Envoy Gateway or Argo Rollouts:** Dependabot does not see them. Replace the file in `cluster/<name>/charts/`, and
   in `Chart.yaml` its version, source and sha256. The images are in `values.yaml`, with their digests. The plugin of Argo Rollouts is
   in its `values.yaml`, with its sha256: check that it was made for that version. The image of Prometheus is in `cluster/prometheus/values.yaml` and in
@@ -320,6 +350,8 @@ start it again.
   - **The migrations failed:** no new version of notes-api was started. The log says why. Correct it in `notes-api`, and choose the new version.
   - **`ExternalSecret database` or `SecretStore aws` is not healthy:** the password did not arrive. "AccessDenied" means that the role
     `notes-api-secrets` is missing or different: update the stack.
+  - **"the summary of an incident that does not exist gives ...":** incident-ai runs, but this simple question got the wrong answer. An empty 404 comes from
+    the gateway: look at `cluster/incident-ai/templates/route.yaml`. "incidents_unavailable" means that incident-ai does not reach notes-api.
   - **A pod does not start:** "ImagePullBackOff" is a wrong version or a registry that does not answer, "OOMKilled" too small a limit in
     `cluster/`, "Insufficient memory" too little room on the three nodes.
   - **"exceeded quota":** something in a chart asked for a load balancer or a disk. The cluster refused, as it should. Switch it off in `values.yaml`.
@@ -373,6 +405,26 @@ start it again.
     - **"nobody knows which version answers":** the cluster gave no answer. Run `down`.
   - **There is no report:** somebody cancelled the job, or GitHub stopped it. Then nobody took the wrong setting back either, if the bad release had
     already started: everything from the list above is possible. Run `down`.
+- **`blue-green` is red:** the report on the page of the run says why. notes-api is not affected. The environment stays until its hour is over. To try
+  again, run `down`, and then `up`.
+  - **"The first version wrote no summary, so nothing is released":** the reason follows. No request for a summary is sent twice.
+    - **"ai_unavailable":** the AI is down, or refuses. Look at the log of the pods in `incident-ai`: "AccessDeniedException" means that the role or its
+      connection to the pods is wrong, "ThrottlingException" that AWS had too many requests. Then try again later.
+    - **"incidents_unavailable":** incident-ai did not reach notes-api. **"no_summary":** the AI refused, or its answer was cut off. Try again.
+  - **"nothing was switched, and the old version still gets all requests":** the check of the new version got no summary, or it did not get ready
+    within 2 minutes. The answer to the check is in the message. Clients notice nothing.
+  - **"it was switched without a summary", "Prometheus saw no request of the load program there":** the switch is not proven.
+  - **"requests were lost":** "none" means no answer, "lost" a 404 that incident-ai did not write, and a number is another status. Look at the
+    pods in `incident-ai` and `envoy-gateway-system`.
+  - **"nobody knows whether requests were lost" or "so nobody knows whether one was lost":** the program `load` in `incident-ai` did not run all the time.
+  - **"the bad version got the requests":** the most important alarm. The check does not protect against a bad version. The good setting comes back at once.
+  - **"stopped, but the bad version got ... requests":** Argo Rollouts did not switch, but Prometheus saw more than the check there. Look for who sent them.
+  - **"stopped, but not because the AI refused" or "does not even know the request of the check":** it was stopped, but the test proves nothing.
+  - **"it took too long":** the last state follows. "waiting" means that Argo CD has not installed the version, "running" that the check did not end.
+  - **"took too long" after a measurement, "the end of the old version" or "the load program":** the cluster did not answer, or a pod did not start or end.
+  - **"Argo CD could not install it" or "another version was released":** as for `releases`.
+  - **"nearly over":** creating and installing took so long that there was no time. Nothing was changed, and nothing is wrong with incident-ai.
+  - **"taking the wrong model back took too long":** the report says who answers. The model is not in git, so the next `up` starts without it. Run `down`.
 - **`drills` is red:** the last line and the report say why. The environment stays until its hour is over, unless the message says that it is being removed.
   In the report, a drill that is not green has one of these results:
   - **"not run":** the reason is behind it. No other drill starts after one that was refused, is not proven or had no clear answer, or while something is not healthy.
@@ -391,9 +443,9 @@ start it again.
   The messages before the first drill. Nothing was broken:
   - **"there is no environment":** start `up` first. **"not ACTIVE":** it is just being created or removed.
   - **"the cluster does not say when its hour is over":** its tag `expires-at` is missing or was changed. Run `down`, and then `up`.
-  - **"up is not finished ...":** wait until the job `releases` is over. If its good release was red, there was no bad one: correct
-    that first, and start a new environment. `drills` looks for the traces of the bad release in the cluster. It cannot see whether `releases` was green.
-  - **"the hour of the environment is nearly over" or "no time":** start `drills` sooner after `releases`. The same if a drill says "preparing it took too long".
+  - **"up is not finished ...":** wait until the jobs `releases` and `blue-green` are over. If a good release was red, there was no bad one: correct
+    that first, and start a new environment. `drills` looks for the traces of both bad releases in the cluster. It cannot see whether the jobs were green.
+  - **"the hour of the environment is nearly over" or "no time":** start `drills` sooner after `blue-green`. The same if a drill says "preparing it took too long".
   - **"marking the environment":** Kubernetes did not answer or refused, so the run could not make sure that it is the only one. Start it again.
   - **"another run of drills is working, or was stopped in the middle":** two runs must never break something at the same time. Wait for the other one.
     If you cancelled it, or GitHub stopped it, its mark stays: no more drills in this environment. Run `down`, and then `up`.
@@ -428,8 +480,8 @@ start it again.
   - **"The mark of this run is still in the cluster", in the log:** the drills are over, and their results are right. But no other run can start in this environment.
   - **There is no report at all, because somebody cancelled the job or GitHub stopped it:** run `down`. Until then, this can be left: the mark, so that no other run
     starts, the pod `drill-kill`, which has ended, and a node that is closed for new pods. What was just broken goes on repairing itself. `down` removes all of it.
-- **`verify-environment` is red with "the app or the gateway is not ready":** `deploy`, `releases` or `drills` still runs, or one failed. "a release runs" is
-  normal in the meantime, and "notes-api is ... Degraded" after a version was stopped. The run of `up` says why.
+- **`verify-environment` is red with "the app or the gateway is not ready":** `deploy`, `releases`, `blue-green` or `drills` still runs, or one failed. "a release runs" is
+  normal in the meantime, and "notes-api is ... Degraded" or "incident-ai is ... Degraded" after a version was stopped. The run of `up` says why.
 - **"terraform apply took too long":** AWS needed more than 25 minutes. `up` stopped to have time for the removal. Try again.
 - **The stack fails because the identity provider already exists:** an account can have only one for
   GitHub. In IAM, Identity providers, open `token.actions.githubusercontent.com`. If nothing uses it,

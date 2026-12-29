@@ -1,0 +1,58 @@
+# The way to the service: only /summaries, through the gateway of notes-api. That gateway accepts only routes from its own namespace, and it stays
+# like that. So this route is there too, beside the one for /incidents, whose weights do not change. The permission at the end lets
+# routes from that namespace reach one service in this one, and nothing else.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: incident-ai
+  namespace: notes-api
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  parentRefs:
+    - { group: gateway.networking.k8s.io, kind: Gateway, name: notes-api }
+  rules:
+    - matches:
+        - path: { type: Exact, value: /summaries }
+      timeouts: { request: 20s } # a summary can take 14. Without this, Envoy stops after 15
+      backendRefs:
+        - { group: "", kind: Service, name: incident-ai, namespace: {{ .Release.Namespace }}, port: 80, weight: 100 }
+---
+# As for notes-api: see cluster/notes-api/templates/gateway.yaml. Only a request without a connection is sent again: any other could cost a
+# second AI call.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: incident-ai
+  namespace: notes-api
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  targetRefs:
+    - { group: gateway.networking.k8s.io, kind: HTTPRoute, name: incident-ai }
+  timeout:
+    tcp: { connectTimeout: 1s }
+  retry:
+    numRetries: 2
+    retryOn: { triggers: [connect-failure] }
+  healthCheck:
+    panicThreshold: 30
+    active:
+      type: HTTP
+      http: { path: /ready, hostname: incident-ai }
+      interval: 2s
+      timeout: 1s
+      unhealthyThreshold: 2
+      healthyThreshold: 1
+---
+apiVersion: gateway.networking.k8s.io/v1beta1 # the version in which the cluster stores it, and which Envoy Gateway reads
+kind: ReferenceGrant
+metadata:
+  name: incident-ai
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  from:
+    - { group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: notes-api }
+  to:
+    - { group: "", kind: Service, name: incident-ai }
