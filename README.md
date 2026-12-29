@@ -154,7 +154,7 @@ than 10 minutes longer than 1 hour.
 slower or faster.
 
 - **Installing, 4 minutes and 12 seconds:** the whole job `deploy`, with incident-ai. The script stops after 18, and GitHub after 20.
-- **The two releases, 8 minutes and 35 seconds:** the whole job. The good one takes 5, the bad one 2 and a half, and taking the wrong setting back less than 1. The script
+- **The two releases, 8 minutes and 35 seconds:** the whole job. The good one takes 5, the bad one 3, and taking the wrong setting back less than 1. The script
   stops after 17, and GitHub after 21. They also never run into the last 5 minutes of the hour.
 - **The incident between them, about 2 seconds with the tunnel:** measured on 2026-12-28. The check gives up after 2 minutes, and closing its
   tunnel can take half a minute more. It ends so early that the bad release keeps its time, and the 17 minutes stay the same.
