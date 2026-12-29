@@ -1,6 +1,7 @@
 # Two versions of incident-ai, each as the full commit id on main of notes-api, 40 characters. README.md says how to choose them.
 # "up" first installs "before", and then releases "version" blue/green. They may be the same.
-# Now "version" really has new code, for the first time: it can answer /investigations. "before" cannot, and ignores PROMETHEUS_URL and KUBERNETES_URL.
-# As long as "before" serves, /investigations is a 404, and "drills" is red.
-version: "560665f51da292a587e82d301e3f4812f1645e56"
-before: "6a1ad15f059cb11c5483f33a3db9e841d56e3775"
+# Both can answer /investigations. New in "version": its facts say in words how a container ended, and its instructions for the AI fit to that. In a test
+# with made-up incidents, that made 18 of 20 answers about a killed copy right, and 1 of 20 without it. So as long as "before" serves, "drills" is
+# probably red. "before" ran on AWS on 2026-12-29. This pair has not.
+version: "97d86b745458cf296d55bfb09548aa9edc5ae450"
+before: "560665f51da292a587e82d301e3f4812f1645e56"
