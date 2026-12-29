@@ -320,8 +320,9 @@ Then, for all drills and for each one:
 - **"How we know that it happened":** code 137 of the killed container, the time at which Postgres started, or the state of the machine in AWS.
 - **The chart:** the share of failed requests, only during the drills.
 - **"Its reason" and "Its summary by the AI":** written by the AI, so nothing in them can become a link or a picture. They can be wrong. They are only here, never in a log.
-- **"What it could not see":** what the service says was missing among its facts, such as `prometheus: from ... until ...`. That is no failure. After the loss of a
-  node it is normal if Prometheus was on it.
+- **"What it could not see":** what the service says was missing among its facts, such as `prometheus: from ... until ...`. That is no failure of the drill. After
+  the loss of a node it is normal if Prometheus was on it. But if it says `kubernetes` in every drill, something is wrong: see "What it could not see: kubernetes" below.
+  "Why, from the log of incident-ai" gives a short word for each, if something of Kubernetes or all of Prometheus was missing.
 - **"The incident":** its timeline, by the clock of the cluster. The start is a few seconds before the failure, never after it.
 - **"The AI in these drills":** normally 6 calls with an answer. The numbers come from Prometheus, so they are missing if it was on the machine that was ended. The cost
   is worked out from the tokens and the public price, not taken from a bill.
@@ -570,11 +571,15 @@ start it again.
   - **"the answer was ...":** the gateway or a service gave an error. For the errors of incident-ai, its log is shown as in `blue-green`.
     - **"probably an old version of incident-ai serves":** the answer about the cause was "404 not_found", because that version does not know `/investigations`. Look
       at the report of `blue-green`: if its good release was stopped, or it never came to it, correct that first. See "Choose the version".
-    - **"facts_unavailable":** neither Prometheus nor Kubernetes answered. After "facts error", "STATUS_403" means that the right in
-      `cluster/base/templates/incident-ai.yaml` is missing. "BUSY" means that this copy was already looking for 2 others.
+    - **"facts_unavailable":** after "facts error", "NOTHING_ANSWERED" means that neither Prometheus nor Kubernetes answered. "NOT_SET" means that this copy has the
+      address of neither. "BUSY" means that this copy was already looking for 2 others.
     - **"no_cause":** the AI refused, was cut off, or did not answer with one word of the list. "wrong_form" in the log means the last one.
     - **"ai_limit_reached":** this copy has made its 50 AI calls. **"ai_unavailable":** as in `blue-green`.
     - **"503" or "database_unavailable" when recording:** the gateway or the database did not answer. Run `verify-environment`.
+  - **"What it could not see: kubernetes" in every drill:** incident-ai got nothing from Kubernetes. If Prometheus works, that is no error: the AI answers without these
+    facts, so the cause is probably "unknown" or wrong. The line "Why" below it says more. "STATUS_403" means that the right in
+    `cluster/base/templates/incident-ai.yaml` is missing. "STATUS_401" means that Kubernetes did not accept the token of incident-ai. With `kubernetes: nodes`,
+    `kubernetes: pods in ...` or `kubernetes: events in ...`, only that part is missing. "the reason could not be read" means that the log did not answer, or had no such line.
   - **"not in the form of incident-ai" or "without the number of the incident":** the answer was a success, but something else than `docs/incident-ai-api.md` or `docs/api.md` of
     `notes-api` says. The versions do not fit together.
   - **"left out, because there was no time":** the drills came first, or the hour was nearly over. Start `drills` sooner after `blue-green`.

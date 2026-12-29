@@ -3,7 +3,7 @@
 // No request is ever sent twice: after a lost answer, an entry could be there already, and an AI call could already be paid.
 // What the AI writes goes into the report, and never into the log or into an error.
 import { causeIn } from './blue-green.js';
-import { MODEL } from './check-charts.js';
+import { FACTS, MODEL } from './check-charts.js';
 import { plain } from './report.js';
 
 const NAME = 'notes-api';
@@ -30,6 +30,13 @@ try {
   console.log(JSON.stringify(text === undefined ? { problem: 'the answer ' + status + ' did not arrive completely' } : { status, id, at, resolvedAt, incidentId, cause, reason, missing, summary, model, error }));
 } catch { console.log(JSON.stringify({ problem: 'no answer' })); }`;
 
+// Why facts were missing, from the log of incident-ai: its last line about it, or undefined. Only names from this list, and one word for each.
+const PLACES = ['prometheus', 'prometheus: a part of the time', 'kubernetes', 'kubernetes: nodes', ...['pods', 'events'].flatMap((kind) => FACTS.map((place) => `kubernetes: ${kind} in ${place}`))];
+export function missingIn(text) {
+  const all = text.split(/\r?\n/).filter((line) => line.startsWith('facts missing: ')).map((line) => line.slice('facts missing: '.length));
+  return all.findLast((list) => list.split(', ').every((each) => { const [, name] = /^(.+) \(\w{1,60}\)$/.exec(each) ?? []; return PLACES.includes(name); }));
+}
+
 const timeOf = (time) => new Date(time).toISOString().replace(/\.\d+Z$/, 'Z');
 const seconds = (time) => `${Math.round(time / 1000)} seconds`;
 const isText = (value) => typeof value === 'string' && value.trim() !== '';
@@ -53,7 +60,8 @@ export function wordsOf({ began, firstFailed, requests, failed, failing, atLeast
 
 // ask(limit, args) runs kubectl until "limit" at most, on the same clock as passed().
 // explain(drill, pod, limit) fills in drill.incident. pod: a copy of the app that runs. It never throws.
-// incident: { real, verdict, timeline, problems }, and what is known of { id, state, suggested, reason, missing, summary, askedAt }.
+// incident: { real, verdict, timeline, problems }, and what is known of { id, state, suggested, reason, missing, why, summary, askedAt }.
+// why: the reason in the log of incident-ai, if something of Kubernetes or all of Prometheus was missing.
 // verdict: "right", "wrong", "no answer" or "not asked". problems: why the job is red, without a word of the AI except the cause itself.
 export function createExplain({ ask, passed }) {
   return function explain(drill, pod, limit) {
@@ -75,6 +83,10 @@ export function createExplain({ ask, passed }) {
       return found;
     }
 
+    const readLog = () => {
+      try { return ask(Math.min(limit, passed() + LOG), ['logs', '--selector', `app.kubernetes.io/name=${AI}`, '--namespace', AI, '--container', AI, '--tail', '50', '--since', '40s']); } catch { return undefined; }
+    };
+
     // The service itself wrote these errors, so its log names the reason, in one word.
     function sendToAi(path, expected, isRight) {
       try {
@@ -85,8 +97,7 @@ export function createExplain({ ask, passed }) {
         // The gateway itself would answer without a word, and the incident is there. So it is the path that nobody knows.
         if (path === '/investigations' && error.word === 'not_found') error.message += '. So probably an old version of incident-ai serves, which does not know /investigations: see the report of blue-green';
         if (['ai_unavailable', 'no_summary', 'no_cause', 'incidents_unavailable', 'facts_unavailable'].includes(error.word)) {
-          let log;
-          try { log = ask(Math.min(limit, passed() + LOG), ['logs', '--selector', `app.kubernetes.io/name=${AI}`, '--namespace', AI, '--container', AI, '--tail', '50', '--since', '40s']); } catch { /* said below */ }
+          const log = readLog();
           error.message += `. ${log === undefined ? 'The log of incident-ai could not be read' : causeIn(log, error.word)}`;
         }
         throw error;
@@ -139,6 +150,8 @@ export function createExplain({ ask, passed }) {
     const answer = step('asking for the cause', () => sendToAi('/investigations', 200, ({ cause, reason, missing }) => CAUSES.includes(cause) && isText(reason) && Array.isArray(missing) && missing.every(isText)));
     if (answer) {
       Object.assign(incident, { suggested: answer.cause, reason: answer.reason, missing: answer.missing, verdict: answer.cause === drill.real ? 'right' : 'wrong' });
+      // Nobody else can read that log, and it is gone with the cluster.
+      if (answer.missing.some((each) => each === 'prometheus' || each.startsWith('kubernetes'))) incident.why = missingIn(readLog() ?? '') ?? 'the reason could not be read';
       if (incident.verdict === 'wrong') incident.problems.push(`the suggested cause was ${answer.cause}, but the real one is ${drill.real}`);
     } else if (answer === null) {
       incident.verdict = 'no answer';

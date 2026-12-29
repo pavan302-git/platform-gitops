@@ -240,7 +240,7 @@ test('green: a real summary, the good version is switched without a lost request
   assert.ok(world.asked.every((command) => /^(get|logs|apply|delete|create) /.test(command) && !/secret/i.test(command)));
 });
 
-test('the reason of a failed summary comes from the log, and only as one of its three fixed forms', async () => {
+test('the reason of a failed summary comes from the log, and only as one of its five fixed forms', async () => {
   const first = await red({ ai: () => false }, /the answer was 503 ai_unavailable, not 200\. The log of incident-ai says: ai error: AccessDeniedException/);
   const later = await red({ ai: (time) => time < 10_000 }, /its answer was 503 ai_unavailable\. The log of incident-ai says: ai error: ThrottlingException/);
   // It read the log of the new version while its copies still existed.

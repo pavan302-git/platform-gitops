@@ -17,7 +17,7 @@ export const settingsFor = (chart) => ({ applications: SETTINGS, 'notes-api': SE
 const OURS = ['notes-api', 'incident-ai'];
 const BY_ARGO_CD = ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', ...OURS];
 export const MODEL = 'amazon.nova-lite-v1:0'; // the only one that the role in aws/foundation.yaml allows
-const FACTS = ['notes-api', 'envoy-gateway-system', 'kube-system']; // where incident-ai may list pods and events: NAMESPACES in its src/kubernetes.js
+export const FACTS = ['notes-api', 'envoy-gateway-system', 'kube-system']; // where incident-ai may list pods and events: NAMESPACES in its src/kubernetes.js
 const REPOSITORY = 'https://github.com/pavan302-git/platform-gitops.git';
 const WAVE = 'argocd.argoproj.io/sync-wave';
 // What a node of the type t3.medium has for pods, in MiB: 4096, of which the machine shows about 3900, minus what EKS keeps for

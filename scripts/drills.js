@@ -45,8 +45,13 @@ const LAST = 10_000; // for the last questions about the app
 export const SETTLE = COUNT + LAST;
 export const NEEDS = Object.fromEntries(Object.entries(PARTS).map(([name, { prepare, repair }]) => [name, prepare + repair + SETTLE]));
 // Between "everything is healthy" and the next failure. incident-ai looks from 10 seconds before an incident on, and it must not see the end of the
-// one before. Not more than SETTLE, which NEEDS already contains: so it never costs another drill its time.
+// one before. After a repair in time, it passes within SETTLE, which NEEDS already contains. After a repair that came too late, it begins only then, and
+// reserveFor() adds it.
 export const APART = 30_000;
+// Between the end of one drill with its incident and the start of the next: whether the environment is being removed, and whether everything is
+// healthy, each up to twice. NEEDS does not contain it. If something gets healthy only after the incident, this look can see it a few seconds later than
+// without the AI: the only way left in which the AI can cost a drill its time, if the hour ends in just these seconds.
+const BETWEEN = 15_000;
 // Prometheus reads the numbers of the AI every 5 seconds, and waits up to 4 for them.
 const FRESH = 10_000;
 // No drill is faster than this. Only to say before the first one which others certainly have no time.
@@ -696,12 +701,12 @@ export function createDrills({
     return notes;
   }
 
-  // The time that the drills in "rest" could still need. One that certainly has no time any more needs none.
-  function reserveFor(rest, end) {
+  // The time that the drills in "rest" could still need after this one. One that certainly has no time any more needs none.
+  function reserveFor({ repair }, rest, end) {
     let fast = passed();
     let needed = 0;
     for (const { name } of rest) {
-      if (fast + NEEDS[name] <= end) needed += NEEDS[name];
+      if (fast + NEEDS[name] <= end) needed += (needed === 0 && repair === undefined ? APART : 0) + BETWEEN + NEEDS[name];
       fast += FASTEST;
     }
     return needed;
@@ -710,7 +715,7 @@ export function createDrills({
   // Only after a failure that really happened. The drills that can still run come first.
   function record(drill, rest, end) {
     if (!drill.proof || drill.reason.includes('is being removed')) return;
-    const limit = end - reserveFor(drill.doubt ? [] : rest, end);
+    const limit = end - reserveFor(drill, drill.doubt ? [] : rest, end);
     deadline = limit;
     explain(drill, drill.copy, limit);
     const { problems, suggested } = drill.incident;

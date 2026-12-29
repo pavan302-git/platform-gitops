@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import {
   APART, ASK_DATABASE, ASK_GATEWAY, chooseNode, createDrills, isRefused, KILL, KILLER_PLACE, killerOf, LATE, LIMITS, measure, NEEDS, PARTS, problemOfMachine, readLines, SETTLE, stepsOf, UNTIL,
 } from '../scripts/drills.js';
-import { ASKING, SEND } from '../scripts/drill-incident.js';
+import { ASKING, missingIn, SEND } from '../scripts/drill-incident.js';
 import { WRONG_MODEL } from '../scripts/blue-green.js';
 import { MODEL } from '../scripts/check-charts.js';
 import { RESERVED, WRONG } from '../scripts/releases.js';
@@ -1063,6 +1063,60 @@ test('no answer about the cause is red with its reason, nothing is asked twice, 
   assert.match(world.text, /\*\*Was the cause right\?\*\* Yes/);
 });
 
+test('if a right is missing, the report says so, with only fixed words from the log', async () => {
+  const withMissing = (missing) => (path, { incidentId } = {}) => (path === '/investigations' ? { status: 200, incidentId, model: MODEL, cause: 'unknown', reason: 'x', missing } : undefined);
+  const aiLog = 'not for anybody\nfacts missing: prometheus: a part of the time (NO_NUMBERS), kubernetes (STATUS_403)\n';
+  const { world } = await redIncident({ aiLog, answer: withMissing(['kubernetes']) }, /the suggested cause was unknown/);
+  for (const number of [1, 2, 3]) assert.match(sectionOf(world.text, number), /What it could not see: kubernetes\.\n\nWhy, from the log of incident-ai: prometheus: a part of the time \(NO\\_NUMBERS\), kubernetes \(STATUS\\_403\)\./);
+  assert.doesNotMatch(world.text, /not for anybody/);
+  assert.match((await redIncident({ answer: withMissing(['prometheus']) }, /unknown/)).world.text, /Why, from the log of incident-ai: the reason could not be read/);
+  // Only a gap in the numbers: the entry says all there is to say.
+  const gap = await redIncident({ aiLog, answer: withMissing(['prometheus: from 12:00 until 12:01']) }, /unknown/);
+  assert.ok(!gap.world.commands.some((command) => command.startsWith('logs --selector')));
+
+  assert.equal(missingIn('facts missing: kubernetes: nodes (BUSY)\r\nfacts missing: kubernetes: pods in kube-system (STATUS_403), kubernetes: events in notes-api (ABORT_ERR)\r\nx'), 'kubernetes: pods in kube-system (STATUS_403), kubernetes: events in notes-api (ABORT_ERR)');
+  for (const line of ['', 'facts missing: ', 'facts missing: kubernetes', 'facts missing: kubernetes (two words)', 'facts missing: something private (STATUS_403)', 'facts missing: kubernetes: pods in other (STATUS_403)', 'facts missing: kubernetes (STATUS_403), something private (X)', ' facts missing: kubernetes (STATUS_403)', `facts missing: kubernetes (${'x'.repeat(61)})`]) assert.equal(missingIn(line), undefined, line);
+});
+
+test('what the AI does never costs a later drill its time, however little is left', async () => {
+  // Every question takes 2 seconds, and the ones about the incident "each". Without them: the first is refused at once, and nothing else is asked.
+  // sick: so many seconds after the restart of the database, a copy of the app gets ready again.
+  const breaks = async (expires, sick, each) => {
+    const { run, world } = pretend({
+      expires,
+      answer: each ? undefined : (path, body, { broken }) => (broken.length === 2 ? { status: 503 } : undefined),
+      onAsk: (command, one, state) => {
+        const isSick = one.causes[1] !== undefined && one.time < one.causes[1] + sick * SECOND;
+        for (const pod of state.pods.filter(({ metadata }) => metadata.name === 'app-b')) pod.status.conditions = isSick ? NOT_READY : READY;
+        if (!command.includes(SEND)) one.wait(2);
+        else if (each && one.broken.length === 2) one.wait(each);
+      },
+    });
+    await run().catch(() => {});
+    return { world, number: world.broken.length, sent: sentFor(world, 1).length, start: world.causes[1] };
+  };
+  // Repaired in time, and only after the limit of 4 minutes. In the last two, everything is healthy again only after the incident was recorded.
+  // The script looks every few seconds, and the questions move these moments: so it can see the repair a little later, and no reserve can prevent that.
+  for (const [database, isLate, round] of [[60, false, 0], [200, false, 0], [230, true, 0], [245, true, 0], [262, true, 4], [280, true, 4]]) {
+    const { start, world } = await breaks(60 * MINUTE, database, 0);
+    assert.equal(/not everything was healthy again/.test(world.logs.join()), isLate, `${database}`);
+    const first = Math.round((start - 20 * SECOND + RESERVED + NEEDS.node) / SECOND) + database;
+    let [last, sent] = [0, 0];
+    for (let more = -10; more <= Math.min(130, last + 65); more += 1) {
+      const expires = (first + more) * SECOND;
+      if ((await breaks(expires, database, 0)).number < 3) { last = more; continue; }
+      if (more <= last + round) continue;
+      for (const each of [1, 3, 7]) {
+        const found = await breaks(expires, database, each);
+        assert.equal(found.number, 3, `repaired after ${database}, ${more} seconds more, ${each} for each question`);
+        sent = Math.max(sent, found.sent);
+      }
+    }
+    assert.ok(last > -10 && last < 130, `${database}: ${last}`);
+    assert.ok(sent > 0, 'nothing was sent at all, so this shows nothing');
+  }
+});
+
 test('an incident that cannot be recorded is red with the step, and nothing is sent twice or after it', async () => {
   const isAt = (index) => (path, body, world) => (sentFor(world, 0).length === index + 1 && world.broken.length === 1);
   const names = ['recording the incident', 'adding what clients noticed', 'adding what clients noticed', 'resolving the incident', undefined, 'adding the real cause'];
@@ -1120,6 +1174,10 @@ test('too little time: the drills come first, and what the AI should do is left 
     assert.ok(each.time - 20 * SECOND <= expires - RESERVED, `${each.time}`);
   }
   assert.ok(parts > 0, 'nothing was left out in the middle, so this shows too little');
+  // README says about 24 minutes. With questions that take as long as an AI needs, nothing is left out.
+  const enough = pretend({ takes: 1, expires: 24 * MINUTE, onAsk: (command, one) => { if (command.includes(SEND)) one.wait(5); } });
+  await enough.run();
+  for (const number of [0, 1, 2]) assert.deepEqual(sentFor(enough.world, number).map(({ path }) => path), ALL);
 });
 
 test('questions about the incident that get no answer take at most ASKING, and the last drill keeps its time', async () => {

@@ -15,7 +15,7 @@ const timeOf = (time) => clock(typeof time === 'string' ? Date.parse(time) : und
 // The incident that scripts/drill-incident.js has recorded, and what the AI made of it. Its texts are quoted, because nobody can trust them.
 function incidentSection({ incident }) {
   if (!incident) return ['### No incident', 'Nothing was broken, or nobody knows whether something was, or the environment was being removed.'];
-  const { real, state, verdict, suggested, reason, missing, timeline, summary, problems } = incident;
+  const { real, state, verdict, suggested, reason, missing, why, timeline, summary, problems } = incident;
   return [
     `### The cause: ${verdict}`,
     ...(problems.length > 0 ? [problems.map((problem) => `- ${clean(problem, 700)}`).join('\n')] : []),
@@ -23,6 +23,7 @@ function incidentSection({ incident }) {
     ...(suggested ? [
       'Its reason:', quote(reason),
       missing.length > 0 ? `What it could not see: ${clean(missing.join('; '), 900)}.` : 'It could see everything that it asks for.',
+      ...(why ? [`Why, from the log of incident-ai: ${clean(why, 900)}.`] : []),
     ] : []),
     `### The incident: ${state ?? 'not recorded'}`,
     ...(timeline.length > 0 ? [table(['At', 'Timeline'], timeline.map(({ at, text }) => [timeOf(at), clean(text, 700)]))] : []),

@@ -80,7 +80,7 @@ test('in a long run, one point is the worst of several steps', () => {
 });
 
 test('the incident: its timeline, both causes, what was missing for the AI, and why something is missing', () => {
-  const text = write(all({}, { incident: incident({ verdict: 'wrong', suggested: 'dns_down', real: 'database_down', missing: ['kubernetes: nodes', 'events: 12 did not fit'], problems: ['the suggested cause was dns_down'] }) },
+  const text = write(all({}, { incident: incident({ verdict: 'wrong', suggested: 'dns_down', real: 'database_down', missing: ['kubernetes: nodes', 'events: 12 did not fit'], why: 'kubernetes: nodes (STATUS_403)', problems: ['the suggested cause was dns_down'] }) },
     { incident: { real: 'node_lost', verdict: 'not asked', timeline: [], problems: ['recording the incident: the answer got lost'] } }), { problems: ['x'], used: { calls: { ok: 3, none: 1, failed: 0 }, tokens: { input: 5000, output: 500 } } });
   const [head, copy, database, node, ai] = text.split(/^## /m);
   assert.match(head, /\*\*Was the cause right\?\*\* No: 1 right, 1 wrong, 0 without an answer, 1 not asked\./);
@@ -91,6 +91,8 @@ test('the incident: its timeline, both causes, what was missing for the AI, and 
   assert.match(database, /### The cause: wrong\n\n- the suggested cause was dns\\_down/);
   assert.match(database, /\| Suggested by the AI \| dns_down \|\n\| Real \| database_down \|/);
   assert.match(database, /What it could not see: kubernetes: nodes; events: 12 did not fit\./);
+  assert.match(database, /Why, from the log of incident-ai: kubernetes: nodes \(STATUS\\_403\)\./);
+  assert.doesNotMatch(copy, /Why, from the log/);
   assert.match(node, /### The cause: not asked\n\n- recording the incident: the answer got lost/);
   assert.match(node, /### The incident: not recorded/);
   assert.match(node, /Its summary by the AI: missing/);
