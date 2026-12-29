@@ -20,6 +20,11 @@ const sum = (values) => values.reduce((all, each) => all + each, 0);
 const rounded = (value, digits) => Number(value.toFixed(digits));
 export const percent = (share, digits = 1) => (isNumber(share) ? `${rounded(share * 100, digits)} %` : MISSING);
 export const count = (value) => (isNumber(value) ? String(value) : MISSING);
+// What the program "load" counts as failed: cluster/notes-api/files/load.mjs. The rate limit, 429, is none.
+export const isFailed = (status) => status === 'none' || status === 'lost' || status.startsWith('5');
+// Beside the number of failed requests, only if there were any.
+export const showLost = (lost) => (lost > 0 ? `, ${lost} of them lost` : '');
+export const LOST = 'A 404 for the incident that this program had already read is "lost": a stored incident has disappeared, or the gateway itself answered 404.';
 const milliseconds = (seconds, digits = 0) => (isNumber(seconds) ? `${Math.max(1, rounded(seconds * 1000, digits))} ms` : MISSING);
 export const duration = (time) => (isNumber(time) ? `${Math.floor(time / 60_000)}:${String(Math.floor(time / 1000) % 60).padStart(2, '0')}` : MISSING);
 export const table = (head, rows) => [head, head.map(() => '---'), ...rows].map((row) => `| ${row.join(' | ')} |`).join('\n');
@@ -130,7 +135,7 @@ function section(release, index) {
     `## ${index + 1}. ${title}: ${outcome}`,
     `**${isRight ? 'As it should be' : 'Not as it should be'}.** ${clean(reason, 600)}.`,
     ...(samples.length > 0 ? [
-      `Requests that failed${answers?.what ? ` ${answers.what}` : ''}: ${count(answers?.failed)} of ${count(answers?.total)}, so ${showBeside('errors', answers?.share, answers?.limit)}. The limit is ${percent(answers?.limit)}.`,
+      `Requests that failed${answers?.what ? ` ${answers.what}` : ''}: ${count(answers?.failed)} of ${count(answers?.total)}${showLost(answers?.lost)}, so ${showBeside('errors', answers?.share, answers?.limit)}. The limit is ${percent(answers?.limit)}.`,
       stepTable(release),
       analyses.length > 0 ? questionTable(release) : `Questions to Prometheus: ${MISSING}. None was asked, or the cluster did not say.`,
       charts(release),
@@ -177,7 +182,8 @@ export function report({ version, before, releases, incident, problems, took, re
     incidentSection(incident),
     ...others,
     `The wrong setting: ${{ yes: 'taken back, and everything is healthy', no: notRestored(left), unused: 'never used' }[restored]}. All of this took ${duration(took)} minutes.`,
-    'Requests over the rate limit (429) count for no version. The failed requests come from the program in the cluster that sends them, everything else from Prometheus.',
+    'Requests over the rate limit (429) count for no version. The failed requests come from the program in the cluster that sends them, everything else from Prometheus. '
+      + `A request failed if it got a 5xx, no answer, or was lost. ${LOST}`,
     '',
   ].join('\n\n');
 }

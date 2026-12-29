@@ -1,6 +1,6 @@
 // Writes the report of the workflow "drills" for the page of the run in GitHub: Markdown, with one chart in Mermaid. scripts/drills.js measures.
 // Only calculates, so test/drill-report.test.js needs no cluster. What nobody measured is "missing", never 0.
-import { clean, count, duration, MISSING, percent, table } from './report.js';
+import { clean, count, duration, LOST, MISSING, percent, showLost, table } from './report.js';
 
 const POINTS = 24; // more would not be readable in a chart
 const isNumber = (value) => typeof value === 'number' && Number.isFinite(value);
@@ -9,7 +9,7 @@ const atMost = (time, none) => (isNumber(time) ? `at most ${seconds(time)}` : no
 const clock = (time) => (isNumber(time) ? `${new Date(time).toISOString().slice(11, 19)} UTC` : MISSING);
 
 function section(drill, index) {
-  const { title, outcome, isRight, reason, what, at, proof, requests, failed, failing, atLeast, missing, repair, limits } = drill;
+  const { title, outcome, isRight, reason, what, at, proof, requests, failed, lost, failing, atLeast, missing, repair, limits } = drill;
   const lines = [`## ${index + 1}. ${title}: ${outcome}`, `**${isRight ? 'As it should be' : 'Not as it should be'}.** ${clean(reason ?? MISSING, 900)}`];
   if (at === undefined) return lines.join('\n\n');
   const isPart = missing > 0 && atLeast > 0;
@@ -19,7 +19,7 @@ function section(drill, index) {
       ['What was broken', clean(what, 500), ''],
       ['When', clock(at), ''],
       ['How we know that it happened', clean(proof ?? MISSING, 300), ''],
-      ['Requests that failed', isNumber(failed) ? `${failed} of ${count(requests)}` : MISSING, ''],
+      ['Requests that failed', isNumber(failed) ? `${failed} of ${count(requests)}${showLost(lost)}` : MISSING, ''],
       ['Requests failed for', isPart ? `at least ${seconds(atLeast)}, the rest is ${MISSING}` : seconds(failing), atMost(limits.failing, 'none')],
       ['Everything was healthy again after', seconds(repair), atMost(limits.repair, 'no goal')],
     ]),
@@ -57,7 +57,8 @@ export function drillReport({ drills, problems, notes = [], took }) {
     chart(drills),
     ...drills.map(section),
     `All of this took ${duration(took)} minutes.`,
-    'A request failed if it got a 5xx or no answer. "Requests failed for" is the sum of all steps of 5 seconds in which at least one request failed, from the failure until 10 seconds after everything was healthy again. '
+    `A request failed if it got a 5xx, no answer, or was lost. ${LOST} `
+      + '"Requests failed for" is the sum of all steps of 5 seconds in which at least one request failed, from the failure until 10 seconds after everything was healthy again. '
       + 'It comes from one program in the cluster that keeps its connections open. A new client could notice more, above all after the loss of a node. The repair time is only exact to about 10 seconds.',
     '',
   ].join('\n\n');

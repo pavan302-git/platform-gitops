@@ -24,6 +24,7 @@ const failure = (code) => Object.assign(new Error(`could not check: An error occ
 //   happens at all, error: what the command answers }. copy.code: how the container ended. database.restarts: a copy of the app restarts.
 //   database.forgets: the incident is gone. database.changes: what is different about it afterwards. database.silent: Postgres never says when it started. anyway: with an error, it happens all the same.
 //   late: so many seconds after the repair, one more second fails.
+// failsAs: what "load" counts for a request that fails.
 // phase: how many seconds the last line of "load" is old at the start. slowLog: how many seconds a log needs to arrive.
 // takes: how many seconds each question needs, or a function that says it for the seconds since the failure that slows names. offset: so many seconds more for the one that causes a failure, and for the first of all.
 // slows: [drill, seconds]: so long after that failure, every question suddenly needs 12 seconds.
@@ -31,7 +32,7 @@ const failure = (code) => Object.assign(new Error(`could not check: An error occ
 // loadOn: the number of its node. loadStops: from which second on it writes no lines, and loadGap: [from, to].
 // removal: from which second on "down" removes the nodes. expires: when the hour is over. change: a last change of the first state.
 function pretend({
-  copy = {}, database = {}, node = {}, loadOn = 3, moves = true, loadStops = Infinity, loadGap = [], removal = Infinity, expires = 40 * MINUTE, change = () => {}, missing = [], marked, up = {}, tags = {}, clusterTags, onAsk = () => {}, phase = 0, slowLog = 0, hangs = Infinity, slowMove = 8, takes = 0, offset = 0, slows = [], isRemovedFirst = 'nodes',
+  copy = {}, database = {}, node = {}, loadOn = 3, moves = true, loadStops = Infinity, loadGap = [], removal = Infinity, expires = 40 * MINUTE, change = () => {}, missing = [], marked, up = {}, tags = {}, clusterTags, onAsk = () => {}, phase = 0, slowLog = 0, hangs = Infinity, slowMove = 8, takes = 0, offset = 0, slows = [], isRemovedFirst = 'nodes', failsAs = 503,
 } = {}) {
   const drills = { copy: { fails: 0, repair: 8, code: 137, ...copy }, database: { fails: 40, repair: 60, ...database }, node: { fails: 20, repair: 200, ...node } };
   const world = { time: 0, commands: [], logs: [], text: undefined, broken: [], wait: (seconds) => wait(seconds), mark: marked, cordoned: [], killer: false };
@@ -69,7 +70,7 @@ function pretend({
   function tick() {
     world.time += SECOND;
     for (const event of events.filter(({ at }) => at <= world.time)) { events.splice(events.indexOf(event), 1); event.work(); }
-    const key = failing.some(([from, to]) => world.time > from && world.time <= to) ? 503 : 200;
+    const key = failing.some(([from, to]) => world.time > from && world.time <= to) ? failsAs : 200;
     answers[key] = (answers[key] ?? 0) + 5;
     const second = world.time / SECOND;
     if (world.time - lastLine >= 5000) {
@@ -311,6 +312,11 @@ test('a missed limit is red, and the next drill still runs once everything is he
     assert.match(sectionOf(world.text, number), /Not as it should be/);
     assert.equal(world.text.match(/As it should be/g).length, 2);
   }
+});
+
+test('a request that no longer finds a stored incident is a failed one', async () => {
+  const { world } = await red({ failsAs: 'lost', copy: { fails: 12, repair: 30 } }, /killed: missed its limits\. requests failed for (15|20) seconds, allowed are 10/, ['copy', 'database', 'node']);
+  assert.match(sectionOf(world.text, 1), /Requests that failed \| 60 of \d+, 60 of them lost \|/);
 });
 
 test('exactly at the limit is still good, and one step more is not', async () => {
@@ -746,6 +752,16 @@ test('the numbers of "load": steps, gaps, a new start, the rate limit, and lines
   assert.equal(measure(steps.slice(0, 2), 10_001).missing, 1);
   assert.deepEqual(measure([], 15_000), { missing: 3, atLeast: 0 });
   assert.deepEqual(stepsOf(lines, START - SECOND), [], 'the line from before the failure is gone, so nothing is known');
+});
+
+test('the numbers of "load": "lost" is a failure from its first appearance on, and a 404 is none', () => {
+  const lines = [{ 200: 100 }, { 200: 120, 404: 3 }, { 200: 130, 404: 3, lost: 9 }, { 200: 140, 404: 3, lost: 18, 503: 2 }, { 200: 160, 404: 3, lost: 18, 503: 2 }, { 200: 9 }]
+    .map((answers, index) => ({ at: START + index * 5 * SECOND, answers }));
+  const steps = stepsOf(lines, START);
+  assert.deepEqual(steps, [
+    { at: 0, total: 23, failed: 0 }, { at: 5000, total: 19, failed: 9, lost: 9 }, { at: 10_000, total: 21, failed: 11, lost: 9 }, { at: 15_000, total: 20, failed: 0 }, { at: 20_000 },
+  ]);
+  assert.deepEqual(measure(steps.slice(0, 4), 20_000), { missing: 0, failing: 10_000, requests: 83, failed: 20, lost: 18 });
 });
 
 test('the program that kills gets only what it needs, and hits only the processes of one container', async () => {

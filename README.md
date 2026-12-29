@@ -181,7 +181,16 @@ Open the run of `up` and its page Summary. The report is below the jobs. It also
 - **2. Bad release:** the same version with a wrong setting for the database. It starts and says that it is ready, but every request
   fails with 503. It should be stopped after 10 percent, because of its share of errors. That setting is never in git.
 - **"Requests that failed":** what the program in the cluster saw that sends steady requests, 4 to 5 in a second. In the bad release,
-  those of the bad version do not count, so this shows whether the old version went on answering. More than 1 percent is red.
+  errors of the bad version do not count, so this shows whether the old version went on answering. More than 1 percent is red.
+  A request failed if it got a 5xx, no answer, or was lost.
+- **"lost":** that program reads incident 1 again and again. After the first time that worked, a 404 for it is no normal answer any more: the
+  stored incident has disappeared, or the gateway itself answered 404. The report says how many were lost, if there were any. Before that first
+  time, a 404 is harmless, because the incident may not exist yet. The program notices nothing, or almost nothing, in three cases:
+  - **It started again,** for example because its node was ended, and the incident was already gone. It forgets what it has read.
+  - **Incident 1 never existed,** because the very first write failed.
+  - **The table of the incidents was emptied and its numbering started again,** for example because a migration dropped and created it. The program
+    itself soon creates a new incident 1, so at most a few requests are lost: about 0.5 percent of a good release, by calculation. The report can
+    stay green although all incidents are gone. So look for the reason of even a few lost requests in a green report.
 - **The table of the steps:** for each share, when it began, how long it lasted, and the numbers of the new and the old version.
 - **The table of the questions:** what Prometheus answered about the new version, and the limit. The new version needs at least 20 requests
   after 10 percent, and 100 after 50. At most 5 percent of its answers may be 5xx, and 95 percent must come within half a second.
@@ -220,7 +229,8 @@ If a run misses one, that is a result: decide whether the app gets better or the
 **The report.** The first line is green only if all three failures really happened and stayed within their limits.
 
 - **"Requests failed for":** the sum of all steps of 5 seconds in which at least one request failed, from the failure until everything was healthy
-  again, and 10 seconds more, because the gateway needs a moment. One failed request counts as 5 seconds. A failed request got a 5xx or no answer.
+  again, and 10 seconds more, because the gateway needs a moment. One failed request counts as 5 seconds. A failed request got a 5xx, no answer,
+  or was lost: see "lost" in "Read the report of the releases".
 - **"Everything was healthy again after":** exact to about 10 seconds. It means what `verify-environment` checks, and also three ready nodes and two copies
   of the gateway on different nodes.
 - **"How we know that it happened":** code 137 of the killed container, the time at which Postgres started, or the state of the machine in AWS.
@@ -312,7 +322,7 @@ start it again.
   - **"Good release: stopped ...":** your version had too many errors or was too slow. The old one goes on running.
     Correct it in `notes-api`, and choose the new version. If the numbers are only just over a limit, it can be chance: try once more.
   - **"The incident: ... failed":** the version went through, but one step of the check failed. The name of the step and the reason follow. No request is
-    sent twice, so one lost answer is enough, and the incident may be stored all the same. It disappears with the environment.
+    sent twice, so one missing answer is enough, and the incident may be stored all the same. It disappears with the environment.
     - **"the answer was 404":** with `not_found` at "creating it", `version` is too old and knows no incidents. With `not_found` at a later step, the app does
       not find the incident that it has just created: correct that in `notes-api`. Without any text, the gateway does not pass them on:
       look at `cluster/notes-api/templates/gateway.yaml`.
@@ -333,8 +343,9 @@ start it again.
     or the cluster itself did not answer. Without both measurements, nobody could say what the release has changed.
   - **"nobody knows how many requests failed":** the same reasons. The release may have been fine, but that is not proven.
   - **"the app before the release took too long":** the version that already ran was not healthy, so no release started. Look at the pods in `notes-api`.
-  - **"too many requests failed":** requests were lost although the version was fine or was already stopped. Look at the warnings of the
-    pods in `notes-api` and `envoy-gateway-system`.
+  - **"too many requests failed":** requests failed although the version was fine or was already stopped. Look at the warnings of the
+    pods in `notes-api` and `envoy-gateway-system`. If the report says that some were lost, see "lost" in "Read the report of the releases", and
+    look first at what the new version and its migrations do with the table of the incidents.
   - **"it took too long":** the last state is in the message. "waiting" means that Argo CD has not installed the version, "running" that Argo Rollouts
     did not go on.
   - **"Argo CD could not install it":** often the migrations failed. The old version goes on running.

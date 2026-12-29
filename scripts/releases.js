@@ -11,7 +11,7 @@ import { render } from './charts.js';
 import { createAws } from './check-foundation.js';
 import { ask as askGateway, createKubectl, readSettings, safe, stateOf, throughTunnel, weightOf } from './deploy.js';
 import { readTime } from './environment.js';
-import { between, INCIDENT_STEPS, plain, report, showBeside, showLimit, sidesOf } from './report.js';
+import { between, INCIDENT_STEPS, isFailed, plain, report, showBeside, showLimit, sidesOf } from './report.js';
 import { readBefore, readVersion } from './version.js';
 
 const MINUTE = 60_000;
@@ -110,7 +110,8 @@ export function reasonOf(analyses, message) {
 }
 
 // How many requests failed, as the load program saw it. A bad version may fail, so its own errors, which Prometheus counted, do not count
-// in a bad release. In a good one, everything counts.
+// in a bad release. In a good one, everything counts. lost: how many of the failed ones no longer found a stored incident. Prometheus only sees a
+// 404 there, no error, so these always count.
 export function answersOf({ samples, isBad, hash }) {
   const known = (key) => { const list = samples.filter((sample) => sample[key]); return [list[0], list.at(-1)]; };
   const what = isBad ? 'outside the new version' : '';
@@ -119,14 +120,15 @@ export function answersOf({ samples, isBad, hash }) {
   if (samples.length < 2 || first !== samples[0] || last !== samples.at(-1)) return { what, limit: FAILED };
   const grown = (isCounted) => Object.entries(last.load).filter(([status]) => isCounted(status)).reduce((all, [status, value]) => all + value - (first.load[status] ?? 0), 0);
   let total = grown(() => true);
-  let failed = grown((status) => status === 'none' || status.startsWith('5'));
+  let failed = grown(isFailed);
+  const lost = grown((status) => status === 'lost');
   if (isBad) {
     const fresh = between(samples[0], samples.at(-1), sidesOf({ hash }).fresh);
     if (!fresh) return { what, limit: FAILED };
     total -= fresh.requests;
-    failed = Math.max(0, failed - fresh.errors);
+    failed = lost + Math.max(0, failed - lost - fresh.errors);
   }
-  return { what, total, failed, share: total > 0 ? failed / total : undefined, limit: FAILED };
+  return { what, total, failed, lost, share: total > 0 ? failed / total : undefined, limit: FAILED };
 }
 
 export const problemOfAnswers = ({ what, total, share }) => {

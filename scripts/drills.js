@@ -12,7 +12,7 @@ import { conditionOf, createKubectl, isRunning, problemsOfApp } from './deploy.j
 import { drillReport } from './drill-report.js';
 import { readTime } from './environment.js';
 import { RESERVED, WRONG } from './releases.js';
-import { plain } from './report.js';
+import { isFailed, plain } from './report.js';
 
 const MINUTE = 60_000;
 const NAME = 'notes-api'; // of the cluster, its nodes, the database and the app
@@ -145,6 +145,7 @@ export function readLines(text) {
 
 // What happened between each two lines, from the line at the time "from" on. at: milliseconds after it. A step without numbers has no "total":
 // a line is missing, nothing was sent, or the program has started again. 429 is the rate limit, and says nothing about a failure.
+// lost: how many of the failed ones no longer found a stored incident, if any.
 export function stepsOf(lines, from) {
   const known = lines.filter(({ at }) => at >= from);
   if (known[0]?.at !== from) return [];
@@ -155,7 +156,8 @@ export function stepsOf(lines, from) {
     const sum = (isCounted) => grown.filter(([status]) => isCounted(status)).reduce((all, [, value]) => all + value, 0);
     const total = sum((status) => status !== '429');
     if (number > 1 || total <= 0 || grown.some(([, value]) => value < 0)) return Array.from({ length: number }, (_, more) => ({ at: before.at - from + more * STEP }));
-    return [{ at: before.at - from, total, failed: sum((status) => status === 'none' || status.startsWith('5')) }];
+    const lost = sum((status) => status === 'lost');
+    return [{ at: before.at - from, total, failed: sum(isFailed), ...(lost > 0 && { lost }) }];
   });
 }
 
@@ -164,9 +166,10 @@ export function measure(steps, needed) {
   const known = steps.filter(({ total }) => total !== undefined);
   const covered = steps.length === 0 ? 0 : steps.at(-1).at + STEP;
   const missing = steps.length - known.length + Math.max(0, Math.ceil((needed - covered) / STEP));
-  const sum = (key) => known.reduce((all, each) => all + each[key], 0);
+  const sum = (key) => known.reduce((all, each) => all + (each[key] ?? 0), 0);
   const failing = known.filter(({ failed }) => failed > 0).length * STEP;
-  return missing > 0 ? { missing, atLeast: failing } : { missing, failing, requests: sum('total'), failed: sum('failed') };
+  const lost = sum('lost');
+  return missing > 0 ? { missing, atLeast: failing } : { missing, failing, requests: sum('total'), failed: sum('failed'), ...(lost > 0 && { lost }) };
 }
 
 const shown = (time) => (time % MINUTE === 0 ? `${time / MINUTE} minutes` : `${Math.round(time / 1000)} seconds`);

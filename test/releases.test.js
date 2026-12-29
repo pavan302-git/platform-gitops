@@ -19,7 +19,7 @@ const { steps: STEPS } = charts.find(({ kind }) => kind === 'Rollout').spec.stra
 const applications = render('applications', SETTINGS);
 
 // good, bad: how each release behaves. errors: the share of 5xx of the new version. slow: the share of its requests that take almost a second.
-// lost: the share of requests to the old version that fail during it. ready: whether the new version ever gets ready. goes: what Argo Rollouts
+// lost: the share of requests to the old version that fail during it. gone: the share that does not find a stored incident. ready: whether the new version ever gets ready. goes: what Argo Rollouts
 // does, whatever the numbers say. analysis: replaces the answer to one question. asks: false, if Argo Rollouts asks nothing.
 // rate: requests in a second. broken: which questions of the script get no answer, and from when to when, in milliseconds.
 // tunnels: why the first ones end at once, in their order. All others work. answers: changes what the app says to a request about incidents.
@@ -46,14 +46,16 @@ function pretend({ tunnels = [], answers = {}, closing, timer = () => new Promis
   // One second in the cluster.
   function tick() {
     world.time += 1000;
-    const { errors = 0, slow = 0, lost = 0, ready = true, goes, asks = true } = behaviour[app.hash];
+    const { errors = 0, slow = 0, lost = 0, gone = 0, ready = true, goes, asks = true } = behaviour[app.hash];
     const send = (hash, number, failing, late) => {
       if (number <= 0) return;
       const pod = (pods[hash] ??= { answers: {}, slow: 0 });
-      for (const [status, part] of [[200, number * (1 - failing)], [503, number * failing]]) {
+      const found = number * (1 - failing);
+      // For Prometheus, a request that finds nothing is a 404. Only the load program knows that the incident was there.
+      for (const [status, part, seen = status] of [[200, found * (1 - gone)], [503, number * failing], [404, found * gone, 'lost']]) {
         if (part === 0) continue;
         pod.answers[status] = (pod.answers[status] ?? 0) + part;
-        load[status] = (load[status] ?? 0) + part;
+        load[seen] = (load[seen] ?? 0) + part;
       }
       pod.slow += number * late;
     };
@@ -391,6 +393,18 @@ test('red if the old version loses requests while the bad one is taken back', as
   await red({ good: { lost: 0.05 } }, /Good release: too many requests failed/);
 });
 
+test('red if a stored incident disappears during a release, although Prometheus sees no error', async () => {
+  const good = await red({ good: { gone: 0.45 } }, /Good release: too many requests failed: 4\d[\d.]* %, at most 1 % are allowed/);
+  assert.match(good.text, /Requests that failed: (\d+) of \d+, \1 of them lost, so 4/);
+  assert.equal(good.applied.length, 1, 'the bad release does not start');
+  const bad = await red({ bad: { gone: 0.03 } }, /Bad release: stopped after 10 percent.*But too many requests failed outside the new version: [23][\d.]* %, at most 1 %/);
+  assert.match(bad.text, /Requests that failed outside the new version: (\d+) of \d+, \1 of them lost/);
+  // The limit is the same as for every other failure.
+  const { run, world } = pretend({ good: { gone: 0.005 } });
+  await run();
+  assert.match(world.text, /Requests that failed: (\d+) of \d+, \1 of them lost, so 0\.\d %/);
+});
+
 test('red if a release hangs, with the last state in the report, and the wrong setting is taken back', async () => {
   const good = await red({ good: { goes: 'hangs' } }, /Good release: it took too long\. The last state: running, 10 percent/);
   assert.ok(good.time <= UNTIL.good + 30_000);
@@ -491,6 +505,19 @@ test('requests that nobody counted, or too few of them, never pass', () => {
   assert.match(problemOfAnswers(answersOf({ samples: [], isBad: false })), /nobody knows/);
   assert.match(problemOfAnswers(answersOf({ samples: [{ load: { 200: 1 } }, { load: { 200: 100 } }], isBad: false })), /too few requests: the load program sent only 99/);
   assert.equal(problemOfAnswers(answersOf({ samples: [{ load: { 200: 1 } }, { load: { 200: 101 } }], isBad: false })), undefined);
+});
+
+test('a lost incident counts from its first appearance on, and errors of the bad version never hide it', () => {
+  const samples = (first, last, errors = 0) => [{ load: first, numbers: {} }, { load: last, numbers: { new: { answers: { 503: errors }, buckets: {} } } }];
+  const numbersOf = (list, isBad = false) => { const { total, failed, lost } = answersOf({ samples: list, isBad, hash: 'new' }); return { total, failed, lost }; };
+  assert.deepEqual(numbersOf(samples({ 200: 10 }, { 200: 510, lost: 6 })), { total: 506, failed: 6, lost: 6 });
+  assert.match(problemOfAnswers(answersOf({ samples: samples({ 200: 10 }, { 200: 510, lost: 6 }), isBad: false })), /too many requests failed: 1\.2 %/);
+  // What was lost before the release does not belong to it, and a 404 that is not "lost" is no failure.
+  assert.deepEqual(numbersOf(samples({ 200: 10, lost: 4, 404: 3 }, { 200: 510, lost: 6, 404: 9 })), { total: 508, failed: 2, lost: 2 });
+  assert.deepEqual(numbersOf(samples({ 200: 10 }, { 200: 510 })), { total: 500, failed: 0, lost: 0 });
+  // Prometheus can have counted a few more errors than the load program has seen.
+  assert.deepEqual(numbersOf(samples({ 200: 10 }, { 200: 510, 503: 60, lost: 9 }, 62), true), { total: 507, failed: 9, lost: 9 });
+  assert.deepEqual(numbersOf(samples({ 200: 10 }, { 200: 510, 503: 60, none: 2, lost: 9 }, 60), true), { total: 511, failed: 11, lost: 9 });
 });
 
 test('the bad release does not start without enough time, although the good one was fine', async () => {
