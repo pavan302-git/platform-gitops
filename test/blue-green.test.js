@@ -23,11 +23,11 @@ const { strategy: { blueGreen: STRATEGY } } = read(render('incident-ai', setting
 //   does, whatever the check says. ready: whether the new version starts. loses: how many requests are lost at the switch. leaks: how many
 //   requests of the load program reach the new version before the switch. image: another one.
 // errors: the lines in the log of incident-ai after a failed summary, by version. gone: the pod of the check is removed, as at its time limit.
-// loadRestarts: when the load program starts again, and forgets everything. marked: the mark is there already.
+// loadRestarts: when the load program starts again, and forgets everything. marked: the mark is there already. lostMark: it is made, but the first answer gets lost.
 // broken: which questions of the script get no answer, and from when to when, in milliseconds. loadStops: from when to when the load program does not run.
 function pretend({
   ai = () => true, summary = (right) => right, good = {}, bad = {}, broken = [], states = () => GREEN, expires = 40 * MINUTE, versions = () => ({ version: TAG, before: BEFORE }), restores = true, loadStops = [], text = 'The shop was slow, and a report was the reason.', prometheus = (all) => all, tunnel, start = {},
-  errors = { first: 'ai error: AccessDeniedException', good: 'ai error: ThrottlingException', bad: 'ai error: ValidationException' }, loadRestarts, marked = false,
+  errors = { first: 'ai error: AccessDeniedException', good: 'ai error: ThrottlingException', bad: 'ai error: ValidationException' }, loadRestarts, marked = false, lostMark = false,
 } = {}) {
   const behaviour = { first: {}, good, bad };
   const world = { time: 0, applied: [], asked: [], logs: [], text: undefined, open: 0, requests: [], load: false, deleted: false, marked };
@@ -114,6 +114,12 @@ function pretend({
       release(application.spec.source.helm);
       return '';
     }
+    if (args[1] === 'configmap' && args[0] === 'delete') {
+      assert.equal(command, 'delete configmap releases-over --namespace notes-api --ignore-not-found');
+      assert.deepEqual([world.applied, world.requests, world.load], [[], [], false], 'before the first change');
+      world.marked = false;
+      return '';
+    }
     if (args[0] === 'delete') {
       assert.equal(command, 'delete deployment load --namespace incident-ai --ignore-not-found --wait=false');
       Object.assign(world, { load: false, deleted: true });
@@ -124,6 +130,7 @@ function pretend({
       if (world.marked) throw new Error('could not check: kubectl create: configmaps "releases-over" already exists');
       assert.equal(world.load, false, 'first everything must be over');
       world.marked = true;
+      if (lostMark) throw new Error('could not check: kubectl: no route to host');
       return '';
     }
     if (command.startsWith('logs deployment/load --namespace incident-ai ')) return `${JSON.stringify({ started: loadStarted, answers: load })}\n`;
@@ -286,8 +293,26 @@ test('a load program that starts again could have forgotten a lost request, so i
   for (const load of [{ right: 4, none: 1 }, { right: 105 }]) assert.deepEqual(answersOf({ from: line(0, 'a', { right: 5, none: 1 }), to: line(100_000, 'a', load) }), { isRestarted: true });
 });
 
-test('the mark for the drills is there at the end, and one that is already there is no problem', async () => {
+test('the mark of an earlier try goes before the first change, and without that nothing is changed or marked', async () => {
   const { run, world } = pretend({ marked: true });
+  const during = [];
+  const { push } = world.logs;
+  world.logs.push = (line) => { during.push(world.marked); return push.call(world.logs, line); };
+  await run();
+  assert.ok(during.length > 0 && during.slice(0, -1).every((marked) => marked === false), 'no drills in the meantime');
+  assert.equal(world.marked, true);
+
+  for (const marked of [true, false]) {
+    const stuck = pretend({ marked, broken: [['delete configmap']] });
+    await assert.rejects(stuck.run(), /removing the mark of an earlier try took too long: could not check/);
+    assert.match(stuck.world.text, /^# Blue\/green: red/);
+    assert.deepEqual([stuck.world.applied, stuck.world.requests, stuck.world.deleted, stuck.world.marked], [[], [], false, marked]);
+    assert.ok(stuck.world.asked.every((command) => command.startsWith('delete configmap ')), 'nothing else is asked or changed');
+  }
+});
+
+test('the mark for the drills is there at the end, also if the answer about it got lost', async () => {
+  const { run, world } = pretend({ lostMark: true });
   await run();
   assert.match(world.text, /^# Blue\/green: green/);
   const lost = pretend({ broken: [['create']] });
@@ -421,7 +446,7 @@ test('a cluster that does not answer for a moment changes nothing', async () => 
 });
 
 test('a load program that cannot be ended is red', async () => {
-  const { run, world } = pretend({ broken: [['delete']] });
+  const { run, world } = pretend({ broken: [['delete deployment']] });
   await assert.rejects(run(), /ending the load program took too long/);
   assert.match(world.text, /^# Blue\/green: red/);
 });
@@ -455,7 +480,7 @@ test('README explains the messages of a red run, with the same words', () => {
   for (const said of [
     'The first version wrote no summary, so nothing is released', 'nothing was switched, and the old version still gets all requests', 'it was switched without a summary', 'Prometheus saw no request of the load program there',
     'requests were lost', 'nobody knows whether requests were lost', 'so nobody knows whether one was lost', 'the bad version got the requests', 'stopped, but the bad version got', 'stopped, but not because the AI refused',
-    'the check gave no answer', 'The log of incident-ai says', 'could not be read', 'names no cause', 'the load program started again', 'marking the end of the releases', 'does not even know the request of the check', 'it took too long', 'the end of the old version', 'the load program', 'Argo CD could not install it', 'another version was released', 'nearly over', 'taking the wrong model back',
+    'the check gave no answer', 'The log of incident-ai says', 'could not be read', 'names no cause', 'the load program started again', 'marking the end of the releases', 'removing the mark of an earlier try', 'does not even know the request of the check', 'it took too long', 'the end of the old version', 'the load program', 'Argo CD could not install it', 'another version was released', 'nearly over', 'taking the wrong model back',
   ]) {
     assert.ok(script.includes(said), `the script no longer says: ${said}`);
     assert.ok(readme.includes(said), `README does not explain: ${said}`);

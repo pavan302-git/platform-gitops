@@ -193,7 +193,7 @@ export function createReleases({
   account, aws, kubectl, expiresAt, renderChart = render, version = readVersion, before = readBefore, write,
   send = askGateway, sleep = pause, timer = pause, clock = () => performance.now(), now = Date.now, log = console.log,
 }) {
-  const { started, passed, ask, get, insist, install, markOver } = createChanges({ kubectl, name: NAME, clock, sleep });
+  const { started, passed, ask, get, insist, install, clearOver, markOver } = createChanges({ kubectl, name: NAME, clock, sleep });
   const releases = [];
   let incident; // undefined: not checked
   let restored = 'unused';
@@ -383,6 +383,7 @@ export function createReleases({
   // The report also appears if something breaks off, with what is known until then.
   async function run() {
     const problems = [];
+    let mayMark = true; // false: nobody knows whether the mark of an earlier try is gone, so this one says nothing about it
     let tag;
     let first;
     try {
@@ -396,6 +397,9 @@ export function createReleases({
         if (passed() + NEEDS[name] > limits[name]) throw new Error(`the hour of the environment, or of this job, is nearly over: no time for the ${what}`);
       };
       checkTime('good');
+      mayMark = false;
+      await clearOver(passed() + MARKING);
+      mayMark = true;
       [tag, first] = [version(), before()];
       const settings = readSettings(aws, account);
       const application = (more) => JSON.stringify(read(renderChart('applications', { ...settings, ...more })).find(({ kind, metadata }) => kind === 'Application' && metadata.name === NAME));
@@ -425,7 +429,7 @@ export function createReleases({
       problems.push(`no report: ${error.message}`);
     }
     // Red means that the job "blue-green" never starts. If this one is green, that one says when everything is over.
-    if (problems.length > 0) try { await markOver(passed() + MARKING); } catch (error) { problems.push(error.message); }
+    if (problems.length > 0 && mayMark) try { await markOver(passed() + MARKING); } catch (error) { problems.push(error.message); }
     if (problems.length > 0) throw new Error(`${problems.map((problem) => plain(problem, 800)).join('. ')}. The environment stays until its hour is over. To end it sooner, run down`);
   }
 

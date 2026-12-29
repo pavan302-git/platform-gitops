@@ -411,9 +411,9 @@ start it again.
   again, run `down`, and then `up`.
   - **"The first version wrote no summary, so nothing is released":** the reason follows. No request for a summary is sent twice.
     - **"ai_unavailable":** the AI is down, or refuses. "The log of incident-ai says" follows, with the name that AWS gives the error. You cannot read that
-      log yourself, so the job does it, and shows only this one word. "AccessDeniedException" means that the role may not ask this model: compare
-      the role `notes-api-incident-ai` in `aws/foundation.yaml` with the stack, and the address of the model in it. "CredentialsProviderError" means
-      that the pods got no role at all, "ThrottlingException" that AWS had too many requests: try again later.
+      log yourself, so the job does it. It shows up to three different lines, each only a fixed beginning and one word. "AccessDeniedException" means
+      that the role may not ask this model: compare the role `notes-api-incident-ai` in `aws/foundation.yaml` with the stack, and the address of the
+      model in it. "CredentialsProviderError" means that the pods got no role at all, "ThrottlingException" that AWS had too many requests: try again later.
     - **"names no cause" or "could not be read":** the log had none of the known lines, or the cluster did not give it. The reason before it still holds.
     - **"incidents_unavailable":** incident-ai did not reach notes-api. **"no_summary":** the AI refused, or its answer was cut off. Try again.
   - **"nothing was switched, and the old version still gets all requests":** the check of the new version got no summary, or it did not get ready
@@ -423,6 +423,7 @@ start it again.
     pods in `incident-ai` and `envoy-gateway-system`.
   - **"nobody knows whether requests were lost" or "so nobody knows whether one was lost":** the program `load` in `incident-ai` did not run all the time.
     "the load program started again" means the same: what it had counted is gone, and a lost request could be in it.
+  - **"removing the mark of an earlier try took too long":** the cluster did not answer. Nothing was changed. `releases` can say it too.
   - **"marking the end of the releases took too long":** everything else may be fine, but `drills` cannot start in this environment. `releases` can say it too.
   - **"the bad version got the requests":** the most important alarm. The check does not protect against a bad version. The good setting comes back at once.
   - **"stopped, but the bad version got ... requests":** Argo Rollouts did not switch, but Prometheus saw more than the check there. Look for who sent them.

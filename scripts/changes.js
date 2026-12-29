@@ -52,6 +52,12 @@ export function createChanges({ kubectl, name, clock, sleep }) {
     };
   }
 
+  // Before the first change: if a job runs again in the same environment, the mark of the earlier try is no longer true.
+  const clearOver = (limit) => insist(limit, 'removing the mark of an earlier try', () => {
+    ask(limit, ['delete', 'configmap', OVER, '--namespace', 'notes-api', '--ignore-not-found']);
+    return { done: true };
+  });
+
   const markOver = (limit) => insist(limit, 'marking the end of the releases', () => {
     try {
       ask(limit, ['create', 'configmap', OVER, '--namespace', 'notes-api']);
@@ -61,5 +67,5 @@ export function createChanges({ kubectl, name, clock, sleep }) {
     return { done: true };
   });
 
-  return { started, passed, ask, get, insist, install, markOver };
+  return { started, passed, ask, get, insist, install, clearOver, markOver };
 }

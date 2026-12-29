@@ -110,6 +110,12 @@ function pretend({ tunnels = [], answers = {}, closing, timer = () => new Promis
       release(application);
       return '';
     }
+    if (args[0] === 'delete') {
+      assert.equal(command, 'delete configmap releases-over --namespace notes-api --ignore-not-found');
+      assert.deepEqual([world.applied, world.requests], [[], []], 'before the first change');
+      world.marked = undefined;
+      return '';
+    }
     if (args[0] === 'create') {
       assert.equal(command, 'create configmap releases-over --namespace notes-api');
       assert.ok(world.text, 'only at the very end');
@@ -221,7 +227,22 @@ test('green: the good release goes through, the bad one is stopped by its number
   assert.match(world.text, /The wrong setting: taken back, and everything is healthy/);
   for (const share of ['10 %', '50 %', '100 %', '0 %, taken back']) assert.match(world.text, new RegExp(`^\\| ${share} \\|`, 'm'));
   assert.ok(world.time > 7 * MINUTE && world.time < 13 * MINUTE, `${world.time}`);
-  assert.ok(world.asked.every((command) => /^(get|logs|apply) /.test(command) && !/secret/i.test(command)));
+  assert.ok(world.asked.every((command) => /^(get|logs|apply) |^delete configmap releases-over /.test(command) && !/secret/i.test(command)));
+});
+
+test('the mark of an earlier try goes before the first change, and without that nothing is changed or marked', async () => {
+  const { run, world } = pretend();
+  world.marked = 'earlier';
+  await run();
+  assert.equal(world.marked, undefined, 'blue-green follows');
+  for (const marked of ['earlier', undefined]) {
+    const stuck = pretend({ broken: [['delete configmap']] });
+    stuck.world.marked = marked;
+    await assert.rejects(stuck.run(), /removing the mark of an earlier try took too long: could not check/);
+    assert.match(stuck.world.text, /^# Releases: red/);
+    assert.deepEqual([stuck.world.applied, stuck.world.marked], [[], marked]);
+    assert.ok(stuck.world.asked.every((command) => command.startsWith('delete configmap ')), 'nothing else is asked or changed');
+  }
 });
 
 // The steps of the incident in the report, as "name: result".

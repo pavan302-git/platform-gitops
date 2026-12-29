@@ -104,7 +104,7 @@ export function createBlueGreen({
   account, aws, kubectl, expiresAt, renderChart = render, versions = readIncidentAi, write,
   send = askGateway, sleep = pause, timer = pause, clock = () => performance.now(), now = Date.now, log = console.log,
 }) {
-  const { started, passed, ask, get, insist, install, markOver } = createChanges({ kubectl, name: NAME, clock, sleep });
+  const { started, passed, ask, get, insist, install, clearOver, markOver } = createChanges({ kubectl, name: NAME, clock, sleep });
   const releases = [];
   let summary; // undefined: not asked
   let numbers; // the last ones that Prometheus gave
@@ -311,6 +311,7 @@ export function createBlueGreen({
     const attempt = async (work) => { try { await work(); return true; } catch (error) { problems.push(error.message); return false; } };
     let chosen;
     let end = UNTIL.end;
+    let mayMark = true; // false: nobody knows whether the mark of an earlier try is gone, so this one says nothing about it
     let mayRun = false; // whether the load program can be there
     await attempt(async () => {
       const over = readTime(expiresAt);
@@ -323,6 +324,9 @@ export function createBlueGreen({
         if (passed() + needed > limit) throw new Error(`the hour of the environment, or of this job, is nearly over: no time for the ${what}`);
       };
       checkTime(NEEDS.first + NEEDS.good, good, 'blue/green releases');
+      mayMark = false;
+      await clearOver(passed() + MARKING);
+      mayMark = true;
       chosen = versions();
       const settings = readSettings(aws, account);
       const registry = aiRegistry(settings);
@@ -350,7 +354,7 @@ export function createBlueGreen({
       }));
     }
     // Also after a red end, because the drills do not need a green one. The time of the removal is long enough for these seconds.
-    await attempt(() => markOver(Math.max(end, passed() + MARKING)));
+    if (mayMark) await attempt(() => markOver(Math.max(end, passed() + MARKING)));
     // For the sum of the AI calls, also after a part that broke off. If this fails, the numbers of the last question stay.
     if (summary) try { readPrometheus(end); } catch { /* the report says what is missing */ }
     try {
