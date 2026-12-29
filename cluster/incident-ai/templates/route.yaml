@@ -32,6 +32,7 @@ spec:
     - { group: gateway.networking.k8s.io, kind: HTTPRoute, name: incident-ai }
   timeout:
     tcp: { connectTimeout: 1s }
+    http: { connectionIdleTimeout: 3s } # only without a running request, so it never cuts off a summary
   retry:
     numRetries: 2
     retryOn: { triggers: [connect-failure] }

@@ -144,7 +144,7 @@ jobs:
     runs-on: ubuntu-latest
     # scripts/releases.js stops before that, so that the report still appears. The steps before it have limits of their own: one that hangs after
     # a late start would delay the removal.
-    timeout-minutes: 20
+    timeout-minutes: 21
     permissions:
       contents: read
       id-token: write # to sign in to AWS
@@ -168,6 +168,19 @@ jobs:
       - run: node scripts/releases.js
         env:
           EXPIRES_AT: ${{ needs.run.outputs.expires-at }}
+          REPORT_FILE: ${{ runner.temp }}/report-releases.md
+      # The report as a file, the same text as on the page. Also after a red script. Only this step may fail without making the job red: the page has
+      # the report too, and whether the release was good does not depend on it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          name: report-releases
+          path: ${{ runner.temp }}/report-releases.md
+          retention-days: 30
+          if-no-files-found: warn
+          overwrite: true # so that the job can run again
 
   # Only for up, after green releases: one good and one bad release of incident-ai, blue/green, and a report on the page of this run. A job of its
   # own, so that the limits of "releases" stay as they are. Like that one, it removes nothing, is outside the queue, and ends 5 minutes before the hour is over.
@@ -176,7 +189,7 @@ jobs:
     if: ${{ !cancelled() && inputs.operation == 'up' && needs.releases.result == 'success' }}
     runs-on: ubuntu-latest
     # scripts/blue-green.js stops before that, so that the report still appears. The limits of the steps: see "releases".
-    timeout-minutes: 16
+    timeout-minutes: 17
     permissions:
       contents: read
       id-token: write # to sign in to AWS
@@ -200,6 +213,18 @@ jobs:
       - run: node scripts/blue-green.js
         env:
           EXPIRES_AT: ${{ needs.run.outputs.expires-at }}
+          REPORT_FILE: ${{ runner.temp }}/report-blue-green.md
+      # See "releases".
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          name: report-blue-green
+          path: ${{ runner.temp }}/report-blue-green.md
+          retention-days: 30
+          if-no-files-found: warn
+          overwrite: true # so that the job can run again
 
   # Only for drills: causes three real failures in the running environment, and writes a report on the page of this run. It waits for no other
   # job and is outside the queue, so "down" works in the meantime. scripts/drills.js refuses if there is no environment or a release runs.
@@ -243,3 +268,16 @@ jobs:
             echo "::error::The sign-in to AWS failed. README.md explains the message in the step above."
           fi
       - run: node scripts/drills.js
+        env:
+          REPORT_FILE: ${{ runner.temp }}/report-drills.md
+      # See "releases".
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          name: report-drills
+          path: ${{ runner.temp }}/report-drills.md
+          retention-days: 30
+          if-no-files-found: warn
+          overwrite: true # so that the job can run again

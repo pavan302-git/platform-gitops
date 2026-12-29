@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { askForSummary } from '../cluster/incident-ai/files/ask.mjs';
-import { startLoad } from '../cluster/incident-ai/files/load.mjs';
+import { nameOf, startLoad } from '../cluster/incident-ai/files/load.mjs';
 
 // answer gets the response and the number of the request.
 async function serve(t, answer) {
@@ -61,7 +61,7 @@ test('the check ends with 0 only after a summary, and never writes its text', { 
 test('only the 404 of the service itself is a right answer', { timeout: 20_000 }, async (t) => {
   const answers = [
     (outgoing) => outgoing.writeHead(404).end('{"error":"not_found"}'), (outgoing) => outgoing.writeHead(404).end(),
-    (outgoing) => outgoing.writeHead(503).end('{"error":"ai_unavailable"}'), (outgoing) => outgoing.socket.destroy(), () => {},
+    (outgoing) => outgoing.writeHead(503).end('{"error":"incidents_unavailable"}'), (outgoing) => outgoing.writeHead(503).end('no healthy upstream'), (outgoing) => outgoing.socket.destroy(), () => {},
   ];
   const { seen, url } = await serve(t, (outgoing, number) => answers[number % answers.length](outgoing));
   const lines = [];
@@ -72,10 +72,27 @@ test('only the 404 of the service itself is a right answer', { timeout: 20_000 }
   const { answers: counted } = lines.at(-1);
   assert.match(lines[0].started, /^\d{4}-\d\d-\d\dT[\d:.]+Z$/);
   assert.ok(lines.every(({ started }) => started === lines[0].started), 'the same until the program starts again');
-  assert.deepEqual(Object.keys(counted).sort(), ['503', 'lost', 'none', 'right']);
+  assert.deepEqual(Object.keys(counted).sort(), ['503 from the gateway, no copy available', '503 incidents_unavailable', 'lost', 'none', 'right']);
   assert.ok(Object.values(counted).every((each) => each >= 3), JSON.stringify(counted));
   // An incident that does not exist never costs an AI call.
   assert.ok(seen.every((each) => each.join() === 'POST /summaries,application/json,{"incidentId":2147483647}'));
+});
+
+test('a wrong answer is counted by who wrote it, and only with words from the two lists', () => {
+  const reset = 'upstream connect error or disconnect/reset before headers. ';
+  for (const [status, text, expected] of [
+    [503, '{"error":"incidents_unavailable"}', '503 incidents_unavailable'],
+    [502, '{"error":"no_summary"}', '502 no_summary'],
+    [503, 'no healthy upstream', '503 from the gateway, no copy available'],
+    [503, `${reset}reset reason: connection termination`, '503 from the gateway, connection broken off'],
+    [503, `${reset}retried and the latest reset reason: connection timeout`, '503 from the gateway, no connection to a copy'],
+    [503, `${reset}reset reason: remote connection failure, transport failure reason: delayed connect error: Connection refused`, '503 from the gateway, no connection to a copy'],
+    [503, `${reset}reset reason: overflow`, '503 from the gateway, another reason'],
+    [504, 'upstream request timeout', '504 from the gateway, no answer in time'],
+    // Nobody knows who wrote these, so only the number counts.
+    [503, '', '503'], [503, 'Something private', '503'], [500, '{"error":"something_private"}', '500'], [503, '{"error":"no_summary","more":"x"}', '503'],
+    [503, 'x no healthy upstream', '503'], [503, 'no healthy upstream, or something private', '503'], [200, '{"summary":"Something private"}', '200'],
+  ]) assert.equal(nameOf(status, text), expected, text);
 });
 
 test('it starts as a program from a ConfigMap, where every file is a link', { timeout: 60_000 }, async (t) => {

@@ -150,18 +150,20 @@ Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 the environment. The run is green only if the removal worked too. So the environment exists a little more
 than 10 minutes longer than 1 hour.
 
-**How long it takes.** Measured: installing and the releases in the first run with releases, the rest in the first complete run, which took 1 hour
+**How long it takes.** Measured: the jobs `deploy`, `releases` and `blue-green` on 2026-12-29, the rest in the first complete run, which took 1 hour
 and 14 minutes. AWS can be slower or faster.
 
-- **Installing, 4 minutes:** `deploy` stops after 18, and GitHub after 20. incident-ai adds about 1 minute, an estimate.
-- **The two releases, 8 and a half minutes:** the good one 5, the bad one 2 and a half, and taking the wrong setting back less than 1. The script
-  stops after 17, and GitHub after 20. They also never run into the last 5 minutes of the hour.
+- **Installing, 4 minutes and 15 seconds:** the whole job `deploy`, with incident-ai. The script stops after 18, and GitHub after 20.
+- **The two releases, 8 minutes and 41 seconds:** the whole job. The good one takes 5, the bad one 2 and a half, and taking the wrong setting back less than 1. The script
+  stops after 17, and GitHub after 21. They also never run into the last 5 minutes of the hour.
 - **The incident between them, about 2 seconds with the tunnel:** measured on 2026-12-28. The check gives up after 2 minutes, and closing its
   tunnel can take half a minute more. It ends so early that the bad release keeps its time, and the 17 minutes stay the same.
-- **incident-ai, blue/green, about 5 minutes:** an estimate until it has run. The first summary half a minute, the good release 2 and a half, the bad
-  one 1 and a half, and taking the wrong model back half a minute. The script stops after 12, and GitHub after 16. It does not start if less than
+- **incident-ai, blue/green, about 5 minutes:** still an estimate, because the bad release has not run yet. On 2026-12-29 the job stopped after the good
+  one: 2 minutes and 36 seconds, with the first summary. The bad one 1 and a half, and taking the wrong model back half a minute, are
+  estimates. The script stops after 12, and GitHub after 17. It does not start if less than
   8 and a half minutes are left before the last 5 of the hour. After it, about 30 minutes are left for you, an estimate.
-- **Creating, 12 minutes:** the cluster 8, then the nodes 2 and a half. The database takes 5, at the same time as the cluster.
+- **Creating, 12 minutes:** the cluster 8, then the nodes 2 and a half. The database takes 5, at the same time as the cluster. Since then, AWS also has
+  to take over the DNS server at the end: perhaps 1 minute more, an estimate.
 - **Removing, 12 minutes:** the nodes 8, then the cluster 2 and a half. The database takes 2, at the same time as the nodes.
 
 **If only the job `deploy`, `releases` or `blue-green` is red,** the environment stays until its hour is over. Then `wait` and `remove` do the same as always, and the run
@@ -179,6 +181,19 @@ waits for the hour, and `remove` tries again. The run stays red then, also if `r
 - **Was it really removed?** Open the job `remove` in the run of `up`. Its part `run` was executed, and the log says
   "Nothing of ours is left in AWS." If `run` is skipped and the log of `look` says "Decision: nothing", something
   else removed it first: your `down`, or `remove-expired`. That run has the line above in its log.
+
+### Download the reports
+
+The jobs `releases`, `blue-green` and `drills` each write a report. It is on the page Summary of the run, and also a file with the same text, in Markdown. The
+file is there after a red job too.
+
+- **In the browser:** open the run. At the bottom of the page Summary, under Artifacts, are `report-releases` and `report-blue-green`, or in a run of
+  `drills` `report-drills`. Each is a zip with one file.
+- **In a terminal,** with the tool `gh`: `gh run download <number of the run>`. The number is at the end of the address of the run. For only one of them, add
+  `--name report-drills`.
+- **GitHub deletes them after 30 days.** If a job runs again in the same run, the new file replaces the old one.
+- **A file is missing:** the page Summary still has the report, if there was one. The job does not get red because of it. The step `upload-artifact`,
+  or the line "The report is not saved as a file" in the log, says why.
 
 ### Read the report of the releases
 
@@ -220,7 +235,8 @@ It is on the same page, below the one of the releases, and comes from the job `b
 - **2. Bad release:** the same with a wrong name for the model. It starts and says that it is ready, but the check gets a 503. So it must never get a
   request of a client. That model name is never in git.
 - **"Requests that were lost":** a program in the cluster asks once per second for the summary of an incident that does not exist. The right answer is
-  the 404 of incident-ai. Anything else counts as lost, and a single one is red. This costs no AI call. The program exists only during this job.
+  the 404 of incident-ai. Anything else counts as lost, and a single one is red. The report says what came instead, and whether incident-ai or the
+  gateway wrote it. This costs no AI call. The program exists only during this job.
 - **"Requests that the bad version got":** what Prometheus counted there. It must be exactly the one of the check: more means that others arrived, and
   none that nobody measured. In rare cases, Argo Rollouts asks a second time because it could not find its own job.
 - **"The log of incident-ai says":** why a summary failed, in one word of AWS. In the bad release it is only shown, and decides nothing.
@@ -238,14 +254,19 @@ The workflow `drills` causes three real failures. The program `load` in the clus
 | The database restarts | Through AWS. No copy of the app may restart, and an incident from before must still be there, unchanged | 2 minutes | no goal, it waits up to 4 minutes |
 | A node is ended | AWS ends the machine, without an orderly shutdown. It holds one of the two copies of the gateway and of the app | 1 minute | 8 minutes |
 
-The limits are goals. **Measured in two runs** on 2026-12-28. The second one is run 52442642226, and its whole job took 5 minutes and 1 second. AWS can be slower.
-incident-ai was in neither of them. It must be healthy again too, and nobody has measured yet whether that takes longer:
+The limits are goals. **Measured in three runs:** two on 2026-12-28, and the third, run 52543070687, on 2026-12-29. Only the third had incident-ai, which must be
+healthy again too. AWS can be slower.
 
-| Drill | Requests failed for, first / second run | Everything healthy after, first / second run |
+| Drill | Requests failed for, first / second / third run | Everything healthy after, first / second / third run |
 |---|---|---|
-| A copy of the app is killed | 0 / 0 seconds | 7 / 9 seconds |
-| The database restarts | 20 / 15 seconds | 47 / 51 seconds |
-| A node is ended | 30 / 5 seconds | 138 / 139 seconds |
+| A copy of the app is killed | 0 / 0 / 0 seconds | 7 / 9 / 7 seconds |
+| The database restarts | 20 / 15 / 15 seconds | 47 / 51 / 52 seconds |
+| A node is ended | 30 / 5 / **100** seconds | 138 / 139 / 123 seconds |
+
+**The third run was red:** after the loss of the node, 446 of 650 requests failed, for 100 seconds instead of at most 60. Both copies of the DNS server
+`coredns` were on that node. So no program in the cluster could look up a name until Kubernetes had replaced them. Probably both had started on the first
+node that was ready, but that is not proven. Since then, `environment/main.tf` says that they never share a node, and `drills` refuses if they do. Whether
+that is enough to stay within the minute, only the next run can show.
 
 If a run misses one, that is a result: decide whether the app gets better or the goal changes.
 
@@ -254,7 +275,7 @@ If a run misses one, that is a result: decide whether the app gets better or the
    incident-ai itself is not healthy: the drills only test notes-api.
 3. Within about 5 minutes, an estimate, open Actions, `drills`, Run workflow, on `main`. The whole job took 4 and a half and 5 minutes so far, and the script stops after 20 at most.
    It ends at least 5 minutes before the hour is over. If the time is too short for all three, the log says so before the first one.
-4. Read the report on the page Summary of that run. It also appears if the job is red.
+4. Read the report on the page Summary of that run. It also appears if the job is red. To save it, see "Download the reports".
 5. Run `verify-environment` afterwards, if you want. **While `drills` runs it can be red**, and says what is not ready.
 
 `down` works while `drills` runs: the removal wins, and `drills` ends red. Do not change `version.yaml` on `main` during the drills.
@@ -264,8 +285,8 @@ If a run misses one, that is a result: decide whether the app gets better or the
 - **"Requests failed for":** the sum of all steps of 5 seconds in which at least one request failed, from the failure until everything was healthy
   again, and 10 seconds more, because the gateway needs a moment. One failed request counts as 5 seconds. A failed request got a 5xx, no answer,
   or was lost: see "lost" in "Read the report of the releases".
-- **"Everything was healthy again after":** exact to about 10 seconds. It means what `verify-environment` checks, and also three ready nodes and two copies
-  of the gateway on different nodes.
+- **"Everything was healthy again after":** exact to about 10 seconds. It means what `verify-environment` checks, and also three ready nodes, and two copies
+  of the gateway and of the DNS server on different nodes.
 - **"How we know that it happened":** code 137 of the killed container, the time at which Postgres started, or the state of the machine in AWS.
 - **The chart:** the share of failed requests, only during the drills.
 - **"missing"** means that nobody could measure it. It never means 0.
@@ -419,8 +440,16 @@ start it again.
   - **"nothing was switched, and the old version still gets all requests":** the check of the new version got no summary, or it did not get ready
     within 2 minutes. The answer to the check is in the message. Clients notice nothing.
   - **"it was switched without a summary", "Prometheus saw no request of the load program there":** the switch is not proven.
-  - **"requests were lost":** "none" means no answer, "lost" a 404 that incident-ai did not write, and a number is another status. Look at the
-    pods in `incident-ai` and `envoy-gateway-system`.
+  - **"requests were lost":** what came instead follows. Look at the pods in `incident-ai` and `envoy-gateway-system`.
+    - **"none":** no answer. **"lost":** a 404 that incident-ai did not write.
+    - **A number and a word, such as "503 incidents_unavailable":** incident-ai wrote it. The cause from its log follows, as for a summary that failed.
+    - **A number and "from the gateway":** the gateway wrote it. "no copy available" means that it knew no healthy copy, "no connection to a copy" that none
+      accepted one, "connection broken off" that a copy closed it before its answer, and "no answer in time" that the time of the route was over.
+      "another reason" is any other error of the gateway.
+    - **Only a number:** nobody knows who wrote it.
+    - **On 2026-12-29,** 1 of 110 requests got a 503 during the good release. Nobody knows who wrote it, because the program did not tell them apart yet, and
+      the reason is not found. One suspicion: the gateway sent it on an idle connection that the service was just closing. Since then the gateway
+      closes idle connections after 3 seconds, before the services do. That does not prove that this was the reason.
   - **"nobody knows whether requests were lost" or "so nobody knows whether one was lost":** the program `load` in `incident-ai` did not run all the time.
     "the load program started again" means the same: what it had counted is gone, and a lost request could be in it.
   - **"removing the mark of an earlier try took too long":** the cluster did not answer. Nothing was changed. `releases` can say it too.
@@ -463,6 +492,8 @@ start it again.
   - **"another run of drills is working, or was stopped in the middle":** two runs must never break something at the same time. Wait for the other one.
     If you cancelled it, or GitHub stopped it, its mark stays: no more drills in this environment. Run `down`, and then `up`.
   - **"not everything is healthy":** the message says what is not ready. Look at it, or wait and start again. After a drill, it means that this one did not recover.
+  - **"2 copies of the DNS server coredns are ready, on 1 nodes, not 2 on 2":** both would be lost with one node, and then nobody finds a name. The add-on `coredns` in
+    `environment/main.tf` should prevent that. Look in EKS, the cluster, Add-ons, whether it is there and healthy. Waiting does not help: run `down`, and then `up`.
 
   The messages of a drill. "(read ... seconds before the end). The last question got no answer" can follow what is not healthy, also in "not everything is healthy"
   above: the state before it is the last one that was really read. The time was over, or AWS, Kubernetes or Postgres was silent.

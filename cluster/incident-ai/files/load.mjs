@@ -6,12 +6,33 @@ import { fileURLToPath } from 'node:url';
 
 const BODY = '{"incidentId":2147483647}';
 const RIGHT = '{"error":"not_found"}';
+// Who wrote an answer that is not the right one. Only what is on these two lists is ever counted by name, so no text gets into the log.
+// The errors of incident-ai: incident-ai/src/app.js in notes-api.
+const ERRORS = ['invalid_url', 'invalid_json', 'invalid_incident_id', 'too_large', 'incident_too_long', 'no_summary', 'incidents_unavailable', 'ai_unavailable', 'ai_limit_reached', 'shutting_down'];
+// How the texts of the gateway begin: source/common/router/router.cc and resetReasonToString in source/common/http/utility.cc of Envoy 1.40.2.
+// The first one that fits counts.
+const RESET = 'upstream connect error or disconnect/reset before headers\\. (?:retried and the latest )?reset reason: ';
+const GATEWAY = [
+  ['no healthy upstream$', 'no copy available'],
+  [`${RESET}connection termination`, 'connection broken off'], // there was one, and it ended before the answer
+  [`${RESET}(?:(?:local|remote) connection failure|connection timeout)`, 'no connection to a copy'],
+  ['upstream request timeout$', 'no answer in time'],
+  [RESET, 'another reason'],
+].map(([begin, reason]) => [new RegExp(`^${begin}`), reason]);
+
+// For example "503 incidents_unavailable" or "503 from the gateway, connection broken off". Only the number: nobody knows who wrote it.
+export function nameOf(status, text) {
+  const [, error] = /^\{"error":"([a-z_]{1,40})"\}$/.exec(text) ?? [];
+  if (ERRORS.includes(error)) return `${status} ${error}`;
+  const [, reason] = GATEWAY.find(([begin]) => begin.test(text)) ?? [];
+  return reason ? `${status} from the gateway, ${reason}` : String(status);
+}
 
 // timeout: the service answers within 5 seconds, also if notes-api is silent.
 export function startLoad(url, { every = 1000, report = 5000, timeout = 10_000, log = console.log } = {}) {
   const agent = new Agent({ keepAlive: true });
   const started = new Date().toISOString(); // another one means that the program has started again, and has forgotten what it counted
-  const answers = {}; // since the start. "right": the 404 of the service. "none": no answer. "lost": a 404 of something else. Others by status
+  const answers = {}; // since the start. "right": the 404 of the service. "none": no answer. "lost": a 404 of something else. Others: nameOf
 
   function send() {
     let over = false;
@@ -25,7 +46,7 @@ export function startLoad(url, { every = 1000, report = 5000, timeout = 10_000, 
     }, (answer) => {
       let text = '';
       answer.setEncoding('utf8').on('data', (part) => { text += part; }).on('error', () => end('none'))
-        .on('end', () => end(answer.statusCode !== 404 ? answer.statusCode : text === RIGHT ? 'right' : 'lost'));
+        .on('end', () => end(answer.statusCode !== 404 ? nameOf(answer.statusCode, text) : text === RIGHT ? 'right' : 'lost'));
     });
     outgoing.on('timeout', () => outgoing.destroy(new Error('no answer'))).on('error', () => end('none')).end(BODY);
   }

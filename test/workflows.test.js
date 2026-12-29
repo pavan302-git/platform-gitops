@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { parse } from 'yaml';
 import { UNTIL as BLUE_GREEN } from '../scripts/blue-green.js';
 import { UNTIL } from '../scripts/drills.js';
+import { UNTIL as RELEASES } from '../scripts/releases.js';
 
 const folder = new URL('../.github/workflows/', import.meta.url);
 const workflows = Object.fromEntries(readdirSync(folder)
@@ -160,17 +161,17 @@ test('releases only runs after a green deploy, has its own sign-in, and only blu
   const { deploy, releases, 'blue-green': blueGreen, ...others } = workflows['environment-job.yml'].jobs;
   assert.deepEqual(Object.keys(releases), Object.keys(deploy), 'no queue: "down" must work in the meantime');
   assert.deepEqual(releases.needs, ['run', 'deploy']);
-  assert.equal(releases['timeout-minutes'], 20);
+  assert.equal(releases['timeout-minutes'], 21);
   const ready = { inputs: { operation: 'up' }, run: { result: 'success' }, deploy: { result: 'success' } };
   assert.equal(runs(releases.if, ready), true);
   assert.equal(runs(releases.if, { ...ready, cancelled: true }), false);
   for (const result of ['failure', 'cancelled', 'skipped']) assert.equal(runs(releases.if, { ...ready, deploy: { result } }), false, result);
   for (const operation of ['down', 'remove-expired']) assert.equal(runs(releases.if, { ...ready, inputs: { operation } }), false, operation);
   for (const { needs } of [deploy, ...Object.values(others)]) assert.ok(![needs].flat().includes('releases'));
-  assert.ok(releases.steps.find(({ id }) => id === 'sign-in').with['role-duration-seconds'] >= 20 * 60 + 300);
+  assert.ok(releases.steps.find(({ id }) => id === 'sign-in').with['role-duration-seconds'] >= 21 * 60 + 300);
   assert.deepEqual(releases.env, { AWS_ACCOUNT_ID: '${{ secrets.AWS_ACCOUNT_ID }}' });
   // The time is data, and never part of the command.
-  assert.deepEqual(releases.steps.at(-1), { run: 'node scripts/releases.js', env: { EXPIRES_AT: '${{ needs.run.outputs.expires-at }}' } });
+  assert.deepEqual(releases.steps.at(-2), { run: 'node scripts/releases.js', env: { EXPIRES_AT: '${{ needs.run.outputs.expires-at }}', REPORT_FILE: '${{ runner.temp }}/report-releases.md' } });
 });
 
 test('blue-green only runs after green releases, has its own sign-in and limits, and nothing waits for it', () => {
@@ -184,12 +185,12 @@ test('blue-green only runs after green releases, has its own sign-in and limits,
   for (const operation of ['down', 'remove-expired', 'drills']) assert.equal(runs(blueGreen.if, { ...ready, inputs: { operation } }), false, operation);
   for (const { needs } of [releases, ...Object.values(others)]) assert.ok(![needs].flat().includes('blue-green'));
   assert.deepEqual(blueGreen.env, { AWS_ACCOUNT_ID: '${{ secrets.AWS_ACCOUNT_ID }}' });
-  assert.deepEqual(blueGreen.steps.slice(0, -1), releases.steps.slice(0, -1), 'the same way in, with the same limits');
-  assert.deepEqual(blueGreen.steps.at(-1), { run: 'node scripts/blue-green.js', env: { EXPIRES_AT: '${{ needs.run.outputs.expires-at }}' } });
-  // What the steps before may take, the script and 1 minute more fit into the job, and the sign-in lasts longer than the job.
-  const before = blueGreen.steps.reduce((sum, step) => sum + (step['timeout-minutes'] ?? 0), 0);
-  assert.equal(before, 3);
-  assert.ok(before * 60_000 + BLUE_GREEN.end + 60_000 <= blueGreen['timeout-minutes'] * 60_000);
+  assert.deepEqual(blueGreen.steps.slice(0, -2), releases.steps.slice(0, -2), 'the same way in, with the same limits');
+  assert.deepEqual(blueGreen.steps.at(-2), { run: 'node scripts/blue-green.js', env: { EXPIRES_AT: '${{ needs.run.outputs.expires-at }}', REPORT_FILE: '${{ runner.temp }}/report-blue-green.md' } });
+  // What the other steps may take, the script and 1 minute more fit into the job, and the sign-in lasts longer than the job.
+  const beside = blueGreen.steps.reduce((sum, step) => sum + (step['timeout-minutes'] ?? 0), 0);
+  assert.equal(beside, 4);
+  assert.ok(beside * 60_000 + BLUE_GREEN.end + 60_000 <= blueGreen['timeout-minutes'] * 60_000);
   assert.ok(blueGreen.steps.find(({ id }) => id === 'sign-in').with['role-duration-seconds'] >= blueGreen['timeout-minutes'] * 60 + 300);
 });
 
@@ -213,12 +214,30 @@ test('drills waits for nothing, nothing waits for it, and "down" works in the me
   assert.deepEqual(Object.keys(drills), Object.keys(releases).filter((key) => key !== 'needs'), 'no queue, and no need of another job');
   for (const { needs } of [releases, ...Object.values(others)]) assert.ok(![needs].flat().includes('drills'));
   assert.deepEqual(drills.env, { AWS_ACCOUNT_ID: '${{ secrets.AWS_ACCOUNT_ID }}' });
-  assert.deepEqual(drills.steps.at(-1), { run: 'node scripts/drills.js' });
-  // What the steps before may take, the script and 2 minutes more fit into the job, and the sign-in lasts longer than the job.
-  const before = drills.steps.reduce((sum, step) => sum + (step['timeout-minutes'] ?? 0), 0);
-  assert.equal(before, 3);
-  assert.ok(before * 60_000 + UNTIL.end + 120_000 <= drills['timeout-minutes'] * 60_000);
+  assert.deepEqual(drills.steps.at(-2), { run: 'node scripts/drills.js', env: { REPORT_FILE: '${{ runner.temp }}/report-drills.md' } });
+  // What the other steps may take, the script and 1 minute more fit into the job, and the sign-in lasts longer than the job.
+  const beside = drills.steps.reduce((sum, step) => sum + (step['timeout-minutes'] ?? 0), 0);
+  assert.equal(beside, 4);
+  assert.ok(beside * 60_000 + UNTIL.end + 60_000 <= drills['timeout-minutes'] * 60_000);
   assert.ok(drills.steps.find(({ id }) => id === 'sign-in').with['role-duration-seconds'] >= drills['timeout-minutes'] * 60 + 300);
+});
+
+test('each report is uploaded as one file of its own, also after a red script, and nothing else ever is', () => {
+  const uploads = jobs.flatMap(({ name, steps = [] }) => steps.flatMap((step, index) => (step.uses?.includes('artifact') ? [[name, step, steps[index - 1], steps.length - index]] : [])));
+  assert.deepEqual(uploads.map(([name]) => name), ['releases', 'blue-green', 'drills']);
+  for (const [name, { uses, ...step }, script, fromEnd] of uploads) {
+    assert.match(uses, /^actions\/upload-artifact@/);
+    assert.deepEqual(step, {
+      // After a red script too, but not if somebody cancelled the run. A failed upload is no reason to make a green job red.
+      if: '${{ !cancelled() }}', 'continue-on-error': true, 'timeout-minutes': 1,
+      with: { name: `report-${name}`, path: script.env.REPORT_FILE, 'retention-days': 30, 'if-no-files-found': 'warn', overwrite: true },
+    });
+    assert.deepEqual([script.run, script.env.REPORT_FILE, fromEnd], [`node scripts/${name}.js`, `\${{ runner.temp }}/report-${name}.md`, 1]);
+    assert.ok(!('continue-on-error' in script), 'the script itself decides whether the job is red');
+  }
+  // Nothing else may fail unseen.
+  assert.equal(jobs.flatMap(({ steps = [] }) => steps).filter((step) => 'continue-on-error' in step).length, uploads.length);
+  assert.ok(4 * 60_000 + RELEASES.end <= 21 * 60_000);
 });
 
 test('who starts another file gives it at least the rights that each of its jobs asks for', () => {

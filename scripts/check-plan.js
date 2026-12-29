@@ -10,7 +10,7 @@ const TYPES = {
   aws_db_subnet_group: 1,
   aws_eks_access_entry: 2, // GitHub, and the role that checks. The human is the third, if there is one
   aws_eks_access_policy_association: 1, // the only administrator
-  aws_eks_addon: 1,
+  aws_eks_addon: 2, // the agent that gives pods their roles, and the DNS server
   aws_eks_cluster: 1,
   aws_eks_node_group: 1,
   aws_eks_pod_identity_association: 2, // External Secrets and incident-ai

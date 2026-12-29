@@ -37,7 +37,7 @@ function section({ title, outcome, isRight, reason, answers = {}, numbers, check
     `**${isRight ? 'As it should be' : 'Not as it should be'}.** ${clean(reason, 600)}.`,
     table(['', 'Measured'], [
       ['Answer to the check of the new version', answer ? clean([answer.status, answer.error].filter(Boolean).join(' '), 60) || MISSING : MISSING],
-      ['Requests that were lost', answers.total === undefined ? `${MISSING}${answers.isRestarted ? ', because the program that counts them started again' : ''}` : `${count(answers.lost)} of ${count(answers.total)}, in ${count(answers.seconds)} seconds`],
+      ['Requests that were lost', answers.total === undefined ? `${MISSING}${answers.isRestarted ? ', because the program that counts them started again' : ''}` : `${count(answers.lost)} of ${count(answers.total)}, in ${count(answers.seconds)} seconds${answers.what ? `: ${clean(answers.what, 300)}` : ''}`],
       [`Requests that the ${isBad ? 'bad' : 'new'} version got`, got === undefined ? MISSING : `${count(got)}, of which the check made ${count(jobs)}`],
     ]),
   ].join('\n\n');

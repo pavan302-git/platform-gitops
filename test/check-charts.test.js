@@ -120,6 +120,8 @@ const broken = {
   'old copies of the app that count for the new version': [(find) => { delete find('notes-api', 'Rollout').spec.template.spec.topologySpreadConstraints[0].matchLabelKeys; }, /not spread over the nodes/],
   'a gateway that hides the errors of a bad version': [(find) => { find('notes-api', 'BackendTrafficPolicy').spec.healthCheck.passive = { consecutive5XxErrors: 5 }; }, /treats the copies of the app in another way/],
   'a gateway that could store an incident twice': [(find) => { find('notes-api', 'BackendTrafficPolicy').spec.retry.retryOn.triggers.push('reset'); }, /treats the copies of the app in another way/],
+  'a gateway that keeps idle connections longer than the app': [(find) => { delete find('notes-api', 'BackendTrafficPolicy').spec.timeout.http; }, /notes-api: the gateway treats the copies of the app in another way/],
+  'a gateway that keeps idle connections longer than incident-ai': [(find) => { find('incident-ai', 'BackendTrafficPolicy').spec.timeout.http.connectionIdleTimeout = '6s'; }, /incident-ai: the gateway treats the copies of the app in another way/],
   'a gateway that asks nobody': [(find, charts) => { charts['notes-api'] = charts['notes-api'].filter(({ kind }) => kind !== 'BackendTrafficPolicy'); }, /treats the copies of the app in another way/],
 
   'a route for everything': [(find) => { find('notes-api', 'HTTPRoute').spec.rules[0].matches[0].path.value = '/'; }, /exactly one route/],

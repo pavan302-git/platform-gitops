@@ -1,7 +1,10 @@
 // The report of scripts/releases.js on its own: what it shows, what it says when something is missing, and what it never shows.
 import assert from 'node:assert/strict';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { between, clean, percent, plain, quantile, report, showBeside, stepsOf } from '../scripts/report.js';
+import { between, clean, percent, plain, publish, quantile, report, showBeside, stepsOf } from '../scripts/report.js';
 
 const side = (ok, bad = 0) => ({ answers: { 200: ok, 503: bad, 429: 7 }, buckets: { 0.01: ok + bad, '+Inf': ok + bad } });
 const sample = (at, weight, old, fresh) => ({ at, weight, numbers: { old: side(...old), ...(fresh && { new: side(...fresh) }) } });
@@ -166,6 +169,30 @@ test('the report stays far below the limit of GitHub, 1 MiB, also after the long
   const text = write({ releases: [long, long], problems: ['<'.repeat(5000)] });
   assert.ok(Buffer.byteLength(text) < 100_000, `${Buffer.byteLength(text)}`);
   for (const [, list] of text.matchAll(/ {2}bar \[(.*)\]/g)) assert.ok(list.split(',').length <= 25);
+});
+
+test('the page and the file get the same text, and without the file the page still does', (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'platform-gitops-report-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const logs = [];
+  const env = { GITHUB_STEP_SUMMARY: join(folder, 'page'), REPORT_FILE: join(folder, 'report.md') };
+  const read = (name) => readFileSync(join(folder, name), 'utf8');
+  publish('# Something the AI wrote\n', { env, log: (line) => logs.push(line) });
+  assert.deepEqual([read('page'), read('report.md'), logs], ['# Something the AI wrote\n', '# Something the AI wrote\n', []], 'and nothing in the log');
+  for (const REPORT_FILE of [join(folder, 'missing', 'report.md'), undefined]) publish('second\n', { env: { ...env, REPORT_FILE }, log: (line) => logs.push(line) });
+  assert.equal(read('page'), '# Something the AI wrote\nsecond\nsecond\n');
+  assert.equal(logs.length, 2);
+  for (const line of logs) assert.match(line, /^The report is not saved as a file: (?!.*second)/);
+  assert.deepEqual(readdirSync(folder).sort(), ['page', 'report.md']);
+  // If the page refuses, the script says so, and the file is there all the same.
+  assert.throws(() => publish('third\n', { env: { ...env, GITHUB_STEP_SUMMARY: folder } }));
+  assert.equal(read('report.md'), 'third\n');
+  // All three scripts use it, and none writes a report in another way.
+  for (const name of ['releases', 'blue-green', 'drills']) {
+    const script = readFileSync(new URL(`../scripts/${name}.js`, import.meta.url), 'utf8');
+    assert.match(script, /write: publish\b/, name);
+    assert.doesNotMatch(script, /(?:write|append)FileSync|GITHUB_STEP_SUMMARY/, name);
+  }
 });
 
 test('the numbers of a step belong to it alone, and are worked out like in Prometheus', () => {

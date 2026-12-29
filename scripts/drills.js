@@ -3,7 +3,6 @@
 // Only the workflow runs it: node scripts/drills.js
 // It never creates or removes an environment, and never changes git.
 import { spawnSync } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -14,7 +13,7 @@ import { conditionOf, createKubectl, isRunning, problemsOfApp } from './deploy.j
 import { drillReport } from './drill-report.js';
 import { readTime } from './environment.js';
 import { RESERVED, WRONG } from './releases.js';
-import { isFailed, plain } from './report.js';
+import { isFailed, plain, publish } from './report.js';
 
 const MINUTE = 60_000;
 const NAME = 'notes-api'; // of the cluster, its nodes, the database and the app
@@ -44,7 +43,7 @@ export const NEEDS = Object.fromEntries(Object.entries(PARTS).map(([name, { prep
 // No drill is faster than this. Only to say before the first one which others certainly have no time.
 const FASTEST = 30_000;
 // Counted from the start of this script. first: everything is healthy, or it refuses. end: the last drill is over, and only the report is left.
-// If every drill uses all its time: 1:30 + 3:10 + 5:10 + 10:10 = 20:00. After that, at most 30 seconds for the last questions. GitHub stops the job after 25 minutes, and up to 3 pass before it starts.
+// If every drill uses all its time: 1:30 + 3:10 + 5:10 + 10:10 = 20:00. After that, at most 30 seconds for the last questions, and 1 minute to upload the report. GitHub stops the job after 25 minutes, and up to 3 pass before it starts.
 export const UNTIL = { first: 90_000, end: 20 * MINUTE };
 export const LONGEST_QUESTION = 30_000;
 const DOUBT = MINUTE; // if nobody said clearly whether something was broken, and everything stays healthy: how long to look for the proof
@@ -112,6 +111,7 @@ const isApp = (pod) => isIn(NAME)(pod) && labelOf(pod, 'app.kubernetes.io/name')
 const isAi = (pod) => isIn(AI)(pod) && labelOf(pod, 'app.kubernetes.io/name') === AI;
 const isLoad = (pod) => isIn(NAME)(pod) && labelOf(pod, 'app.kubernetes.io/name') === 'load';
 const isGateway = (pod) => isIn('envoy-gateway-system')(pod) && labelOf(pod, 'gateway.envoyproxy.io/owning-gateway-name') === NAME;
+const isDns = (pod) => isIn('kube-system')(pod) && labelOf(pod, 'k8s-app') === 'kube-dns';
 const isReady = (each) => conditionOf(each, 'Ready')?.status === 'True' && !each.metadata.deletionTimestamp;
 const restartsOf = (pod) => pod.status.containerStatuses?.reduce((all, { restartCount }) => all + restartCount, 0) ?? 0;
 const containerOf = (pod, name) => pod.status.containerStatuses?.find((each) => each.name === name);
@@ -250,13 +250,18 @@ export function createDrills({
 
   const databaseStatus = () => aws('rds', 'describe-db-instances', '--db-instance-identifier', NAME).DBInstances?.[0]?.DBInstanceStatus;
 
-  // Like verify-environment, and more: three ready nodes, two copies of the gateway on different nodes, "load", and the programs themselves.
+  // Like verify-environment, and more: three ready nodes, two copies of the gateway and of the DNS server on different nodes, "load", and the
+  // programs themselves.
   // The last one, because Argo CD could be on the lost node. Then its last words are still "Healthy".
   // closed: the name of a node that this script has closed for new pods. That alone is no problem.
   function problemsIn({ nodes, pods, rollouts, programs, applications, gateways, routes }, closed) {
     const ready = nodes.filter((node) => isReady(node) && (!node.spec.unschedulable || node.metadata.name === closed)).length;
-    const copies = pods.filter((pod) => isGateway(pod) && isReady(pod));
-    const places = new Set(copies.map(({ spec }) => spec.nodeName)).size;
+    // Both on one node would be lost together. Without the DNS server, no program finds another one.
+    const problemsOfCopies = (isIt, what) => {
+      const copies = pods.filter((pod) => isIt(pod) && isReady(pod));
+      const places = new Set(copies.map(({ spec }) => spec.nodeName)).size;
+      return copies.length === 2 && places === 2 ? [] : [`${copies.length} copies of ${what} are ready, on ${places} nodes, not 2 on 2`];
+    };
     const load = pods.filter((pod) => isLoad(pod) && isReady(pod)).length;
     const waiting = programs.filter((each) => each.spec.replicas !== 0 && !isRunning(each)).map(({ metadata }) => metadata.name);
     // Asked in every round, so that a healthy one takes no longer than the others: the last one must be ready in time.
@@ -273,7 +278,7 @@ export function createDrills({
     return [
       ...problemsOfApp({ applications, pods: pods.filter((each) => isApp(each) || isAi(each)), gateways, routes, without: isStopped ? [AI] : [] }),
       ...(nodes.length === NODES && ready === NODES ? [] : [`${ready} of ${nodes.length} nodes are ready, not ${NODES} of ${NODES}`]),
-      ...(copies.length === 2 && places === 2 ? [] : [`${copies.length} copies of the gateway are ready, on ${places} nodes, not 2 on 2`]),
+      ...problemsOfCopies(isGateway, 'the gateway'), ...problemsOfCopies(isDns, 'the DNS server coredns'),
       ...(load === 1 ? [] : ['the program "load" does not run']),
       ...problemsOf(rollouts[0], 'the app'), ...problemsOf(rollouts[1], AI),
       ...(waiting.length === 0 ? [] : [`not ready: ${waiting.join(', ')}`]),
@@ -469,10 +474,11 @@ export function createDrills({
       } catch (error) {
         throw Object.assign(error, { more: undo() });
       }
+      const hasDns = state.pods.some((pod) => isDns(pod) && pod.spec.nodeName === node.name);
       const also = [...new Set(state.pods.filter(({ metadata, spec }) => spec.nodeName === node.name && !['kube-system', NAME, 'envoy-gateway-system'].includes(metadata.namespace)).map(({ metadata }) => metadata.namespace))].sort();
       return {
         state,
-        what: `One of the three machines was ended in AWS, without an orderly shutdown. It held a copy of the gateway and a copy of the app${also.length > 0 ? `, and programs of ${also.join(', ')}` : ''}.${isMoved ? ' Before that, "load" was moved to another node.' : ''}`,
+        what: `One of the three machines was ended in AWS, without an orderly shutdown. It held a copy of the gateway${hasDns ? ', a copy of the DNS server coredns' : ''} and a copy of the app${also.length > 0 ? `, and programs of ${also.join(', ')}` : ''}.${isMoved ? ' Before that, "load" was moved to another node.' : ''}`,
         // Without the last option, the machine would first end its programs in good order for up to 2 and a half minutes. That is no loss.
         cause: () => aws('ec2', 'terminate-instances', '--instance-ids', node.machine, '--skip-os-shutdown'),
         undo,
@@ -718,7 +724,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const kubectl = createKubectl(aws);
   try {
     drills = createDrills({
-      aws, kubectl, run: `${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT}`, write: (text) => appendFileSync(process.env.GITHUB_STEP_SUMMARY, text),
+      aws, kubectl, run: `${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT}`, write: publish,
     });
     await drills.run();
     console.log('DRILLS PASSED');
