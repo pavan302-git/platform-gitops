@@ -34,7 +34,7 @@ spec:
     spec:
       # Only this account gets the role that may ask the AI: see environment/main.tf.
       serviceAccountName: incident-ai
-      # It serves 5 more seconds after the signal to stop, and then has 15 for a summary that still runs.
+      # It serves 5 more seconds after the signal to stop, and then has 18 for an investigation that still runs.
       terminationGracePeriodSeconds: 25
       topologySpreadConstraints: # the copies on different nodes, if there is room
         - maxSkew: 1
@@ -43,6 +43,7 @@ spec:
           labelSelector:
             matchLabels: { app.kubernetes.io/name: incident-ai }
           matchLabelKeys: [rollouts-pod-template-hash] # only copies of the same version count
+      automountServiceAccountToken: true # for the facts of an investigation: see cluster/base/templates/incident-ai.yaml. Nobody else here gets it
       {{- include "pod.security" . | nindent 6 }}
       containers:
         - name: incident-ai
@@ -53,6 +54,9 @@ spec:
             - { name: AI_MODEL, value: {{ .Values.model | quote }} }
             - { name: AWS_REGION, value: us-east-2 }
             - { name: INCIDENTS_URL, value: "http://gateway.envoy-gateway-system" }
+            # Where the facts of an investigation come from.
+            - { name: PROMETHEUS_URL, value: "http://prometheus.prometheus:9090" }
+            - { name: KUBERNETES_URL, value: "https://kubernetes.default.svc" }
           ports:
             - { name: http, containerPort: 3001 }
           readinessProbe: # says nothing about the AI
@@ -73,7 +77,7 @@ metadata:
   name: incident-ai
   annotations:
     argocd.argoproj.io/sync-wave: "0"
-automountServiceAccountToken: false
+automountServiceAccountToken: false # only the pod above asks for it
 {{- /* The first one gets the requests of clients. The second one always leads to the newest version. Argo Rollouts adds to each which copies it means. */ -}}
 {{- range list "incident-ai" "incident-ai-preview" }}
 ---

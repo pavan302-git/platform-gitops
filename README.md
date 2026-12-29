@@ -6,10 +6,10 @@ Where [notes-api](https://github.com/pavan302-git/notes-api) runs. It has two pa
   a place for the state of Terraform, and an email before costs surprise us. It costs cents per month, and
   nothing in it is paid by the hour.
 - **An environment that removes itself.** An EKS cluster with three nodes and a Postgres database, for 1 hour. In the
-  cluster, Argo CD installs notes-api, incident-ai and a gateway from this repository. The gateway passes on only `/incidents` and
-  `/summaries`. Then two releases of notes-api show that a bad version is taken back, and in between a test records an incident. After that,
+  cluster, Argo CD installs notes-api, incident-ai and a gateway from this repository. The gateway passes on only `/incidents`,
+  `/summaries` and `/investigations`. Then two releases of notes-api show that a bad version is taken back, and in between a test records an incident. After that,
   incident-ai asks an AI for one real summary, and two releases show that all requests switch at once, or not at all. If you want, `drills` then
-  breaks three things on purpose and measures what a client notices. It costs about 27 cents per hour.
+  breaks three things on purpose, measures what a client notices, and compares the cause that incident-ai suggests with the real one. It costs about 27 cents per hour.
 
 `aws/foundation.yaml` describes the foundation. **You** create and update it, in the AWS console. GitHub
 has no right to change it, so no workflow can give itself more rights. The reasons are in
@@ -25,6 +25,11 @@ has no right to change it, so no workflow can give itself more rights. The reaso
 | `notes-api-node` | Only machines in EC2: the nodes | Join the cluster, set up its network, download images |
 | `notes-api-secrets` | Only the program External Secrets in our cluster | Read the passwords that RDS makes, nothing else |
 | `notes-api-incident-ai` | Only the pods of the service `incident-ai` in our cluster | Ask one AI model, Amazon Nova Lite, in us-east-2. Nothing else |
+
+**In the cluster, incident-ai has one right of its own:** it may list the pods and events in `notes-api`, `envoy-gateway-system` and `kube-system`, and the
+nodes. Those are its facts for the cause of an incident, together with the numbers of Prometheus. No logs, no secrets, no settings, and it cannot change anything.
+Only its own pods get a token for that. The right is in `cluster/base/templates/incident-ai.yaml`, and `deploy` installs it, not Argo CD: so Argo CD still may
+not touch `kube-system`, and a change of this right on `main` only arrives with the next `up`.
 
 The stack also creates three **service roles** of AWS: for EKS, its nodes and RDS. AWS would create them at the
 first use, but then GitHub would need the right to create roles. A fourth one, `AWSServiceRoleForAutoScaling`,
@@ -102,10 +107,9 @@ Argo CD and the gateway, but no secrets, and you cannot change anything. Without
   runs. A version older than `52bdaf4` still uses that table: its requests about notes would get a 503, also after a release that was stopped.
   **Nothing checks this, and `up` could even be green,** because the gateway passes on only `/incidents`. Versions older than `cc75250` do not even
   know incidents: with them, `deploy` or `releases` is red.
-- **Now:** `before` is `4db14ab` and `version` is `6a1ad15`. **Both contain the same app as `0324590`,** also the migration that deletes the table: since then,
-  nothing that goes into the image of notes-api has changed. So the good release shows that a release works, not that a change of the app does, and
-  `before` already deletes the table when it is installed. The report does not say this, because it compares only the ids. Newer images follow in part 3 of
-  ticket 023. The older ids were replaced because the registry deletes old images, see below.
+- **Now:** `before` is `6a1ad15` and `version` is `560665f`. **Both contain the same app as `0324590`,** also the migration that deletes the table: `src/` and
+  `migrations/` have not changed since. New in `version` is only the BusyBox package, with a fix, and what comes with a new build. So the good release shows a new
+  image, not a change of the app, and `before` already deletes the table when it is installed. The report does not say this, because it compares only the ids.
 
 1. In `notes-api`, open Actions, the newest green run of `verify` on `main`, and its job `publish`: it uploaded the image. Or open ECR
    in the AWS console, in us-east-2, the repository `notes-api`: the tag of the image is the commit id. It must be
@@ -115,9 +119,10 @@ Argo CD and the gateway, but no secrets, and you cannot change anything. Without
 The registry keeps only the 10 newest images, so an old `before` can be gone.
 
 **incident-ai has a file of its own,** `cluster/incident-ai/version.yaml`, with the same two names. Its images are in the registry `incident-ai`, and
-their tags are commit ids of `notes-api` too. `deploy` installs `before`, and the job `blue-green` releases `version`. **Now both are the same,** because
-no newer image has a change of incident-ai. The good release then differs only in an annotation of its pods: it shows that a switch works, not that a new
-version does. With the next change, copy the old `version` to `before` as above. Do not change it while `blue-green` runs.
+their tags are commit ids of `notes-api` too. `deploy` installs `before`, and the job `blue-green` releases `version`. **Now `before` is `6a1ad15` and
+`version` is `560665f`,** which is really different, for the first time: it can answer `/investigations`. So the good release switches to new code. `6a1ad15` does
+not know that path, and ignores `PROMETHEUS_URL` and `KUBERNETES_URL`. **As long as it serves, `/investigations` is a 404,** for example after a red `blue-green`.
+Then `drills` is red at "asking for the cause", and says so. With the next change, copy the old `version` to `before` as above. Do not change it while `blue-green` runs.
 
 **A change while an environment exists** is also a release in steps, but only once the job `releases` has started its good release. Until then, Argo CD
 keeps the version `before`, whatever `main` says. If `deploy` is red, or `releases` ends before its good release, it stays like that until the
@@ -142,7 +147,7 @@ Each is a workflow: open Actions, choose it, Run workflow, on `main`.
 |---|---|
 | `up` | Creates the environment for **1 hour**, checks it, installs notes-api and incident-ai, releases each of them twice, waits, and removes it. The hour starts before creating, which takes about 12 minutes. If creating or checking fails, it removes what it created and stays red. If only installing or a release fails, the environment stays, so that you can look at it. It refuses if anything exists already, or if one of the chosen versions has no image, so running it again never extends the time |
 | `verify-environment` | Checks that the cluster, all three nodes and the database are ready and closed, compares AWS with what should exist, and checks that notes-api, incident-ai, the gateway, Prometheus and Argo Rollouts are ready. It never asks the AI. During a release it is red, and says so. It only reads, and cannot connect to the database |
-| `drills` | Only if you want it: breaks three things in a running environment, one after the other, and writes a report. See "Break it on purpose". It never creates or removes the environment, and never makes the hour longer |
+| `drills` | Only if you want it: breaks three things in a running environment, one after the other, lets incident-ai suggest the cause of each, and writes a report. See "Break it on purpose". It never creates or removes the environment, and never makes the hour longer |
 | `down` | Removes everything, then asks AWS whether anything is left. Green means that nothing is. It takes about 12 minutes. It stops trying after 43, or earlier if trying again does not help |
 | `remove-expired` | The backup, scheduled every 30 minutes. Removes the environment when its hour is over |
 
@@ -273,20 +278,39 @@ shows a failed lookup, so it is not proven. Probably both had started on the fir
 **Run D was green, but does not prove that this is enough:** 2 of 767 requests failed after the loss of the node, but that node held no copy of `coredns`. What
 a client notices when one of the two is lost, nobody has measured yet.
 
+**After each drill comes an incident.** All of this goes through the gateway, like from a client. **It has not run on AWS yet:** the four runs above did not have it.
+
+1. As soon as everything is healthy and the last requests are counted, `drills` records an incident and resolves it. Title and timeline say only what clients
+   noticed: how many requests failed, for how long, and when everything was healthy again. Not what was broken, and not that it was on purpose.
+2. It asks incident-ai for the cause: `/investigations`. The service looks up the facts itself, in Prometheus and in Kubernetes.
+3. Only after the answer, it adds the real cause to the timeline: `app_crashed`, `database_down` or `node_lost`. Then it asks for a summary.
+4. At least 30 seconds pass between "everything is healthy" and the next failure, so that one incident does not see the end of the one before.
+
+These are 2 AI calls for each drill, 6 in all. A copy of incident-ai makes at most 50. All together should cost less than a cent, an estimate. No request is ever sent
+twice. **If the time gets short, the drills come first:** then the AI part is left out, and the job is red.
+
 If a run misses one, that is a result: decide whether the app gets better or the goal changes.
 
 1. **Once, before the first time:** update the stack, see "To the template with the drills" below.
-2. Start `up`, and wait until its jobs `releases` and `blue-green` are over. `releases` should be **green**. A red `blue-green` does not matter here, unless
-   incident-ai itself is not healthy: the drills only test notes-api.
-3. Within about 5 minutes, an estimate, open Actions, `drills`, Run workflow, on `main`. The whole job took between 4 and a half and about 5 minutes so far, and the script
-   stops after 20 at most.
+2. Start `up`, and wait until its jobs `releases` and `blue-green` are over. `releases` should be **green**. A red `blue-green` does not stop the drills, unless
+   incident-ai itself is not healthy. But if its good release was stopped, the old version of incident-ai answers. Without `/investigations` in it, `drills` is red.
+3. Within about 5 minutes, an estimate, open Actions, `drills`, Run workflow, on `main`. The whole job took between 4 and a half and about 5 minutes so far, without the
+   incidents. With them, 1 or 2 minutes more, an estimate. The script stops after 20 at most. If less than about 24 minutes of the hour are left, also an estimate,
+   there is no time for the AI after the first drill, because the other two could need all of it. Then the job is red.
    It ends at least 5 minutes before the hour is over. If the time is too short for all three, the log says so before the first one.
 4. Read the report on the page Summary of that run. It also appears if the job is red. To save it, see "Download the reports".
 5. Run `verify-environment` afterwards, if you want. **While `drills` runs it can be red**, and says what is not ready.
 
 `down` works while `drills` runs: the removal wins, and `drills` ends red. Do not change `version.yaml` on `main` during the drills.
 
-**The report.** The first line is green only if all three failures really happened and stayed within their limits.
+**The report.** The first line is green only if all three failures really happened and stayed within their limits, and all three causes were right. Below it are two
+answers, because these are two questions:
+
+- **"Did the app survive?"** The limits of the table above. The AI has nothing to do with it.
+- **"Was the cause right?"** Only the word is compared, never the text. "wrong" means that incident-ai suggested another one, also "unknown". "without an answer" means
+  that it was asked and gave none, and "not asked" that there was no incident, no time, or no repair.
+
+Then, for all drills and for each one:
 
 - **"Requests failed for":** the sum of all steps of 5 seconds in which at least one request failed, from the failure until everything was healthy
   again, and 10 seconds more, because the gateway needs a moment. One failed request counts as 5 seconds. A failed request got a 5xx, no answer,
@@ -295,6 +319,12 @@ If a run misses one, that is a result: decide whether the app gets better or the
   of the gateway and of the DNS server on different nodes.
 - **"How we know that it happened":** code 137 of the killed container, the time at which Postgres started, or the state of the machine in AWS.
 - **The chart:** the share of failed requests, only during the drills.
+- **"Its reason" and "Its summary by the AI":** written by the AI, so nothing in them can become a link or a picture. They can be wrong. They are only here, never in a log.
+- **"What it could not see":** what the service says was missing among its facts, such as `prometheus: from ... until ...`. That is no failure. After the loss of a
+  node it is normal if Prometheus was on it.
+- **"The incident":** its timeline, by the clock of the cluster. The start is a few seconds before the failure, never after it.
+- **"The AI in these drills":** normally 6 calls with an answer. The numbers come from Prometheus, so they are missing if it was on the machine that was ended. The cost
+  is worked out from the tokens and the public price, not taken from a bill.
 - **"missing"** means that nobody could measure it. It never means 0.
 - **What it cannot see:** `load` is one client that keeps its connections open. After the loss of a node, a new client can still reach the lost copy of the
   gateway until Kubernetes notices it, for almost a minute.
@@ -381,6 +411,9 @@ start it again.
     `notes-api-secrets` is missing or different: update the stack.
   - **"the summary of an incident that does not exist gives ...":** incident-ai runs, but this simple question got the wrong answer. An empty 404 comes from
     the gateway: look at `cluster/incident-ai/templates/route.yaml`. "incidents_unavailable" means that incident-ai does not reach notes-api.
+  - **"the investigation of an incident that does not exist gives ...":** the same for `/investigations`. An empty 404 means that the route does not have this path.
+  - **A pod of incident-ai ends at once, again and again:** it does not start without its token for Kubernetes. Look at `automountServiceAccountToken` in
+    `cluster/incident-ai/templates/app.yaml`.
   - **A pod does not start:** "ImagePullBackOff" is a wrong version or a registry that does not answer, "OOMKilled" too small a limit in
     `cluster/`, "Insufficient memory" too little room on the three nodes.
   - **"exceeded quota":** something in a chart asked for a load balancer or a disk. The cluster refused, as it should. Switch it off in `values.yaml`.
@@ -511,7 +544,7 @@ start it again.
   - **"the environment is being removed":** `down` or the end of the hour was faster. Look at that run, not at this one.
   - **The copy: "Kubernetes does not say which container the copy is":** nothing was broken. The copy was just starting. Start `drills` again.
   - **"nothing was killed: the program that should do it has failed":** it did not find the process of the copy, or was not allowed to end it. Look at the pod
-    `drill-kill` in `notes-api`, if it is still there. If it happens again, the program in `scripts/drills.js` does not fit to the nodes any more.
+    `drill-kill` in `argocd`, if it is still there. It is not in `notes-api`, because incident-ai lists the pods there. If it happens again, the program in `scripts/drills.js` does not fit to the nodes any more.
   - **"the copy ended with code ..., not because of signal 9":** it ended for another reason. The drill proves nothing. Start it again.
   - **The database: "asking the database when it started" or "writing an incident":** nothing was broken. The app, the database or the gateway did not answer these
     questions in time. The reason follows. Run `verify-environment`.
@@ -526,6 +559,28 @@ start it again.
   - **"the machine of the node was not ended: ...":** AWS says something else about the machine than Kubernetes. If the tags are missing, stop: the right in
     `aws/foundation.yaml` depends on them.
   - **"One node is still closed for new pods":** `drills` could not open it again. Run `down`, and then `up`.
+
+  The messages about an incident. They begin with the name of the drill and "its incident". The other drills run all the same. The drill itself can be green:
+  - **"the suggested cause was ..., but the real one is ...":** incident-ai was wrong. Read its reason in the report, and what it could not see. That is a result: decide
+    whether it needs better facts or a stronger model. Do not start again until it is right by chance. Whoever changes the instructions for the AI after a run says so in
+    `docs/decisions/` of `notes-api`, because three known cases are easy to fit.
+  - **The step that failed:** "recording the incident", "adding what clients noticed", "resolving the incident", "asking for the cause", "adding the real cause" or "asking
+    for a summary". The reason follows. After a failed step no later one is tried, except after "asking for the cause".
+  - **"the answer got lost":** no answer came, or only a part. Perhaps it worked all the same. It is not sent twice, because an entry could then be there twice.
+  - **"the answer was ...":** the gateway or a service gave an error. For the errors of incident-ai, its log is shown as in `blue-green`.
+    - **"probably an old version of incident-ai serves":** the answer about the cause was "404 not_found", because that version does not know `/investigations`. Look
+      at the report of `blue-green`: if its good release was stopped, or it never came to it, correct that first. See "Choose the version".
+    - **"facts_unavailable":** neither Prometheus nor Kubernetes answered. After "facts error", "STATUS_403" means that the right in
+      `cluster/base/templates/incident-ai.yaml` is missing. "BUSY" means that this copy was already looking for 2 others.
+    - **"no_cause":** the AI refused, was cut off, or did not answer with one word of the list. "wrong_form" in the log means the last one.
+    - **"ai_limit_reached":** this copy has made its 50 AI calls. **"ai_unavailable":** as in `blue-green`.
+    - **"503" or "database_unavailable" when recording:** the gateway or the database did not answer. Run `verify-environment`.
+  - **"not in the form of incident-ai" or "without the number of the incident":** the answer was a success, but something else than `docs/incident-ai-api.md` or `docs/api.md` of
+    `notes-api` says. The versions do not fit together.
+  - **"left out, because there was no time":** the drills came first, or the hour was nearly over. Start `drills` sooner after `blue-green`.
+  - **"the incident stays open":** not everything was healthy again in time. The reason is in the result of the drill. Nobody asked for the cause.
+  - **"no copy of the app runs, so nobody could ask the gateway":** the requests come from a copy of notes-api, and none was ready. The incident is not recorded.
+  - **"no time: everything must be healthy for 30 seconds before the next drill":** something broke again between two drills, or the time was over. The next one did not start.
 
   And about the run itself:
   - **"no report":** GitHub did not accept the text. The log has the result of each drill.

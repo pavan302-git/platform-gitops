@@ -255,7 +255,7 @@ export async function testGateway(send, { limit = 10, sleep = pause, now = () =>
   }
 
   // Envoy itself answers 404 with an empty body. The app always answers with text.
-  for (const other of ['/metrics', '/ready', '/health', '/', '/notes', '/notes/1', '/incidentsx', '/summariesx', '/summaries/1']) {
+  for (const other of ['/metrics', '/ready', '/health', '/', '/notes', '/notes/1', '/incidentsx', '/summariesx', '/summaries/1', '/investigationsx', '/investigations/1']) {
     const answer = await send('GET', other);
     expect(answer.status === 404 && answer.text === '', `${other} gives ${shown(answer)}, not the 404 of the gateway`);
   }
@@ -267,6 +267,9 @@ export async function testGateway(send, { limit = 10, sleep = pause, now = () =>
   // incident-ai, and that it reaches notes-api. This incident does not exist, so it does not ask the AI: the job "blue-green" does that.
   const none = await send('POST', '/summaries', { body: '{"incidentId":2147483647}' });
   expect(none.status === 404 && none.text === '{"error":"not_found"}', `the summary of an incident that does not exist gives ${shown(none)}, not the 404 of incident-ai`);
+  // Only the way to it. A version that does not know this path yet gives the same answer.
+  const other = await send('POST', '/investigations', { body: '{"incidentId":2147483647}' });
+  expect(other.status === 404 && other.text === '{"error":"not_found"}', `the investigation of an incident that does not exist gives ${shown(other)}, not the 404 of incident-ai`);
 }
 
 // What Argo CD says about one application. done: green. broken: it has given up, so waiting makes no sense.

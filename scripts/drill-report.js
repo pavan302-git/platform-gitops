@@ -1,5 +1,7 @@
 // Writes the report of the workflow "drills" for the page of the run in GitHub: Markdown, with one chart in Mermaid. scripts/drills.js measures.
-// Only calculates, so test/drill-report.test.js needs no cluster. What nobody measured is "missing", never 0.
+// Two questions stay apart in it: did the app survive, and was the cause right that incident-ai suggested? Only calculates, so test/drill-report.test.js needs no cluster. What nobody measured is "missing", never 0.
+import { quote, usageRows } from './blue-green-report.js';
+import { MODEL } from './check-charts.js';
 import { clean, count, duration, LOST, MISSING, percent, showLost, table } from './report.js';
 
 const POINTS = 24; // more would not be readable in a chart
@@ -7,6 +9,27 @@ const isNumber = (value) => typeof value === 'number' && Number.isFinite(value);
 const seconds = (time) => (isNumber(time) ? `${Math.round(time / 1000)} seconds` : MISSING);
 const atMost = (time, none) => (isNumber(time) ? `at most ${seconds(time)}` : none);
 const clock = (time) => (isNumber(time) ? `${new Date(time).toISOString().slice(11, 19)} UTC` : MISSING);
+
+const timeOf = (time) => clock(typeof time === 'string' ? Date.parse(time) : undefined);
+
+// The incident that scripts/drill-incident.js has recorded, and what the AI made of it. Its texts are quoted, because nobody can trust them.
+function incidentSection({ incident }) {
+  if (!incident) return ['### No incident', 'Nothing was broken, or nobody knows whether something was, or the environment was being removed.'];
+  const { real, state, verdict, suggested, reason, missing, timeline, summary, problems } = incident;
+  return [
+    `### The cause: ${verdict}`,
+    ...(problems.length > 0 ? [problems.map((problem) => `- ${clean(problem, 700)}`).join('\n')] : []),
+    table(['', 'Cause'], [['Suggested by the AI', suggested ?? MISSING], ['Real', real]]),
+    ...(suggested ? [
+      'Its reason:', quote(reason),
+      missing.length > 0 ? `What it could not see: ${clean(missing.join('; '), 900)}.` : 'It could see everything that it asks for.',
+    ] : []),
+    `### The incident: ${state ?? 'not recorded'}`,
+    ...(timeline.length > 0 ? [table(['At', 'Timeline'], timeline.map(({ at, text }) => [timeOf(at), clean(text, 700)]))] : []),
+    `### Its summary by the AI${summary ? '' : `: ${MISSING}`}`,
+    ...(summary ? [quote(summary)] : []),
+  ];
+}
 
 function section(drill, index) {
   const { title, outcome, isRight, reason, what, at, proof, requests, failed, lost, failing, atLeast, missing, repair, limits } = drill;
@@ -24,6 +47,7 @@ function section(drill, index) {
       ['Everything was healthy again after', seconds(repair), atMost(limits.repair, 'no goal')],
     ]),
     ...(missing > 0 ? [`${missing} steps of 5 seconds have no numbers.`] : []),
+    ...incidentSection(drill),
   ].join('\n\n');
 }
 
@@ -47,19 +71,39 @@ function chart(drills) {
   ].join('\n\n');
 }
 
+// The first lines: one answer to each question.
+function answers(drills) {
+  const all = drills.length;
+  const survived = drills.filter(({ isRight }) => isRight).length;
+  const number = (verdict) => drills.filter(({ incident }) => (incident?.verdict ?? 'not asked') === verdict).length;
+  const [right, wrong, silent, unasked] = ['right', 'wrong', 'no answer', 'not asked'].map(number);
+  return [
+    `**Did the app survive?** ${survived === all ? 'Yes. All three failures really happened, and everything stayed within the limits.' : `Not shown for all: ${survived} of ${all} failures happened and stayed within their limits.`}`,
+    `**Was the cause right?** ${right === all ? 'Yes. incident-ai suggested the real cause for all three, without being told what was broken.'
+      : `${wrong > 0 ? 'No' : 'Not known for all'}: ${right} right, ${wrong} wrong, ${silent} without an answer, ${unasked} not asked.`}`,
+  ];
+}
+
 // drills: what scripts/drills.js has measured, in their order. problems: why the job is red. Empty means green. notes: what had no time.
-export function drillReport({ drills, problems, notes = [], took }) {
+// used: the AI calls and tokens of this run, as usageOf() gives them.
+export function drillReport({ drills, problems, notes = [], used = { calls: {}, tokens: {} }, took }) {
   return [
     `# Drills: ${problems.length === 0 ? 'green' : 'red'}`,
-    problems.length === 0 ? 'All three failures really happened, and everything stayed within the limits.' : problems.map((problem) => `- ${clean(problem, 900)}`).join('\n'),
+    ...answers(drills),
+    ...(problems.length > 0 ? [problems.map((problem) => `- ${clean(problem, 900)}`).join('\n')] : []),
     ...(notes.length > 0 ? [`Said before the first drill: ${notes.map((note) => clean(note)).join('. ')}.`] : []),
-    table(['Drill', 'Result', 'Requests failed for', 'Repaired after'], drills.map(({ title, outcome, failing, repair }) => [title, outcome, seconds(failing), seconds(repair)])),
+    table(['Drill', 'Result', 'Requests failed for', 'Repaired after', 'Suggested cause', 'Real cause'],
+      drills.map(({ title, outcome, failing, repair, incident }) => [title, outcome, seconds(failing), seconds(repair), incident?.suggested ?? incident?.verdict ?? 'not asked', incident?.real ?? '-'])),
     chart(drills),
     ...drills.map(section),
+    '## The AI in these drills',
+    table(['', MODEL], usageRows(used, 'an answer')),
     `All of this took ${duration(took)} minutes.`,
     `A request failed if it got a 5xx, no answer, or was lost. ${LOST} `
       + '"Requests failed for" is the sum of all steps of 5 seconds in which at least one request failed, from the failure until 10 seconds after everything was healthy again. '
       + 'It comes from one program in the cluster that keeps its connections open. A new client could notice more, above all after the loss of a node. The repair time is only exact to about 10 seconds.',
+    'The incident says only what clients noticed. The real cause was added after the answer of the AI. The AI calls and tokens come from Prometheus, and are missing if that was on the machine that was ended. '
+      + 'The cost is worked out from the tokens and the public price, not taken from a bill.',
     '',
   ].join('\n\n');
 }

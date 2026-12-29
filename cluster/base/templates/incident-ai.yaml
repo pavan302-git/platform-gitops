@@ -1,0 +1,52 @@
+# What incident-ai may read, so that it can suggest the cause of an incident: pods and events in three namespaces, and the nodes. Only lists, which is
+# all it asks for. No logs, no secrets, no settings, and nothing that changes something. Never add a * here.
+# Here and not in cluster/incident-ai: "deploy" installs this chart itself, so Argo CD needs no right in kube-system.
+{{- range list "notes-api" "envoy-gateway-system" "kube-system" }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: incident-ai
+  namespace: {{ . }}
+rules:
+  - apiGroups: [""]
+    resources: [pods, events]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: incident-ai
+  namespace: {{ . }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: incident-ai
+subjects:
+  - kind: ServiceAccount
+    name: incident-ai
+    namespace: incident-ai
+{{- end }}
+---
+# Nodes belong to no namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: incident-ai
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: incident-ai
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: incident-ai
+subjects:
+  - kind: ServiceAccount
+    name: incident-ai
+    namespace: incident-ai

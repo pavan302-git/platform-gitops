@@ -17,6 +17,7 @@ export const settingsFor = (chart) => ({ applications: SETTINGS, 'notes-api': SE
 const OURS = ['notes-api', 'incident-ai'];
 const BY_ARGO_CD = ['external-secrets', 'envoy-gateway', 'argo-rollouts', 'prometheus', ...OURS];
 export const MODEL = 'amazon.nova-lite-v1:0'; // the only one that the role in aws/foundation.yaml allows
+const FACTS = ['notes-api', 'envoy-gateway-system', 'kube-system']; // where incident-ai may list pods and events: NAMESPACES in its src/kubernetes.js
 const REPOSITORY = 'https://github.com/pavan302-git/platform-gitops.git';
 const WAVE = 'argocd.argoproj.io/sync-wave';
 // What a node of the type t3.medium has for pods, in MiB: 4096, of which the machine shows about 3900, minus what EKS keeps for
@@ -88,6 +89,7 @@ const RULES = {
       ...used.filter((name) => !closed.includes(name)).map((name) => `base: ${name} has no quota`),
       // Whatever Argo CD installs must stay in these places.
       ...everything(charts).filter(({ object }) => object.metadata.namespace && !used.includes(object.metadata.namespace))
+        .filter(({ chart, object }) => !(chart === 'base' && FACTS.includes(object.metadata.namespace) && ['Role incident-ai', 'RoleBinding incident-ai'].includes(nameOf(object))))
         .map(({ chart, object }) => `${chart}: ${nameOf(object)} is in ${object.metadata.namespace}`),
     ];
   },
@@ -126,7 +128,9 @@ const RULES = {
         const { runAsNonRoot, runAsUser, seccompProfile } = pod.securityContext ?? {};
         if (runAsNonRoot !== true || runAsUser !== 1000 || seccompProfile?.type !== 'RuntimeDefault') say('can run as root');
         if (!same(container.securityContext, { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] } })) say('has too many rights');
-        if (pod.automountServiceAccountToken !== false || pod.hostNetwork || pod.hostPID || pod.hostIPC || pod.volumes?.some(({ hostPath }) => hostPath)) say('can reach Kubernetes or the node');
+        // Only the service incident-ai asks Kubernetes. A rule below says what it may read.
+        const mayAsk = chart === 'incident-ai' && nameOf(object) === 'Rollout incident-ai';
+        if (pod.automountServiceAccountToken !== mayAsk || pod.hostNetwork || pod.hostPID || pod.hostIPC || pod.volumes?.some(({ hostPath }) => hostPath)) say('can reach Kubernetes or the node');
       }
     }
     return problems;
@@ -277,15 +281,15 @@ const RULES = {
     return OURS.filter((name) => policies.length !== OURS.length || !isRight(name)).map((name) => `${name}: the gateway treats the copies of the app in another way`);
   },
 
-  'the gateway passes on /incidents and /summaries, each with one route and one rule, and nobody else can add a route'(charts) {
+  'the gateway passes on /incidents, and /summaries with /investigations, each with one route and one rule, and nobody else can add a route'(charts) {
     const routes = everything(charts).filter(({ object }) => /Route$|^ListenerSet$/.test(object.kind));
     const rules = [{
       matches: [{ path: { type: 'PathPrefix', value: '/incidents' } }],
       backendRefs: [['notes-api', 100], ['notes-api-canary', 0]].map(([name, weight]) => ({ group: '', kind: 'Service', name, port: 80, weight })),
     }];
     const summaries = [{
-      matches: [{ path: { type: 'Exact', value: '/summaries' } }],
-      timeouts: { request: '20s' }, // a summary can take 14. Without this, Envoy stops after 15
+      matches: ['/summaries', '/investigations'].map((value) => ({ path: { type: 'Exact', value } })),
+      timeouts: { request: '20s' }, // an investigation can take 17. Without this, Envoy stops after 15
       backendRefs: [{ group: '', kind: 'Service', name: 'incident-ai', namespace: 'incident-ai', port: 80, weight: 100 }],
     }];
     const isRight = (chart, expected) => {
@@ -297,7 +301,7 @@ const RULES = {
     const grants = everything(charts).filter(({ object }) => object.kind === 'ReferenceGrant');
     return [
       [routes.length === 2 && isRight('notes-api', rules), 'notes-api: there must be exactly one route, with one rule for only /incidents'],
-      [routes.length === 2 && isRight('incident-ai', summaries), 'incident-ai: there must be exactly one route, with one rule for only /summaries'],
+      [routes.length === 2 && isRight('incident-ai', summaries), 'incident-ai: there must be exactly one route, with one rule for only /summaries and /investigations'],
       [gateway?.spec.listeners.every(({ allowedRoutes }) => same(allowedRoutes, { namespaces: { from: 'Same' } })), 'notes-api: routes of other namespaces could use the gateway'],
       [grants.length === 1 && grants[0].chart === 'incident-ai' && grants[0].object.metadata.namespace === undefined && same(grants[0].object.spec, {
         from: [{ group: 'gateway.networking.k8s.io', kind: 'HTTPRoute', namespace: 'notes-api' }], to: [{ group: '', kind: 'Service', name: 'incident-ai' }],
@@ -305,10 +309,27 @@ const RULES = {
     ].filter(([isGood]) => !isGood).map(([, what]) => what);
   },
 
-  'incident-ai asks the real AI, and only the model that its role allows'({ 'incident-ai': objects }) {
+  // Compared as a whole: one more verb, kind or namespace is an error, and so is any other binding for this account.
+  'incident-ai may list pods and events in three namespaces, and nodes, and nothing else'(charts) {
+    const subjects = [{ kind: 'ServiceAccount', name: 'incident-ai', namespace: 'incident-ai' }];
+    const right = (resources) => [{ apiGroups: [''], resources, verbs: ['list'] }];
+    const roleRef = (kind) => ({ apiGroup: 'rbac.authorization.k8s.io', kind, name: 'incident-ai' });
+    const expected = [
+      ...FACTS.flatMap((place) => [['Role', place, right(['pods', 'events'])], ['RoleBinding', place, { roleRef: roleRef('Role'), subjects }]]),
+      ['ClusterRole', undefined, right(['nodes'])], ['ClusterRoleBinding', undefined, { roleRef: roleRef('ClusterRole'), subjects }],
+    ].map((each) => JSON.stringify(each));
+    const isAccount = ({ kind, name, namespace }) => kind === 'ServiceAccount' && name === 'incident-ai' && namespace === 'incident-ai';
+    const found = everything(charts).filter(({ object: { kind, metadata, subjects: list = [] } }) => /^(Cluster)?Role(Binding)?$/.test(kind) && (metadata.name === 'incident-ai' || list.some(isAccount)));
+    const shown = found.map(({ object: { kind, metadata, rules, aggregationRule, roleRef: to, subjects: list } }) =>
+      JSON.stringify([kind, metadata.namespace, aggregationRule ?? rules ?? { roleRef: to, subjects: list }]));
+    return same(shown.toSorted(byText), expected.toSorted(byText)) && found.every(({ chart }) => chart === 'base') ? [] : ['base: the rights of incident-ai are different'];
+  },
+
+  'incident-ai asks the real AI, and only the model that its role allows'({ 'incident-ai': objects, prometheus }) {
     const pod = objects.find(({ kind }) => kind === 'Rollout')?.spec.template.spec;
     const { env = [] } = pod?.containers[0] ?? {};
     const valueOf = (name) => env.find((each) => each.name === name)?.value;
+    const service = prometheus.find(({ kind }) => kind === 'Service');
     const accounts = objects.filter((object) => podOf(object)?.serviceAccountName).map(nameOf);
     return [
       [valueOf('AI') === 'bedrock', `AI is ${valueOf('AI')}: only "bedrock" is the real one`],
@@ -316,10 +337,13 @@ const RULES = {
       [!/^(us|eu|apac|global)\./.test(valueOf('AI_MODEL')), `the model ${valueOf('AI_MODEL')} may answer from other regions`],
       [valueOf('AI_MODEL') === MODEL, `the model is not ${MODEL}`],
       [same(env, [{ name: 'AI', value: 'bedrock' }, { name: 'AI_MODEL', value: valueOf('AI_MODEL') }, { name: 'AWS_REGION', value: 'us-east-2' },
-        { name: 'INCIDENTS_URL', value: 'http://gateway.envoy-gateway-system' }]), 'the settings of the service are wrong'],
+        { name: 'INCIDENTS_URL', value: 'http://gateway.envoy-gateway-system' },
+        { name: 'PROMETHEUS_URL', value: `http://${service?.metadata.name}.${CHARTS.prometheus[1]}:${service?.spec.ports[0].port}` },
+        // The name that every cluster has for itself. It is in the certificate of the cluster.
+        { name: 'KUBERNETES_URL', value: 'https://kubernetes.default.svc' }]), 'the settings of the service are wrong'],
       [same(accounts, ['Rollout incident-ai']) && pod.serviceAccountName === 'incident-ai', 'not only the service uses the account that may ask the AI'],
-      // It serves 5 seconds after the signal to stop, and then waits up to 15 for a summary that still runs.
-      [pod?.terminationGracePeriodSeconds >= 25, 'a stop could cut off a summary'],
+      // It serves 5 seconds after the signal to stop, and then waits up to 18 for an investigation that still runs.
+      [pod?.terminationGracePeriodSeconds >= 25, 'a stop could cut off a summary or an investigation'],
     ].filter(([isRight]) => !isRight).map(([, what]) => `incident-ai: ${what}`);
   },
 

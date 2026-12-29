@@ -1,5 +1,6 @@
 # Two versions of incident-ai, each as the full commit id on main of notes-api, 40 characters. README.md says how to choose them.
 # "up" first installs "before", and then releases "version" blue/green. They may be the same.
-# Now they are, because no newer image has a change of incident-ai. The good release then differs only in an annotation of the pods.
-version: "4db14abd948f3f79a9fb820579abf2e4fb032c93"
-before: "4db14abd948f3f79a9fb820579abf2e4fb032c93"
+# Now "version" really has new code, for the first time: it can answer /investigations. "before" cannot, and ignores PROMETHEUS_URL and KUBERNETES_URL.
+# As long as "before" serves, /investigations is a 404, and "drills" is red.
+version: "560665f51da292a587e82d301e3f4812f1645e56"
+before: "6a1ad15f059cb11c5483f33a3db9e841d56e3775"

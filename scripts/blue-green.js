@@ -70,11 +70,11 @@ function readAnswer(log) {
 }
 const showAnswer = (answer) => (answer ? `its answer was ${plain([answer.status, answer.error].filter(Boolean).join(' ')) || 'nothing'}` : 'the check gave no answer');
 
-// Why the service gave an error. It writes only these three forms, each with one word: incident-ai/src in notes-api. Every other line stays
+// Why the service gave an error. It writes only these five forms, each with one word: incident-ai/src in notes-api. Every other line stays
 // in the cluster, because nobody knows what is in it. error: what the client got, so that a line about something else does not count.
-const KINDS = { ai_unavailable: 'ai error', no_summary: 'no summary', incidents_unavailable: 'incidents error' };
+const KINDS = { ai_unavailable: 'ai error', no_summary: 'no summary', incidents_unavailable: 'incidents error', no_cause: 'no cause', facts_unavailable: 'facts error' };
 export function causeIn(text, error) {
-  const found = text.split(/\r?\n/).filter((line) => /^(ai error|no summary|incidents error): \w{1,60}$/.test(line) && (!Object.hasOwn(KINDS, error) || line.startsWith(`${KINDS[error]}: `)));
+  const found = text.split(/\r?\n/).filter((line) => /^(ai error|no summary|incidents error|no cause|facts error): \w{1,60}$/.test(line) && (!Object.hasOwn(KINDS, error) || line.startsWith(`${KINDS[error]}: `)));
   return found.length > 0 ? `The log of incident-ai says: ${[...new Set(found)].slice(-3).join(', ')}` : 'The log of incident-ai names no cause';
 }
 
